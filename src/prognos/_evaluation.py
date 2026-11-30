@@ -1486,6 +1486,8 @@ def _evaluate_binary(
             out_smoothed = np.empty((bootstrap_samples, len(SMOOTHED_METRICS)), dtype=np.float64)
             out_curve = np.empty((bootstrap_samples, CURVE_GRID.size), dtype=np.float64)
             ll_totals = [kernel.log_loss_person_totals(n_persons) for _, kernel in groups]
+            ll_mat = np.column_stack([ll_s for ll_s, _ in ll_totals])
+            cnt_mat = np.column_stack([cnt_s for _, cnt_s in ll_totals])
 
             def run_native_binary(start: int, stop: int) -> None:
                 for b0 in range(start, stop, _BOOTSTRAP_BATCH_SIZE):
@@ -1495,13 +1497,11 @@ def _evaluate_binary(
                         counts_batch, group_specs, smooth_spec, CURVE_GRID
                     )
                     out_values[:, b0:b1, :8] = g_vals
-                    for g_idx, (ll_s, cnt_s) in enumerate(ll_totals):
-                        for row_i in range(b1 - b0):
-                            row_c = counts_batch[row_i]
-                            den = float(np.sum(row_c * cnt_s))
-                            out_values[g_idx, b0 + row_i, 8] = (
-                                float(np.sum(row_c * ll_s)) / den if den > 0.0 else np.nan
-                            )
+                    counts_f = counts_batch.astype(np.float64, copy=False)
+                    dens = counts_f @ cnt_mat
+                    nums = counts_f @ ll_mat
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        out_values[:, b0:b1, 8] = np.where(dens > 0.0, nums / dens, np.nan).T
                     out_smoothed[b0:b1, :] = sm_vals
                     out_curve[b0:b1, :] = c_vals
 
