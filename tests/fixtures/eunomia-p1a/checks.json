@@ -1,0 +1,8 @@
+{
+  "lasso_fixed_variance_max_abs_diff": 0,
+  "lasso_rerun_same_threads_variance": [0.124606669850229, 0.124606669850229],
+  "lasso_threads1_vs_threads4_variance": [0.124606669850229, 0.15606780015327],
+  "lasso_seed42_vs_seed7_variance": [0.124606669850229, 0.0527843589204145],
+  "lasso_runPlp_vs_steps_test_max_abs_diff": 0,
+  "cox_runPlp_vs_steps_test_max_abs_diff": 0
+}

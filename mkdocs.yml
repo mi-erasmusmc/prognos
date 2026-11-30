@@ -1,0 +1,102 @@
+site_name: prognos
+site_description: Patient-level prediction on the OMOP Common Data Model
+site_url: https://ohdsi.github.io/prognos/
+repo_url: https://github.com/OHDSI/prognos
+repo_name: OHDSI/prognos
+edit_uri: edit/main/docs/
+docs_dir: docs
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.path
+    - navigation.footer
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.action.edit
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            docstring_section_style: table
+            show_root_heading: true
+            show_source: false
+            members_order: source
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: true
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            merge_init_into_class: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Getting started:
+      - index.md
+      - Quickstart: quickstart.md
+      - Tutorials:
+          - Your first model: tutorials/01-first-model.md
+          - External validation: tutorials/02-external-validation.md
+          - Survival models: tutorials/03-survival.md
+  - Guides:
+      - guides/index.md
+      - Databases & cohorts: guides/databases.md
+      - Models & published scores: guides/models.md
+      - Plots & reports: guides/plots-and-report.md
+      - Studies & large-scale benchmarks: guides/studies.md
+      - Extending prognos: guides/extending.md
+      - R PatientLevelPrediction bridge: guides/plp-bridge.md
+  - Concepts:
+      - Follow-up, splitting & privacy: concepts/follow-up-and-leakage.md
+  - Reference:
+      - reference/index.md
+      - CLI & site configuration: reference/cli.md
+      - prognos: reference/prognos.md
+      - prognos.covariates: reference/covariates.md
+      - prognos.models: reference/models.md
+      - prognos.preprocessing: reference/preprocessing.md
+      - prognos.extend: reference/extend.md
+      - prognos.types: reference/types.md
+      - prognos.bridge.plp: reference/bridge-plp.md

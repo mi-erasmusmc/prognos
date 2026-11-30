@@ -1,0 +1,9 @@
+{
+  "deletedInfrequentCovariateIds": [],
+  "deletedRedundantCovariateIds": [80180210, 1118084410, 80180212, 1118084412, 1118084413, 8532001, 7003, 2004006, 1007],
+  "settings": {
+    "minFraction": 0.001,
+    "normalize": true,
+    "removeRedundancy": true
+  }
+}

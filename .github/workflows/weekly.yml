@@ -1,0 +1,36 @@
+name: Weekly dependency check
+
+# Runs the tests on the oldest supported and the newest released version of every
+# dependency, so that prognos needs no upper bounds.
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resolution:
+    name: Tests (${{ matrix.resolution }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - resolution: lowest-direct
+            python: "3.11"
+          - resolution: highest
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --python ${{ matrix.python }} --resolution ${{ matrix.resolution }} --upgrade --extra cyclops --extra cohorts --extra plots --extra postgresql
+      - run: uv run --no-sync pytest --runslow
+      # Run type checking against the latest stubs/libraries on highest; lowest-direct
+      # focuses on runtime compatibility because dev-only stub packages (pyarrow-stubs,
+      # scipy-stubs) had incomplete annotations in older releases.
+      - if: matrix.resolution == 'highest'
+        run: uv run --no-sync ty check --error-on-warning

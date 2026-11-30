@@ -1,0 +1,27 @@
+{
+  "analysisId": "P1a_cox",
+  "analysisSource": "",
+  "developmentDatabase": "Eunomia",
+  "developmentDatabaseSchema": "main",
+  "attrition": {
+    "outcomeId": [3, 3, 3, 3],
+    "description": ["Original cohorts", "Initial plpData cohort or population", "No prior outcome", "Removing subjects with no time at risk (if any))"],
+    "targetCount": [1800, 1800, 1800, 1800],
+    "uniquePeople": [1800, 1800, 1800, 1800],
+    "outcomes": [355, 355, 355, 355],
+    "attr_class": "data.frame",
+    "attr_row.names": [1, 2, 3, 4]
+  },
+  "trainingTime": "0.107793569564819 secs",
+  "trainingDate": "2026-11-14",
+  "modelName": "coxLasso",
+  "finalModelParameters": {
+    "variance": 0.0474,
+    "log_likelihood": -1852.6018
+  },
+  "hyperParamSearch": {
+    "attr_class": "data.frame",
+    "attr_row.names": []
+  },
+  "developmentDatabaseId": "Eunomia"
+}

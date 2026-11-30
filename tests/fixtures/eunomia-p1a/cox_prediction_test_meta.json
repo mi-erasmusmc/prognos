@@ -1,0 +1,11 @@
+{
+  "baselineSurvivalTimepoint": 365,
+  "baselineSurvival": 0.817218414181388,
+  "offset": 0.424586705888423,
+  "modelType": "survival",
+  "targetId": 1,
+  "outcomeId": 3,
+  "timepoint": 365,
+  "tidyCovariates": true,
+  "featureEngineering": false
+}

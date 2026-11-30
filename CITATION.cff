@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: "prognos: Patient-level prediction on the OMOP Common Data Model"
+message: "If you use prognos in your research, please cite it using the metadata in this file."
+type: software
+authors:
+  - family-names: Fridgeirsson
+    given-names: Egill Axfjord
+    affiliation: "Department of Medical Informatics, Erasmus University Medical Center"
+repository-code: "https://github.com/OHDSI/prognos"
+url: "https://ohdsi.github.io/prognos/"
+license: Apache-2.0
+version: "0.1.0"
+date-released: "2026-11-30"
+keywords:
+  - OHDSI
+  - OMOP CDM
+  - patient-level prediction
+  - clinical prediction models
+  - observational health data
+  - Python

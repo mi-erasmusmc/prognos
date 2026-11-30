@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  checks:
+    name: Lint, types, layers, docs code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --python 3.11 --extra postgresql
+      - run: uv run --no-sync ruff check
+      - run: uv run --no-sync ruff format --check
+      - run: uv run --no-sync ty check --error-on-warning
+      - run: uv run --no-sync lint-imports
+      - run: uv run --no-sync python tools/check_journeys.py
+
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      # Cyclops has no wheels yet and does not build on Windows, so the regression
+      # backend is built from source on Linux and macOS only. Tests that need it are
+      # marked "cyclops" and are skipped where it is missing. Including cohorts and
+      # plots on Linux/macOS executes every tutorial and Circe test in CI.
+      - if: runner.os == 'macOS'
+        run: brew install libomp
+      - if: runner.os != 'Windows'
+        run: uv sync --python ${{ matrix.python }} --extra cyclops --extra cohorts --extra plots
+      - if: runner.os == 'Windows'
+        run: uv sync --python ${{ matrix.python }} --extra cohorts --extra plots
+      - run: uv run --no-sync pytest --runslow
+      - if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: uv run --extra cyclops --with "scikit-survival>=0.28.0" pytest tests/test_cox.py tests/test_survival_metrics.py
+
+  torch:
+    name: PyTorch CPU tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --python 3.12 --extra torch --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+      - run: uv run --no-sync pytest -m torch
+
+  postgresql:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: prognos
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PROGNOS_TEST_POSTGRESQL: postgresql://postgres:prognos@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --python 3.12 --extra postgresql --extra cyclops --extra cohorts
+      # Loads Eunomia into the schemas cdm and results; the tests would do it too, but a
+      # separate step shows its time and fails clearly if the server is unreachable.
+      - run: uv run --no-sync python tools/postgres_eunomia.py
+      - run: uv run --no-sync pytest -n 0 -m postgresql --durations=10
+
+  docs:
+    name: Docs site builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --python 3.12 --only-group docs
+      - run: uv run --no-sync mkdocs build --strict

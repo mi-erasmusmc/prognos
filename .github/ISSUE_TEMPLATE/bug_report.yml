@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a bug or unexpected behavior in prognos
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducible example
+      description: Please share a small snippet (ideally using `pg.eunomia()` or synthetic data — never share patient-level data or credentials).
+      render: python
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Error output / traceback
+      render: shell
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: prognos version, Python version, OS, and database backend (e.g., DuckDB, PostgreSQL, SQL Server, Databricks).
+      placeholder: "prognos 0.1.0, Python 3.12, Ubuntu 24.04, PostgreSQL 17"
+    validations:
+      required: true

@@ -1,0 +1,34 @@
+{
+  "analysisId": "P1a_lasso",
+  "analysisSource": "",
+  "developmentDatabase": "Eunomia",
+  "developmentDatabaseSchema": "main",
+  "attrition": {
+    "outcomeId": [3, 3, 3, 3],
+    "description": ["Original cohorts", "Initial plpData cohort or population", "No prior outcome", "Removing non-outcome subjects with insufficient time at risk (if any)"],
+    "targetCount": [1800, 1800, 1800, 1767],
+    "uniquePeople": [1800, 1800, 1800, 1767],
+    "outcomes": [355, 355, 355, 355],
+    "attr_class": "data.frame",
+    "attr_row.names": [1, 2, 3, 4]
+  },
+  "trainingTime": "0.277029991149902 secs",
+  "trainingDate": "2026-11-14",
+  "modelName": "lassoLogisticRegression",
+  "finalModelParameters": {
+    "variance": 0.1246,
+    "log_likelihood": -610.475
+  },
+  "hyperParamSearch": {
+    "metric": ["AUC", "AUC", "AUC", "AUC"],
+    "fold": ["CV", "Fold1", "Fold2", "Fold3"],
+    "value": [0.6952, 0.6857, 0.7045, 0.6955],
+    "startingVariance": [0.01, 0.01, 0.01, 0.01],
+    "lowerLimit": [0.01, 0.01, 0.01, 0.01],
+    "upperLimit": [20, 20, 20, 20],
+    "tolerance": [2e-06, 2e-06, 2e-06, 2e-06],
+    "attr_class": "data.frame",
+    "attr_row.names": [1, 2, 3, 4]
+  },
+  "developmentDatabaseId": "Eunomia"
+}

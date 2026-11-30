@@ -1,0 +1,237 @@
+"""Preprocessing steps that are fitted on training data and travel with the model.
+
+A step is a specification. It is fitted inside each cross-validation fold and again on
+the whole training set; the fitted parameters are stored in the model and replayed at
+prediction. Steps run in the order given.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
+
+from prognos._errors import SpecError, message
+from prognos._tuning import Search
+
+if TYPE_CHECKING:
+    from prognos.extend import FittedStep, TrainingData
+
+__all__ = [
+    "Impute",
+    "Normalize",
+    "PreprocessingStep",
+    "RemoveRareCovariates",
+    "RemoveRedundantCovariates",
+]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PreprocessingStep:
+    """Base class of every preprocessing step.
+
+    To add a step, subclass this as a frozen dataclass, implement `fit` and
+    `load_fitted`, and register it with `prognos.extend.register`.
+    """
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Learn the step's parameters from training rows only.
+
+        prognos calls this inside every cross-validation fold and once on the whole
+        training set. The built-in steps implement the same method.
+
+        Args:
+            training: The training rows of one fold, or of the whole training set.
+
+        Returns:
+            The fitted step.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement fit(), so it cannot be fitted. "
+            f"Implement {type(self).__name__}.fit(training) (see prognos.extend.PreprocessingStep)."
+        )
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild a fitted step from the state its `FittedStep.state` returned.
+
+        prognos calls this when a saved model is loaded, on the specification stored
+        with the model.
+
+        Args:
+            state: The JSON-compatible state written when the model was saved.
+
+        Returns:
+            The fitted step, ready to transform new rows.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement load_fitted(), so it cannot be loaded. "
+            f"Implement {type(self).__name__}.load_fitted(state) "
+            "(see prognos.extend.PreprocessingStep)."
+        )
+
+    def search_space(self) -> dict[str, Search[Any]]:
+        """Return any ``Search`` fields on this preprocessing specification."""
+        return {
+            f.name: getattr(self, f.name)
+            for f in dataclasses.fields(self)
+            if isinstance(getattr(self, f.name), Search)
+        }
+
+    def apply_params(self, values: Mapping[str, Any]) -> PreprocessingStep:
+        """Return a copy of this step with ``values`` applied to its fields."""
+        return dataclasses.replace(self, **values)
+
+
+@dataclass(frozen=True, slots=True)
+class RemoveRareCovariates(PreprocessingStep):
+    """Drop covariates that are non-zero for too few people in the training data.
+
+    Args:
+        min_fraction: A covariate is kept if at least this share of training entries
+            have a non-zero value.
+    """
+
+    min_fraction: float = 0.001
+
+    def __post_init__(self) -> None:
+        f = self.min_fraction
+        if isinstance(f, bool) or not isinstance(f, int | float) or not 0 <= f <= 1:
+            raise SpecError(
+                message(
+                    "min_fraction must be a number from 0 to 1.",
+                    "It is the share of training entries that must have a covariate for it "
+                    "to be kept.",
+                    "Pass, for example, 0.001.",
+                    f,
+                )
+            )
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Learn which covariates are too rare in the training rows. See the base class."""
+        from prognos._backends.steps import fit_remove_rare
+
+        return fit_remove_rare(training.features, float(self.min_fraction))
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_removal
+
+        return load_removal(state)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RemoveRedundantCovariates(PreprocessingStep):
+    """Drop covariates that carry no information given the others.
+
+    These are covariates with the same value for everyone, and one level of each set of
+    mutually exclusive covariates (such as one age group). It is not part of any
+    built-in model's default preprocessing; add it for parity with R
+    PatientLevelPrediction.
+    """
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Learn which covariates are redundant in the training rows. See the base class."""
+        from prognos._backends.steps import fit_remove_redundant
+
+        return fit_remove_redundant(training.features)
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_removal
+
+        return load_removal(state)
+
+
+@dataclass(frozen=True, slots=True)
+class Normalize(PreprocessingStep):
+    """Scale numeric covariates.
+
+    Args:
+        method: ``"max"`` divides each covariate by its largest absolute value in the
+            training data; absent entries stay absent so the data stays sparse.
+            ``"robust"`` centres each non-binary covariate on its training median,
+            divides by its training interquartile range (falling back to 1 when the
+            IQR is 0), and squashes with ``z / sqrt(1 + (z / 3) ** 2)``, which keeps
+            every value between -3 and 3. For covariates whose absence means zero
+            (such as counts and scores), implicit zeros are included in the median
+            and IQR and transformed when ``median != 0`` so ordering is preserved
+            (sparse covariates with ``median == 0`` stay sparse). For covariates
+            whose absence is unknown (such as measurements), quantiles are taken over
+            stored values only and absent entries are left alone; pair with `Impute`
+            to fill missing measurements.
+    """
+
+    method: Literal["max", "robust"] = "max"
+
+    def __post_init__(self) -> None:
+        if self.method not in ("max", "robust"):
+            raise SpecError(
+                message(
+                    "Normalize method must be 'max' or 'robust'.",
+                    "These are the two scalings supported for sparse covariates.",
+                    "Pass one of them.",
+                    self.method,
+                )
+            )
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Learn the scale of each covariate from the training rows. See the base class."""
+        from prognos._backends.steps import fit_normalize_max, fit_normalize_robust
+
+        if self.method == "robust":
+            return fit_normalize_robust(training.features)
+        return fit_normalize_max(training.features)
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_robust_scaling, load_scaling
+
+        if self.method == "robust":
+            return load_robust_scaling(state)
+        return load_scaling(state)
+
+
+@dataclass(frozen=True, slots=True)
+class Impute(PreprocessingStep):
+    """Fill in numeric covariates that are missing and do not mean zero when absent.
+
+    Args:
+        method: The value to use, computed on the training data.
+        add_indicator: Add a binary covariate that marks where a value was filled in.
+    """
+
+    method: Literal["median", "mean"] = "median"
+    add_indicator: bool = field(default=True, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.method not in ("median", "mean"):
+            raise SpecError(
+                message(
+                    "Impute method must be 'median' or 'mean'.",
+                    "The filled-in value is the median or the mean of the training values.",
+                    "Pass one of them.",
+                    self.method,
+                )
+            )
+        if not isinstance(self.add_indicator, bool):
+            raise SpecError(
+                message(
+                    "add_indicator must be True or False.",
+                    "It says whether to add a covariate that marks filled-in values.",
+                    "Pass a bool.",
+                    self.add_indicator,
+                )
+            )
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Learn the values to fill in from the training rows. See the base class."""
+        from prognos._backends.steps import fit_impute
+
+        return fit_impute(training.features, self.method, self.add_indicator)
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_imputation
+
+        return load_imputation(state)

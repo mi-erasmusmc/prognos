@@ -1,0 +1,3 @@
+FeatureExtraction 3.13.0
+Eunomia 2.1.0
+R 4.6.0

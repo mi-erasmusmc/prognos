@@ -1,0 +1,758 @@
+"""Tests for LightGBM fitting, missing-value handling, fold caching, and sharing."""
+
+from __future__ import annotations
+
+import builtins
+import json
+import sys
+import warnings
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pytest
+from scipy.sparse import csr_matrix
+
+import prognos as pg
+from prognos._data import PredictionData
+from prognos._db.covariates import reference_schema
+from prognos._errors import DataError, MissingDependencyError, SpecError
+from prognos.extend import Features, TrainingData
+from tests.sharing_audit import audit_counts, check_risk_tables, development_truth
+
+pytestmark = pytest.mark.lightgbm
+
+PROBLEM = pg.Problem(target=pg.Cohort(1), outcome=pg.Cohort(3), time_at_risk=pg.TimeAtRisk(1, 365))
+SITE = pg.DataSource(
+    name="synthetic",
+    cdm_source_name="Synthetic",
+    cdm_version="v5.4",
+    vocabulary_version=None,
+    source_release_date=None,
+    dialect="duckdb",
+)
+
+
+def _synthetic_prediction_data(
+    *,
+    n: int = 300,
+    seed: int = 0,
+    with_measurement: bool = False,
+) -> PredictionData:
+    rng = np.random.default_rng(seed)
+    row_ids = np.arange(n, dtype=np.int64)
+    person_ids = np.arange(n, dtype=np.int64)
+    x1 = (rng.random(n) < 0.4).astype(np.float64)
+    x2 = (rng.random(n) < 0.3).astype(np.float64)
+    if with_measurement:
+        state = np.arange(n) % 3
+        meas_rows = np.flatnonzero(state != 2)
+        meas_vals = np.where(state[meas_rows] == 0, 0.0, 10.0)
+        logit = np.where(state == 2, 2.2, -2.2) + 0.5 * x1
+    else:
+        meas_rows = np.empty(0, dtype=np.int64)
+        meas_vals = np.empty(0, dtype=np.float64)
+        logit = -1.2 + 2.4 * x1 - 1.6 * x2
+    prob = 1.0 / (1.0 + np.exp(-logit))
+    outcome = rng.random(n) < prob
+
+    rows: list[dict[str, Any]] = []
+    for i in range(n):
+        if x1[i] > 0:
+            rows.append({"row_id": i, "covariate_id": 101, "value": 1.0, "day_offset": None})
+        if x2[i] > 0:
+            rows.append({"row_id": i, "covariate_id": 102, "value": 1.0, "day_offset": None})
+    if with_measurement:
+        for r, val in zip(meas_rows.tolist(), meas_vals.tolist(), strict=True):
+            rows.append(
+                {"row_id": int(r), "covariate_id": 103, "value": float(val), "day_offset": None}
+            )
+
+    schema = pa.schema(
+        [
+            pa.field("row_id", pa.int32()),
+            pa.field("covariate_id", pa.int64()),
+            pa.field("value", pa.float32()),
+            pa.field("day_offset", pa.int32()),
+        ]
+    )
+    cov_table = pa.Table.from_pylist(rows, schema=schema)
+    ref_rows = [
+        {
+            "covariate_id": 101,
+            "name": "signal positive",
+            "analysis": "Concepts",
+            "concept_id": 101,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -365,
+            "window_end": -1,
+            "is_binary": True,
+            "missing_means_zero": True,
+        },
+        {
+            "covariate_id": 102,
+            "name": "signal negative",
+            "analysis": "Concepts",
+            "concept_id": 102,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -365,
+            "window_end": -1,
+            "is_binary": True,
+            "missing_means_zero": True,
+        },
+    ]
+    if with_measurement:
+        ref_rows.append(
+            {
+                "covariate_id": 103,
+                "name": "measurement",
+                "analysis": "MeasurementValues",
+                "concept_id": 103,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -365,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": False,
+            }
+        )
+    reference = pa.Table.from_pylist(ref_rows, schema=reference_schema())
+    population = pa.table(
+        {
+            "row_id": pa.array(row_ids, type=pa.int32()),
+            "person_id": pa.array(person_ids, type=pa.int64()),
+            "index_date": pa.array(np.zeros(n, dtype=np.int32)).cast(pa.date32()),
+            "outcome": pa.array(outcome, type=pa.bool_()),
+            "days_to_outcome": pa.array(
+                [100 if y else None for y in outcome.tolist()], type=pa.int32()
+            ),
+            "days_at_risk": pa.array(np.full(n, 365, dtype=np.int32)),
+            "follow_up_complete": pa.array([True] * n, type=pa.bool_()),
+            "days_of_prior_observation": pa.array(np.full(n, 400, dtype=np.int32)),
+            "age": pa.array(np.full(n, 50, dtype=np.int16())),
+            "sex": pa.array(["female"] * n),
+            "race": pa.array(["unknown"] * n),
+            "ethnicity": pa.array(["unknown"] * n),
+        }
+    )
+    return PredictionData.from_arrow(
+        PROBLEM,
+        population=population,
+        covariates=cov_table,
+        covariate_reference=reference,
+        source=SITE,
+    )
+
+
+def test_lightgbm_fit_predict_determinism_and_importance() -> None:
+    pytest.importorskip("lightgbm")
+    data = _synthetic_prediction_data(n=300, seed=7)
+    partition = pg.split(data, pg.Split(test_fraction=0.25, folds=3), seed=7)
+    estimator = pg.LightGBM(n_trees=40, num_leaves=15, max_depth=3, learning_rate=0.1)
+
+    m1 = pg.fit(estimator, data, partition, seed=11)
+    m2 = pg.fit(estimator, data, partition, seed=11)
+    assert isinstance(m1.estimator, pg.LightGBM)
+    assert m1.estimator.n_trees <= 40
+    assert m1.intercept is None
+
+    p1 = pg.predict(m1, data, rows=partition.test)
+    p2 = pg.predict(m2, data, rows=partition.test)
+    r1 = np.asarray(p1.to_arrow().column("risk").to_numpy())
+    r2 = np.asarray(p2.to_arrow().column("risk").to_numpy())
+    assert np.array_equal(r1, r2)
+    assert np.all((r1 > 0.0) & (r1 < 1.0))
+
+    ev = pg.evaluate(p1, bootstrap_samples=0)
+    auroc = ev.metric("auroc")
+    assert auroc.value is not None and auroc.value > 0.75
+
+    imp = m1.importance
+    assert imp is not None and imp.num_rows > 0
+    assert imp.column_names == ["covariate_id", "name", "analysis", "concept_id", "value"]
+    gains = imp.column("value").to_pylist()
+    assert gains == sorted(gains, reverse=True)
+    assert all(g > 0.0 for g in gains)
+
+
+def test_lightgbm_early_stopping_and_hyperparameter_search() -> None:
+    pytest.importorskip("lightgbm")
+    data = _synthetic_prediction_data(n=360, seed=13)
+    partition = pg.split(data, pg.Split(test_fraction=0.2, folds=3), seed=13)
+    estimator = pg.LightGBM(
+        n_trees=150,
+        num_leaves=pg.Choice([7, 15]),
+        max_depth=pg.Choice([None, 4]),
+        learning_rate=pg.Choice([0.1, 0.3]),
+        min_child_samples=pg.Choice([5, 20]),
+        early_stopping_rounds=5,
+    )
+    model = pg.fit(estimator, data, partition, seed=5)
+    assert model.tuning is not None
+    assert model.tuning.num_rows == 16
+    selected_rows = [r for r in model.tuning.to_pylist() if r["selected"]]
+    assert len(selected_rows) == 1
+    assert isinstance(model.estimator, pg.LightGBM)
+    assert 1 <= model.estimator.n_trees < 150
+    assert model.cv_predictions is not None
+
+
+def test_lightgbm_missing_values_preserve_explicit_zero_vs_missing_and_dense_zero() -> None:
+    pytest.importorskip("lightgbm")
+    # 1. Measurement missing_means_zero=False: stored 0.0 differs from absent (NaN).
+    data = _synthetic_prediction_data(n=300, seed=21, with_measurement=True)
+    partition = pg.split(data, pg.Split(test_fraction=0.2, folds=2), seed=21)
+    estimator = pg.LightGBM(
+        n_trees=30, num_leaves=15, max_depth=3, learning_rate=0.2, min_child_samples=10
+    )
+    model = pg.fit(estimator, data, partition, preprocessing=[], seed=21)
+    ref = model._input_reference
+    cols = ref.column("covariate_id").to_pylist()
+    meas_col = cols.index(103)
+    matrix = csr_matrix(
+        (
+            np.array([0.0, 10.0], dtype=np.float64),
+            np.array([meas_col, meas_col], dtype=np.int32),
+            np.array([0, 1, 1, 2], dtype=np.int32),
+        ),
+        shape=(3, len(cols)),
+    )
+    probe = Features.from_csr(matrix, ref, row_ids=np.array([0, 1, 2], dtype=np.int64))
+    risks = model.fitted_estimator.predict_risk(probe)
+    assert risks[1] > risks[0] + 0.3
+    assert risks[1] > risks[2] + 0.3
+    assert abs(risks[0] - risks[2]) < 0.15
+
+    # Explicit 0.0 on missing_means_zero=True binary column matches unstored (0.0).
+    bin_col = cols.index(101)
+    m_bin = csr_matrix(
+        (
+            np.array([0.0], dtype=np.float64),
+            np.array([bin_col], dtype=np.int32),
+            np.array([0, 1, 1], dtype=np.int32),
+        ),
+        shape=(2, len(cols)),
+    )
+    probe_bin = Features.from_csr(m_bin, ref, row_ids=np.array([0, 1], dtype=np.int64))
+    risks_bin = model.fitted_estimator.predict_risk(probe_bin)
+    assert risks_bin[0] == pytest.approx(risks_bin[1], abs=1e-12)
+
+    # 2. Non-binary missing_means_zero=True (e.g. ConceptCounts):
+    # Training only sees {1.0, 5.0}. Unstored 0 at prediction routes cleanly to low-value leaf.
+    cnt_ref = pa.Table.from_pylist(
+        [
+            {
+                "covariate_id": 201,
+                "name": "visit count",
+                "analysis": "ConceptCounts",
+                "concept_id": 201,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -365,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": True,
+            }
+        ],
+        schema=reference_schema(),
+    )
+    n = 120
+    vals = np.where(np.arange(n) < 60, 1.0, 5.0)
+    y = np.arange(n) >= 60
+    train_feat = Features.from_csr(
+        csr_matrix((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
+        cnt_ref,
+        row_ids=np.arange(n, dtype=np.int64),
+    )
+    fitted = pg.LightGBM(
+        n_trees=20, num_leaves=7, max_depth=2, learning_rate=0.2, min_child_samples=5
+    ).fit(
+        TrainingData(
+            features=train_feat,
+            outcome=y,
+            days_at_risk=np.full(n, 365, dtype=np.int64),
+            validation=None,
+            seed=0,
+            threads=1,
+        )
+    )
+    probe_csr = csr_matrix(
+        (
+            np.array([0.0, 1.0, 5.0], dtype=np.float64),
+            np.array([0, 0, 0], dtype=np.int32),
+            np.array([0, 0, 1, 2, 3], dtype=np.int32),
+        ),
+        shape=(4, 1),
+    )
+    cnt_probe = Features.from_csr(probe_csr, cnt_ref, row_ids=np.arange(4, dtype=np.int64))
+    cnt_risks = fitted.predict_risk(cnt_probe)
+    assert cnt_risks[0] == pytest.approx(cnt_risks[1], abs=1e-12)
+    assert cnt_risks[0] < 0.2
+    assert cnt_risks[2] < 0.2
+    assert cnt_risks[3] > 0.8
+
+
+def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
+    lgb = pytest.importorskip("lightgbm")
+    from prognos._backends.lightgbm import LightGBMFitted, load_lightgbm
+    from prognos._engine.parquet import write_parquet
+    from prognos.preprocessing import RemoveRareCovariates
+
+    data = _synthetic_prediction_data(n=120, seed=3)
+    # Zero-feature fallback when RemoveRareCovariates drops every column.
+    model_empty = pg.fit(
+        pg.LightGBM(n_trees=10),
+        data,
+        preprocessing=[RemoveRareCovariates(min_fraction=0.99)],
+        seed=3,
+    )
+    model_empty.save(tmp_path / "empty_model", min_cell_count=0)
+    reloaded_empty = pg.Model.load(tmp_path / "empty_model")
+    p_orig = np.asarray(
+        pg.predict(model_empty, data, label="train").to_arrow().column("risk").to_numpy()
+    )
+    p_re = np.asarray(
+        pg.predict(reloaded_empty, data, label="train").to_arrow().column("risk").to_numpy()
+    )
+    assert np.allclose(p_orig, p_re)
+    assert reloaded_empty.importance is not None and reloaded_empty.importance.num_rows == 0
+
+    # Normal persistence: estimator.json + model.txt + covariates.parquet only, exact round-trip.
+    model = pg.fit(
+        pg.LightGBM(n_trees=20, num_leaves=15, max_depth=3, min_child_samples=5), data, seed=3
+    )
+    model.save(tmp_path / "lgb_model", min_cell_count=0)
+    est_dir = tmp_path / "lgb_model" / "estimator"
+    assert {p.name for p in est_dir.iterdir()} == {
+        "estimator.json",
+        "model.txt",
+        "covariates.parquet",
+    }
+    loaded = pg.Model.load(tmp_path / "lgb_model")
+    r_before = np.asarray(
+        pg.predict(model, data, label="train").to_arrow().column("risk").to_numpy()
+    )
+    r_after = np.asarray(
+        pg.predict(loaded, data, label="train").to_arrow().column("risk").to_numpy()
+    )
+    assert np.allclose(r_before, r_after, atol=1e-12)
+    assert loaded.importance is not None and model.importance is not None
+    assert loaded.importance.equals(model.importance)
+
+    # Zero-row and wrong-width prediction + non-finite + covariate mismatch guards.
+    ref = model._input_reference
+    empty_feat = Features.from_csr(
+        csr_matrix((0, ref.num_rows)), ref, row_ids=np.empty(0, dtype=np.int64)
+    )
+    assert model.fitted_estimator.predict_risk(empty_feat).shape == (0,)
+
+    wrong_feat = Features.from_csr(
+        csr_matrix((2, 1)), ref.take([0]), row_ids=np.array([0, 1], dtype=np.int64)
+    )
+    with pytest.raises(DataError, match=r"expected .* covariates"):
+        model.fitted_estimator.predict_risk(wrong_feat)
+
+    wrong_id_ref = ref.set_column(
+        0, "covariate_id", pa.array(list(range(900, 900 + ref.num_rows)), type=pa.int64())
+    )
+    wrong_id_feat = Features.from_csr(
+        csr_matrix((2, ref.num_rows)), wrong_id_ref, row_ids=np.array([0, 1], dtype=np.int64)
+    )
+    with pytest.raises(DataError, match="covariate"):
+        model.fitted_estimator.predict_risk(wrong_id_feat)
+
+    for bad_val in (np.inf, -np.inf, np.nan):
+        bad_csr = csr_matrix(([bad_val], ([0], [0])), shape=(2, ref.num_rows))
+        bad_feat = Features.from_csr(bad_csr, ref, row_ids=np.array([0, 1], dtype=np.int64))
+        with pytest.raises(DataError, match="infinite or NaN"):
+            model.fitted_estimator.predict_risk(bad_feat)
+
+    # Corruption checks on saved estimator artifacts.
+    with pytest.raises(DataError, match="not a saved model"):
+        model.save(tmp_path / "lgb_model" / "estimator", min_cell_count=0)
+
+    hdr_path = est_dir / "estimator.json"
+    bad_hdr = json.loads(hdr_path.read_text())
+    bad_hdr["format"] = "prognos.lightgbm/99.0"
+    bad_path = tmp_path / "bad_format"
+    model.fitted_estimator.save(bad_path)
+    (bad_path / "estimator.json").write_text(json.dumps(bad_hdr))
+    with pytest.raises(DataError):
+        load_lightgbm(bad_path)
+
+    missing_txt = tmp_path / "missing_txt"
+    model.fitted_estimator.save(missing_txt)
+    (missing_txt / "model.txt").unlink()
+    with pytest.raises(DataError, match=r"no model\.txt"):
+        load_lightgbm(missing_txt)
+
+    corrupt_txt = tmp_path / "corrupt_txt"
+    model.fitted_estimator.save(corrupt_txt)
+    (corrupt_txt / "model.txt").write_text("not a valid lightgbm model")
+    with pytest.raises(DataError, match="could not be loaded"):
+        load_lightgbm(corrupt_txt)
+
+    tampered_trees = tmp_path / "tampered_trees"
+    model.fitted_estimator.save(tampered_trees)
+    t_hdr = json.loads((tampered_trees / "estimator.json").read_text())
+    t_hdr["n_trees"] = 999
+    (tampered_trees / "estimator.json").write_text(json.dumps(t_hdr))
+    with pytest.raises(DataError, match="fewer trees"):
+        load_lightgbm(tampered_trees)
+
+    null_cov = tmp_path / "null_cov"
+    model.fitted_estimator.save(null_cov)
+    write_parquet(
+        pa.table({"covariate_id": pa.array([None], type=pa.int64())}),
+        null_cov / "covariates.parquet",
+    )
+    with pytest.raises(DataError, match="covariates do not match"):
+        load_lightgbm(null_cov)
+
+    # Early stopping truncates saved trees cleanly; 0-row validation -> best_rounds=None.
+    n = 60
+    rng = np.random.default_rng(1)
+    vals = np.where(np.arange(n) < 30, 0.0, 5.0)
+    y = np.arange(n) >= 30
+    one_ref = ref.take([0])
+    train_feat = Features.from_csr(
+        csr_matrix((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
+        one_ref,
+        row_ids=np.arange(n, dtype=np.int64),
+    )
+    val_feat = Features.from_csr(
+        csr_matrix((vals[20:40], (np.arange(20), np.zeros(20, dtype=np.int32))), shape=(20, 1)),
+        one_ref,
+        row_ids=np.arange(20, dtype=np.int64),
+    )
+    es_fitted = pg.LightGBM(
+        n_trees=80,
+        num_leaves=7,
+        max_depth=2,
+        learning_rate=0.3,
+        min_child_samples=5,
+        early_stopping_rounds=2,
+    ).fit(
+        TrainingData(
+            features=train_feat,
+            outcome=y,
+            days_at_risk=np.full(n, 365, dtype=np.int64),
+            validation=TrainingData(
+                features=val_feat,
+                outcome=y[20:40],
+                days_at_risk=np.full(20, 365, dtype=np.int64),
+                validation=None,
+                seed=0,
+                threads=1,
+            ),
+            seed=0,
+            threads=1,
+        )
+    )
+    assert isinstance(es_fitted, LightGBMFitted)
+    assert es_fitted.best_rounds is not None
+    assert es_fitted.n_trees == es_fitted.best_rounds
+    es_dir = tmp_path / "es_saved"
+    es_fitted.save(es_dir)
+    reloaded_es = load_lightgbm(es_dir)
+    assert reloaded_es._booster is not None
+    assert int(reloaded_es._booster.num_trees()) == es_fitted.best_rounds
+    assert np.allclose(
+        es_fitted.predict_risk(val_feat), reloaded_es.predict_risk(val_feat), atol=1e-12
+    )
+
+    empty_ref = one_ref.slice(0, 0)
+    zero_fit = pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1).fit(
+        TrainingData(
+            features=Features.from_csr(
+                csr_matrix((n, 0), dtype=np.float32),
+                empty_ref,
+                row_ids=np.arange(n, dtype=np.int64),
+            ),
+            outcome=y,
+            days_at_risk=np.full(n, 365, dtype=np.int64),
+            validation=TrainingData(
+                features=Features.from_csr(
+                    csr_matrix((0, 0), dtype=np.float32),
+                    empty_ref,
+                    row_ids=np.arange(0, dtype=np.int64),
+                ),
+                outcome=np.zeros(0, dtype=bool),
+                days_at_risk=np.zeros(0, dtype=np.int64),
+                validation=None,
+                seed=0,
+                threads=1,
+            ),
+            seed=0,
+            threads=1,
+        )
+    )
+    assert zero_fit.best_rounds is None
+
+    # Validation / spec / single-class checks.
+    with pytest.raises(DataError, match="both outcomes and non-outcomes"):
+        pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1, min_child_samples=1).fit(
+            TrainingData(
+                features=train_feat,
+                outcome=np.ones(n, dtype=bool),
+                days_at_risk=np.full(n, 365, dtype=np.int64),
+                validation=None,
+                seed=0,
+                threads=1,
+            )
+        )
+    with pytest.raises(DataError, match="different numbers of rows"):
+        pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1).fit(
+            TrainingData(
+                features=train_feat,
+                outcome=y[:10],
+                days_at_risk=np.full(n, 365, dtype=np.int64),
+                validation=None,
+                seed=0,
+                threads=1,
+            )
+        )
+    with pytest.raises(SpecError):
+        pg.LightGBM(early_stopping_rounds=pg.Choice([5, 10]))  # type: ignore[arg-type]
+    for bad_depth in (0, -1, -2, True):
+        with pytest.raises(SpecError):
+            pg.LightGBM(max_depth=bad_depth)  # type: ignore[arg-type]
+    with pytest.raises(SpecError):
+        pg.LightGBM(min_child_weight=-0.1)
+    with pytest.raises(SpecError):
+        pg.LightGBM(reg_lambda=-1.0)
+
+    # Multi-threaded subsample determinism across CV search, including Choice regularization.
+    data2 = _synthetic_prediction_data(n=240, seed=17)
+    part2 = pg.split(data2, pg.Split(test_fraction=0.25, folds=2), seed=17)
+    spec_cv = pg.LightGBM(
+        n_trees=pg.Choice([20, 40]),
+        num_leaves=7,
+        max_depth=3,
+        learning_rate=0.2,
+        min_child_samples=5,
+        min_child_weight=pg.Choice([0.5, 2.0]),
+        reg_lambda=pg.Choice([0.5, 1.5]),
+        subsample=0.8,
+        early_stopping_rounds=5,
+    )
+    m_a = pg.fit(spec_cv, data2, part2, seed=17, threads=2)
+    m_b = pg.fit(spec_cv, data2, part2, seed=17, threads=2)
+    assert m_a.provenance.spec_hash == m_b.provenance.spec_hash
+    r_a = np.asarray(pg.predict(m_a, data2, rows=part2.test).to_arrow().column("risk").to_numpy())
+    r_b = np.asarray(pg.predict(m_b, data2, rows=part2.test).to_arrow().column("risk").to_numpy())
+    assert np.array_equal(r_a, r_b)
+    del rng
+    assert lgb.__version__
+
+
+def test_missing_lightgbm_dependency_gives_install_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("lightgbm")
+    data = _synthetic_prediction_data(n=40, seed=9)
+    model = pg.fit(pg.LightGBM(n_trees=5, max_depth=2, min_child_samples=2), data, seed=9)
+    model_dir = tmp_path / "saved"
+    model.save(model_dir, min_cell_count=0)
+
+    ref = data.covariate_data.reference.take([0])
+    feats = Features.from_csr(
+        csr_matrix((np.ones(4), (np.arange(4), np.zeros(4, dtype=np.int32))), shape=(4, 1)),
+        ref,
+    )
+    training = TrainingData(
+        features=feats,
+        outcome=np.array([True, False, True, False]),
+        days_at_risk=np.full(4, 365, dtype=np.int64),
+        validation=None,
+        seed=0,
+        threads=1,
+    )
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "lightgbm":
+            raise ImportError("no lightgbm")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.delitem(sys.modules, "lightgbm", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(MissingDependencyError, match=r"prognos\[lightgbm\]"):
+        pg.LightGBM(
+            n_trees=5, num_leaves=7, max_depth=2, learning_rate=0.1, min_child_samples=1
+        ).fit(training)
+    with pytest.raises(MissingDependencyError, match=r"prognos\[lightgbm\]"):
+        pg.LightGBM().load_fitted(model_dir / "estimator")
+
+
+def test_lightgbm_fold_cache_and_nan_candidate_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    lgb = pytest.importorskip("lightgbm")
+    import prognos._backends.lightgbm as lgb_mod
+    from prognos._backends.lightgbm import _prepare_csr_lightgbm, lightgbm_fold_cache
+    from prognos._fitting import Candidate, cross_validate
+
+    data = _synthetic_prediction_data(n=200, seed=21, with_measurement=True)
+    row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+    outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=bool)
+    days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+    features = Features.from_csr(
+        data.covariate_data.to_csr(), data.covariate_data.reference, row_ids=row_ids
+    )
+
+    ds_calls = 0
+    prep_calls = 0
+    orig_ds = lgb.Dataset
+    orig_prep = _prepare_csr_lightgbm
+
+    def counting_ds(*args: object, **kwargs: object) -> object:
+        nonlocal ds_calls
+        ds_calls += 1
+        return orig_ds(*args, **kwargs)
+
+    def counting_prep(f: Features) -> csr_matrix:
+        nonlocal prep_calls
+        prep_calls += 1
+        return orig_prep(f)
+
+    monkeypatch.setattr(lgb, "Dataset", counting_ds)
+    monkeypatch.setattr(lgb_mod, "_prepare_csr_lightgbm", counting_prep)
+
+    # Decreasing min_child_samples explicitly tests feature_pre_filter=False on reused Datasets.
+    opts = [
+        Candidate(
+            pg.LightGBM(n_trees=6, num_leaves=7, learning_rate=0.2, min_child_samples=m),
+            {"min_child_samples": m},
+        )
+        for m in (25, 10, 5)
+    ]
+    folds = [np.arange(0, 100, dtype=np.int64), np.arange(100, 200, dtype=np.int64)]
+    cv = cross_validate(
+        opts,
+        (),
+        features,
+        outcome,
+        days,
+        np.arange(200, dtype=np.int64),
+        folds,
+        scorer=lambda risk, y: -float(np.mean((risk - y) ** 2)),
+        seed=0,
+        threads=1,
+    )
+    assert len(cv.scores) == 3
+    # 2 folds * (dtrain, dval) Datasets and 2 folds * (dtrain, dval, held) CSR preparations.
+    assert ds_calls == 4
+    assert prep_calls == 6
+    assert getattr(lgb_mod._LIGHTGBM_CACHE, "entries", None) is None
+
+    # predict_risk inside lightgbm_fold_cache reuses prepared CSR; NaN candidate is skipped.
+    fitted = pg.LightGBM(n_trees=8, num_leaves=7, learning_rate=0.2, min_child_samples=5).fit(
+        TrainingData(
+            features=features,
+            outcome=outcome,
+            days_at_risk=days,
+            validation=None,
+            seed=0,
+            threads=1,
+        )
+    )
+    pred_prep_calls = 0
+
+    def count_pred_prep(f: Features) -> csr_matrix:
+        nonlocal pred_prep_calls
+        pred_prep_calls += 1
+        return orig_prep(f)
+
+    monkeypatch.setattr(lgb_mod, "_prepare_csr_lightgbm", count_pred_prep)
+    with lightgbm_fold_cache():
+        p1 = fitted.predict_risk(features)
+        p2 = fitted.predict_risk(features)
+    assert pred_prep_calls == 1
+    assert np.array_equal(p1, p2)
+
+    calls = 0
+
+    def nan_first(_risk: np.ndarray, _y: np.ndarray) -> float:
+        nonlocal calls
+        calls += 1
+        return float("nan") if calls == 1 else -0.5
+
+    cv_nan = cross_validate(
+        opts[:2],
+        (),
+        features,
+        outcome,
+        days,
+        np.arange(200, dtype=np.int64),
+        folds,
+        scorer=nan_first,
+        seed=0,
+        threads=1,
+    )
+    assert cv_nan.selected == 1
+
+
+@pytest.mark.slow
+def test_lightgbm_eunomia_end_to_end_validate_recalibrate_export_and_report(
+    cdm: pg.CdmDatabase, eunomia_cache: Path, tmp_path: Path
+) -> None:
+    from .conftest import no_bootstrap_context
+
+    pytest.importorskip("lightgbm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = pg.develop(
+            PROBLEM,
+            cdm,
+            estimator=pg.LightGBM(
+                n_trees=40, num_leaves=15, max_depth=3, learning_rate=0.1, min_child_samples=10
+            ),
+            split=pg.Split(test_fraction=0.25, folds=2),
+            cache=eunomia_cache,
+            seed=0,
+        )
+        val = pg.validate(result.model, cdm, cache=eunomia_cache, seed=0)
+        recal = pg.recalibrate(val, seed=0)
+
+    assert result.evaluation["test"].metric("auroc").value is not None
+    assert recal.model.adjustment is not None
+
+    export_dir = tmp_path / "export"
+    result.export(export_dir, min_cell_count=5)
+    truth = development_truth(result)
+    audit_counts(export_dir, truth, 5, kind="development")
+    for label in ("train", "cv", "test"):
+        check_risk_tables(export_dir, 5, [label])
+
+    report_path = tmp_path / "report.html"
+    result.report(report_path, min_cell_count=5)
+    html_text = report_path.read_text(encoding="utf-8")
+    assert "gradient-boosted decision trees" in html_text
+    assert "handled natively by the trees" in html_text
+    assert "Covariates enter the model linearly" not in html_text
+
+    study = pg.Study(
+        name="lgb-study",
+        analyses=[
+            pg.Analysis(
+                problem=PROBLEM,
+                estimator=pg.LightGBM(
+                    n_trees=30, num_leaves=15, max_depth=3, learning_rate=0.1, min_child_samples=10
+                ),
+            )
+        ],
+    )
+    study.save(tmp_path / "study")
+    loaded = pg.Study.load(tmp_path / "study")
+    assert loaded == study
+    with warnings.catch_warnings(), no_bootstrap_context():
+        warnings.simplefilter("ignore")
+        run_res = pg.run(loaded, cdm, output=tmp_path / "run_out")
+    assert run_res.failures.num_rows == 0
+    zip_path = tmp_path / "site.zip"
+    run_res.export(zip_path)
+    collected = pg.collect([zip_path])
+    assert len(collected.developments) == 1

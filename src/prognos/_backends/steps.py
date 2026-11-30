@@ -1,0 +1,835 @@
+"""Implementations of the built-in preprocessing steps.
+
+Each ``fit_*`` function learns from the training features only and returns a fitted
+step; each ``load_*`` function rebuilds a fitted step from its JSON-compatible state. A
+fitted step identifies covariates by ``covariate_id``, not by column position, so it can
+be replayed on features whose columns differ from the training columns.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
+
+from prognos._engine.native import canonical_csr, native_module
+from prognos._errors import DataError, message
+from prognos.extend import Features, FittedStep
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+    from scipy.sparse import csr_matrix
+
+__all__ = [
+    "FittedImputation",
+    "FittedRemoval",
+    "FittedScaling",
+    "fit_impute",
+    "fit_normalize_max",
+    "fit_remove_rare",
+    "fit_remove_redundant",
+    "load_imputation",
+    "load_removal",
+    "load_scaling",
+]
+
+
+def _covariate_ids(features: Features) -> NDArray[np.int64]:
+    column = features.reference.column("covariate_id")
+    return np.asarray(column.to_numpy(zero_copy_only=False), dtype=np.int64)
+
+
+def _absence_is_unknown(features: Features) -> NDArray[np.bool_]:
+    """Return, per column, whether an absent value is unknown rather than zero.
+
+    These are the covariates with ``missing_means_zero`` false, such as measurement
+    values. For them a stored entry is a recorded value, even when it is exactly 0.
+    """
+    reference = features.reference
+    if "missing_means_zero" not in reference.column_names:
+        return np.zeros(features.shape[1], dtype=np.bool_)
+    return np.array(
+        [flag is False for flag in reference.column("missing_means_zero").to_pylist()],
+        dtype=np.bool_,
+    )
+
+
+_CHUNK_NNZ = 4_000_000
+
+
+def _present_counts(features: Features) -> NDArray[np.int64]:
+    """Return the number of rows in which each covariate is present.
+
+    A covariate whose absence means zero is present where it is non-zero. A covariate
+    whose absence is unknown is present where it is stored, so a recorded 0 counts.
+    """
+    matrix = features.to_csr()
+    n_cols = matrix.shape[1]
+    if matrix.nnz == 0:
+        return np.zeros(n_cols, dtype=np.int64)
+    native = native_module()
+    if native is not None:
+        has_unknown = "missing_means_zero" in features.reference.column_names
+        unk = _absence_is_unknown(features) if has_unknown else None
+        if unk is not None and not bool(np.any(unk)):
+            unk = None
+        counts_native: NDArray[np.int64] = native.present_counts_csr(
+            matrix.indices, matrix.data, unk, n_cols
+        )
+        return counts_native
+    has_zero = bool(np.any(matrix.data == 0))
+    if not has_zero:
+        return np.bincount(matrix.indices, minlength=n_cols).astype(np.int64)
+    unknown = _absence_is_unknown(features)
+    if not bool(np.any(unknown)):
+        return np.bincount(matrix.indices[matrix.data != 0], minlength=n_cols).astype(np.int64)
+    nonzero = np.bincount(matrix.indices[matrix.data != 0], minlength=n_cols)
+    stored = np.bincount(matrix.indices, minlength=n_cols)
+    counts: NDArray[np.int64] = np.where(unknown, stored, nonzero)
+    return counts
+
+
+def _row_chunks_by_nnz(
+    indptr: NDArray[np.integer[Any]], target_nnz: int = _CHUNK_NNZ
+) -> list[tuple[int, int]]:
+    """Split matrix rows into contiguous chunks of at most ``target_nnz`` non-zeros."""
+    n_rows = int(indptr.size) - 1
+    if n_rows <= 0:
+        return []
+    chunks: list[tuple[int, int]] = []
+    r0 = 0
+    while r0 < n_rows:
+        start_ptr = int(indptr[r0])
+        if int(indptr[-1]) - start_ptr <= target_nnz:
+            chunks.append((r0, n_rows))
+            break
+        limit = start_ptr + target_nnz
+        r1 = int(np.searchsorted(indptr, limit, side="right")) - 1
+        r1 = max(r1, r0 + 1)
+        chunks.append((r0, r1))
+        r0 = r1
+    return chunks
+
+
+def _filter_csr_columns(matrix: csr_matrix, keep: NDArray[np.intp]) -> csr_matrix:
+    """Return ``matrix[:, keep]`` in two streaming passes without SciPy sparse matmat."""
+    from scipy.sparse import csr_matrix
+
+    n_rows, n_cols = matrix.shape
+    n_keep = int(keep.size)
+    if n_keep == 0 or n_rows == 0 or matrix.nnz == 0:
+        empty = csr_matrix((n_rows, n_keep), dtype=matrix.data.dtype)
+        return canonical_csr(empty.indptr, empty.indices, empty.data, (n_rows, n_keep))
+    native = native_module()
+    if native is not None:
+        indptr, indices, data = native.filter_csr_columns(
+            matrix.indptr,
+            matrix.indices,
+            matrix.data,
+            np.ascontiguousarray(keep, dtype=np.int64),
+            n_cols,
+        )
+        return canonical_csr(indptr, indices, data, (n_rows, n_keep))
+    remap = np.full(n_cols, -1, dtype=np.int32)
+    remap[keep] = np.arange(n_keep, dtype=np.int32)
+    indptr = matrix.indptr
+    indices = matrix.indices
+    data = matrix.data
+    chunks = _row_chunks_by_nnz(indptr)
+    row_counts = np.zeros(n_rows, dtype=np.int64)
+    for r0, r1 in chunks:
+        p0, p1 = int(indptr[r0]), int(indptr[r1])
+        if p1 == p0:
+            continue
+        m = remap[indices[p0:p1]] >= 0
+        cs = np.empty(p1 - p0 + 1, dtype=np.int64)
+        cs[0] = 0
+        np.cumsum(m, out=cs[1:])
+        local_ptr = indptr[r0 : r1 + 1] - p0
+        row_counts[r0:r1] = cs[local_ptr[1:]] - cs[local_ptr[:-1]]
+    new_nnz = int(row_counts.sum())
+    index_dtype = np.int32 if max(new_nnz, n_keep) <= np.iinfo(np.int32).max else np.int64
+    new_indptr = np.zeros(n_rows + 1, dtype=index_dtype)
+    np.cumsum(row_counts, out=new_indptr[1:])
+    del row_counts
+    new_indices = np.empty(new_nnz, dtype=index_dtype)
+    new_data = np.empty(new_nnz, dtype=data.dtype)
+    for r0, r1 in chunks:
+        p0, p1 = int(indptr[r0]), int(indptr[r1])
+        dst0, dst1 = int(new_indptr[r0]), int(new_indptr[r1])
+        if dst1 == dst0:
+            continue
+        mapped = remap[indices[p0:p1]]
+        m = mapped >= 0
+        new_indices[dst0:dst1] = mapped[m]
+        new_data[dst0:dst1] = data[p0:p1][m]
+    out = csr_matrix((new_data, new_indices, new_indptr), shape=(n_rows, n_keep), copy=False)
+    out.has_sorted_indices = bool(matrix.has_sorted_indices)
+    out.has_canonical_format = bool(matrix.has_canonical_format)
+    for arr in (new_data, new_indices, new_indptr):
+        arr.flags.writeable = False
+    return out
+
+
+class FittedRemoval(FittedStep):
+    """A fitted step that drops a fixed set of covariates."""
+
+    __slots__ = ("_removed",)
+
+    def __init__(self, removed: Sequence[int]) -> None:
+        self._removed = np.unique(np.asarray(removed, dtype=np.int64))
+        self._removed.flags.writeable = False
+
+    def transform(self, features: Features) -> Features:
+        """Return the features without the removed covariates."""
+        keep = np.flatnonzero(~np.isin(_covariate_ids(features), self._removed))
+        if keep.size == features.shape[1]:
+            return features
+        matrix = _filter_csr_columns(features.to_csr(), keep)
+        # Features.to_csr() comes from canonical storage; column filtering keeps uniqueness.
+        matrix.has_sorted_indices = True
+        matrix.has_canonical_format = True
+        events = getattr(features, "_events", None)
+        return Features._from_canonical_csr(
+            matrix,
+            features.reference.take(keep),
+            row_ids=features.row_ids,
+            events=None if events is None else events.filter_columns(keep),
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return ``{"removed_covariate_ids": [...]}``."""
+        return {"removed_covariate_ids": [int(i) for i in self._removed]}
+
+
+class FittedScaling(FittedStep):
+    """A fitted step that divides each listed covariate by a factor.
+
+    Zeros stay zero, and the sparsity pattern is kept: a stored 0 stays stored.
+    """
+
+    __slots__ = ("_factors", "_ids")
+
+    def __init__(self, covariate_ids: Sequence[int], factors: Sequence[float]) -> None:
+        ids = np.asarray(covariate_ids, dtype=np.int64)
+        values = np.asarray(factors, dtype=np.float64)
+        order = np.argsort(ids, kind="stable")
+        self._ids, self._factors = ids[order], values[order]
+        self._ids.flags.writeable = False
+        self._factors.flags.writeable = False
+
+    def transform(self, features: Features) -> Features:
+        """Return the features with each listed covariate divided by its factor."""
+        ids = _covariate_ids(features)
+        scale = np.ones(ids.size, dtype=np.float64)
+        if self._ids.size and ids.size:
+            where = np.minimum(np.searchsorted(self._ids, ids), self._ids.size - 1)
+            found = self._ids[where] == ids
+            scale[found] = self._factors[where[found]]
+        changed = scale != 1.0
+        if not bool(np.any(changed)):
+            return features
+        matrix = features.to_csr()
+        events = getattr(features, "_events", None)
+        if matrix.nnz == 0:
+            if events is None:
+                return features
+            matrix.has_canonical_format = True
+            return Features._from_canonical_csr(
+                matrix,
+                features.reference,
+                row_ids=features.row_ids,
+                events=events.scale_values(scale),
+            )
+        native = native_module()
+        if native is not None:
+            data = native.scale_csr_data(matrix.indices, matrix.data, scale)
+        elif int(np.count_nonzero(changed)) * 4 < ids.size:
+            hit = changed[matrix.indices]
+            if not bool(np.any(hit)):
+                if events is None:
+                    return features
+                matrix.has_canonical_format = True
+                return Features._from_canonical_csr(
+                    matrix,
+                    features.reference,
+                    row_ids=features.row_ids,
+                    events=events.scale_values(scale),
+                )
+            if matrix.data.dtype == np.float32:
+                data = matrix.data.astype(np.float32, copy=True)
+                data[hit] = (data[hit].astype(np.float64) / scale[matrix.indices[hit]]).astype(
+                    np.float32
+                )
+            else:
+                data = matrix.data.astype(np.float64, copy=True)
+                data[hit] /= scale[matrix.indices[hit]]
+        elif matrix.data.dtype == np.float32:
+            data = np.asarray(
+                matrix.data.astype(np.float64) / scale[matrix.indices], dtype=np.float32
+            )
+        else:
+            data = np.asarray(matrix.data / scale[matrix.indices], dtype=np.float64)
+        if data.dtype == np.float32 and not bool(np.isfinite(data).all()):
+            if bool(np.isfinite(matrix.data).all()):
+                data = np.asarray(
+                    matrix.data.astype(np.float64) / scale[matrix.indices], dtype=np.float64
+                )
+        scaled = canonical_csr(matrix.indptr, matrix.indices, data, matrix.shape)
+        return Features._from_canonical_csr(
+            scaled,
+            features.reference,
+            row_ids=features.row_ids,
+            events=None if events is None else events.scale_values(scale),
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return ``{"covariate_ids": [...], "factors": [...]}``."""
+        return {
+            "covariate_ids": [int(i) for i in self._ids],
+            "factors": [float(f) for f in self._factors],
+        }
+
+
+def fit_remove_rare(features: Features, min_fraction: float) -> FittedRemoval:
+    """Learn which covariates are present in fewer than ``min_fraction`` of the rows.
+
+    A measurement recorded as exactly 0 is present (see `_present_counts`).
+    """
+    counts = _present_counts(features)
+    rare = counts < min_fraction * features.n_rows
+    return FittedRemoval(_covariate_ids(features)[rare].tolist())
+
+
+def fit_normalize_max(features: Features) -> FittedScaling:
+    """Learn the largest absolute value of each covariate.
+
+    Covariates that are zero in every training row are left as they are.
+    """
+    matrix = features.to_csr()
+    n_cols = matrix.shape[1]
+    native = native_module()
+    if native is not None and matrix.nnz:
+        largest = native.normalize_max_csr(matrix.indices, matrix.data, n_cols)
+    else:
+        largest = np.zeros(n_cols, dtype=np.float64)
+        if matrix.nnz:
+            non_one = matrix.data != 1.0
+            if bool(np.all(non_one)):
+                np.maximum.at(largest, matrix.indices, np.abs(matrix.data))
+            else:
+                has_one = np.zeros(n_cols, dtype=np.bool_)
+                has_one[matrix.indices[~non_one]] = True
+                largest[has_one] = 1.0
+                if bool(np.any(non_one)):
+                    np.maximum.at(largest, matrix.indices[non_one], np.abs(matrix.data[non_one]))
+    used = largest > 0
+    return FittedScaling(_covariate_ids(features)[used].tolist(), largest[used].tolist())
+
+
+def _percentiles_with_zeros(values: NDArray[np.float64], n_rows: int) -> tuple[float, float, float]:
+    """Return exact 25th, 50th, 75th percentiles including ``n_rows - len(values)`` zeros."""
+    if values.size == n_rows:
+        q25, q50, q75 = np.percentile(values, [25.0, 50.0, 75.0])
+        return float(q25), float(q50), float(q75)
+    positions = [(p / 100.0) * (n_rows - 1) for p in (25.0, 50.0, 75.0)]
+    min_idx = math.floor(positions[0])
+    max_idx = math.ceil(positions[2])
+    neg_mask = values < 0.0
+    pos_mask = values > 0.0
+    n_neg = int(np.count_nonzero(neg_mask))
+    n_pos = int(np.count_nonzero(pos_mask))
+    pos_start = n_rows - n_pos
+    if max_idx < pos_start and min_idx >= n_neg:
+        return 0.0, 0.0, 0.0
+    neg = np.sort(values[neg_mask]) if min_idx < n_neg else np.empty(0, dtype=np.float64)
+    pos = np.sort(values[pos_mask]) if max_idx >= pos_start else np.empty(0, dtype=np.float64)
+
+    def at(index: int) -> float:
+        if index < n_neg:
+            return float(neg[index])
+        if index >= pos_start:
+            return float(pos[index - pos_start])
+        return 0.0
+
+    out: list[float] = []
+    for pos_f in positions:
+        lo = math.floor(pos_f)
+        hi = math.ceil(pos_f)
+        v_lo = at(lo)
+        out.append(v_lo if lo == hi else v_lo + (pos_f - lo) * (at(hi) - v_lo))
+    return out[0], out[1], out[2]
+
+
+class FittedRobustScaling(FittedStep):
+    """A fitted robust normalisation: centre, scale and squash each listed covariate.
+
+    Each value ``x`` becomes ``z / sqrt(1 + (z / 3) ** 2)`` with
+    ``z = (x - median) / iqr``. For covariates whose absence means zero (counts and
+    scores), unstored entries represent ``x = 0``: when ``median == 0`` they stay
+    unstored ``0`` (preserving sparsity), and when ``median != 0`` they are transformed
+    from ``0`` so ordering is preserved. For covariates whose absence is unknown
+    (measurements), unstored entries are left alone, and a stored value that becomes
+    ``0`` stays stored.
+    """
+
+    __slots__ = ("_ids", "_iqrs", "_medians", "_missing_means_zero")
+
+    def __init__(
+        self,
+        covariate_ids: Sequence[int],
+        medians: Sequence[float],
+        iqrs: Sequence[float],
+        missing_means_zero: Sequence[bool] | None = None,
+    ) -> None:
+        ids = np.asarray(covariate_ids, dtype=np.int64)
+        order = np.argsort(ids, kind="stable")
+        self._ids = ids[order]
+        self._medians = np.asarray(medians, dtype=np.float64)[order]
+        self._iqrs = np.asarray(iqrs, dtype=np.float64)[order]
+        mmz = (
+            np.zeros(ids.size, dtype=np.bool_)
+            if missing_means_zero is None
+            else np.asarray(missing_means_zero, dtype=np.bool_)
+        )
+        self._missing_means_zero = mmz[order]
+        for array in (self._ids, self._medians, self._iqrs, self._missing_means_zero):
+            array.flags.writeable = False
+
+    def transform(self, features: Features) -> Features:
+        """Return the features with each listed covariate centred, scaled and squashed."""
+        from scipy.sparse import coo_matrix, csr_matrix
+
+        ids = _covariate_ids(features)
+        median = np.zeros(ids.size, dtype=np.float64)
+        iqr = np.ones(ids.size, dtype=np.float64)
+        listed = np.zeros(ids.size, dtype=bool)
+        fill_zero_mask = np.zeros(ids.size, dtype=bool)
+        if self._ids.size and ids.size:
+            where = np.minimum(np.searchsorted(self._ids, ids), self._ids.size - 1)
+            listed = self._ids[where] == ids
+            matched = where[listed]
+            median[listed] = self._medians[matched]
+            iqr[listed] = self._iqrs[matched]
+            fill_zero_mask[listed] = self._missing_means_zero[matched] & (
+                self._medians[matched] != 0.0
+            )
+        matrix = features.to_csr()
+        columns = matrix.indices
+        z = (matrix.data - median[columns]) / iqr[columns]
+        data = np.where(listed[columns], z / np.sqrt(1.0 + (z / 3.0) ** 2), matrix.data)
+        data.flags.writeable = False
+        scaled = csr_matrix((data, matrix.indices, matrix.indptr), shape=matrix.shape, copy=False)
+        n_rows = matrix.shape[0]
+        if n_rows > 0 and bool(np.any(fill_zero_mask)):
+            fill_cols = np.flatnonzero(fill_zero_mask)
+            by_column = _filter_csr_columns(matrix, fill_cols).tocsc()
+            fill_rows: list[NDArray[np.int64]] = []
+            fill_columns: list[NDArray[np.int64]] = []
+            fill_values: list[NDArray[np.float64]] = []
+            for col_pos, j in enumerate(fill_cols.tolist()):
+                start = int(by_column.indptr[col_pos])
+                end = int(by_column.indptr[col_pos + 1])
+                if end - start == n_rows:
+                    continue
+                mask = np.ones(n_rows, dtype=np.bool_)
+                mask[by_column.indices[start:end]] = False
+                missing = np.flatnonzero(mask).astype(np.int64, copy=False)
+                z0 = -median[j] / iqr[j]
+                v0 = float(z0 / math.sqrt(1.0 + (z0 / 3.0) ** 2))
+                fill_rows.append(missing)
+                fill_columns.append(np.full(missing.size, j, dtype=np.int64))
+                fill_values.append(np.full(missing.size, v0, dtype=np.float64))
+            if fill_rows:
+                stored = scaled.tocoo()
+                scaled = coo_matrix(
+                    (
+                        np.concatenate([stored.data, *fill_values]),
+                        (
+                            np.concatenate([stored.row, *fill_rows]),
+                            np.concatenate([stored.col, *fill_columns]),
+                        ),
+                    ),
+                    shape=matrix.shape,
+                ).tocsr()
+        events = getattr(features, "_events", None)
+        return Features.from_csr(
+            scaled,
+            features.reference,
+            row_ids=features.row_ids,
+            events=None if events is None else events.robust_scale_values(listed, median, iqr),
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return the JSON-compatible state of this fitted robust scaling step."""
+        return {
+            "covariate_ids": [int(i) for i in self._ids],
+            "medians": [float(m) for m in self._medians],
+            "iqrs": [float(q) for q in self._iqrs],
+            "missing_means_zero": [bool(flag) for flag in self._missing_means_zero],
+        }
+
+
+def fit_normalize_robust(features: Features) -> FittedRobustScaling:
+    """Learn the median and interquartile range of each non-binary covariate.
+
+    For covariates whose absence means zero (``missing_means_zero`` true or omitted),
+    implicit zeros in unstored rows are included in the median and interquartile range.
+    For covariates whose absence is unknown (``missing_means_zero`` false), quantiles
+    are taken over stored values only. An interquartile range of 0 counts as 1. Binary
+    covariates are left alone. Without an ``is_binary`` column in the reference, a
+    covariate counts as binary when every stored value is 1.
+    """
+    matrix = features.to_csr()
+    n_rows, n_cols = matrix.shape
+    if n_rows == 0 or n_cols == 0:
+        return FittedRobustScaling((), (), (), ())
+    ids = _covariate_ids(features)
+    reference = features.reference
+    binary: list[bool] | None = None
+    if "is_binary" in reference.column_names:
+        binary = [bool(b) for b in reference.column("is_binary").to_pylist()]
+        candidate_cols = np.array([j for j in range(n_cols) if not binary[j]], dtype=np.intp)
+        if candidate_cols.size == 0:
+            return FittedRobustScaling((), (), (), ())
+        by_column = _filter_csr_columns(matrix, candidate_cols).tocsc()
+    else:
+        candidate_cols = np.arange(n_cols, dtype=np.intp)
+        by_column = matrix.tocsc()
+    unknown = _absence_is_unknown(features)
+    chosen: list[int] = []
+    medians: list[float] = []
+    iqrs: list[float] = []
+    means_zero: list[bool] = []
+    for col_pos, column in enumerate(candidate_cols.tolist()):
+        values = by_column.data[by_column.indptr[col_pos] : by_column.indptr[col_pos + 1]]
+        if values.size == 0:
+            continue
+        if binary is None and bool(np.all(values == 1.0)):
+            continue
+        vals_f64 = values.astype(np.float64, copy=False)
+        mmz = not bool(unknown[column])
+        if mmz:
+            q25, q50, q75 = _percentiles_with_zeros(vals_f64, n_rows)
+        else:
+            q25, q50, q75 = (float(q) for q in np.percentile(vals_f64, [25.0, 50.0, 75.0]))
+        chosen.append(int(ids[column]))
+        medians.append(float(q50))
+        iqrs.append(float(q75 - q25) or 1.0)
+        means_zero.append(mmz)
+    return FittedRobustScaling(chosen, medians, iqrs, means_zero)
+
+
+def load_robust_scaling(state: Mapping[str, Any]) -> FittedRobustScaling:
+    """Rebuild a `FittedRobustScaling` from its state."""
+    ids = _int_list(state, "covariate_ids")
+    medians, iqrs = state.get("medians"), state.get("iqrs")
+
+    def numbers(values: object) -> bool:
+        return (
+            isinstance(values, list)
+            and len(values) == len(ids)
+            and all(isinstance(v, int | float) and not isinstance(v, bool) for v in values)
+        )
+
+    if (
+        not numbers(medians)
+        or not numbers(iqrs)
+        or not all(q > 0 for q in cast("list[float]", iqrs))
+    ):
+        raise DataError(
+            message(
+                "The fitted step's medians and ranges are not one number per covariate.",
+                "Each listed covariate is centred on its median and divided by its "
+                "interquartile range, which must be positive.",
+                "Load a model file written by prognos, without editing it.",
+                (type(medians).__name__, type(iqrs).__name__),
+            )
+        )
+    raw_mmz = state.get("missing_means_zero")
+    if raw_mmz is None:
+        mmz: list[bool] = [False] * len(ids)
+    elif (
+        isinstance(raw_mmz, list)
+        and len(raw_mmz) == len(ids)
+        and all(isinstance(v, bool) for v in raw_mmz)
+    ):
+        mmz = list(raw_mmz)
+    else:
+        raise DataError(
+            message(
+                "The fitted step's missing_means_zero flags are not one boolean per covariate.",
+                "Each listed covariate records whether absence means zero or missing.",
+                "Load a model file written by prognos, without editing it.",
+                type(raw_mmz).__name__,
+            )
+        )
+    return FittedRobustScaling(
+        ids,
+        [float(m) for m in cast("list[float]", medians)],
+        [float(q) for q in cast("list[float]", iqrs)],
+        mmz,
+    )
+
+
+def fit_remove_redundant(features: Features) -> FittedRemoval:
+    """Learn which covariates carry no information given the others.
+
+    First, covariates with the same value in every training row (including those that
+    are zero everywhere). Then, among the remaining binary covariates of one analysis
+    (reference columns ``analysis`` and ``is_binary``), if every row has exactly one of
+    them, the most frequent one (the smallest ``covariate_id`` on ties).
+
+    For a covariate whose absence is unknown, a stored 0 is a value: such a covariate is
+    constant only when it is absent everywhere or recorded in every row with one value.
+    """
+    matrix = features.to_csr()
+    n_rows, n_cols = matrix.shape
+    ids = _covariate_ids(features)
+    counts = _present_counts(features)
+    stored = np.bincount(matrix.indices, minlength=n_cols)
+    low = np.full(n_cols, np.inf)
+    high = np.full(n_cols, -np.inf)
+    np.minimum.at(low, matrix.indices, matrix.data)
+    np.maximum.at(high, matrix.indices, matrix.data)
+    # A column is constant when it is zero everywhere, or stored in every row with one value.
+    constant = (counts == 0) | ((stored == n_rows) & (low == high))
+    removed = set(ids[constant].tolist())
+
+    reference = features.reference
+    if n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
+        analysis = reference.column("analysis").to_pylist()
+        binary = [bool(b) for b in reference.column("is_binary").to_pylist()]
+        groups: dict[object, list[int]] = {}
+        for j in range(n_cols):
+            if binary[j] and not constant[j] and analysis[j] is not None:
+                groups.setdefault(analysis[j], []).append(j)
+        csc = matrix.tocsc()
+        for columns in groups.values():
+            sub = csc[:, columns].tocsr()
+            rows = np.repeat(np.arange(n_rows), np.diff(sub.indptr))
+            per_row = np.bincount(rows[sub.data != 0], minlength=n_rows)
+            if bool(np.all(per_row == 1)):
+                best = max(columns, key=lambda j: (int(counts[j]), -int(ids[j])))
+                removed.add(int(ids[best]))
+    return FittedRemoval(sorted(removed))
+
+
+class FittedImputation(FittedStep):
+    """A fitted step that fills in absent values of numeric covariates.
+
+    Only covariates whose absence does not mean zero are filled. A filled covariate
+    becomes a dense column; the other columns stay sparse. An indicator covariate, where
+    one was learned, is 1 for the rows that were filled.
+    """
+
+    __slots__ = ("_ids", "_indicators", "_method", "_values")
+
+    def __init__(
+        self,
+        method: str,
+        covariate_ids: Sequence[int],
+        values: Sequence[float],
+        indicators: Sequence[Mapping[str, Any]],
+    ) -> None:
+        self._method = method
+        self._ids = np.asarray(covariate_ids, dtype=np.int64)
+        self._values = np.asarray(values, dtype=np.float64)
+        self._indicators = tuple(dict(row) for row in indicators)
+        self._ids.flags.writeable = False
+        self._values.flags.writeable = False
+
+    def transform(self, features: Features) -> Features:
+        """Return the features with absent values filled in and indicators appended."""
+        if not self._ids.size:
+            return features
+        import pyarrow as pa
+        from scipy.sparse import coo_matrix, csr_matrix, hstack
+
+        ids = _covariate_ids(features)
+        position = {int(i): j for j, i in enumerate(ids.tolist())}
+        matrix = features.to_csr()
+        by_column = matrix.tocsc()
+        n_rows = matrix.shape[0]
+        fill_rows: list[NDArray[np.int64]] = []
+        fill_columns: list[NDArray[np.int64]] = []
+        fill_values: list[NDArray[np.float64]] = []
+        missing_by_source: dict[int, NDArray[np.int64]] = {}
+        for raw_cid, value in zip(self._ids.tolist(), self._values.tolist(), strict=True):
+            covariate_id = int(raw_cid)
+            j = position.get(covariate_id)
+            if j is None:
+                continue
+            start, end = by_column.indptr[j], by_column.indptr[j + 1]
+            # Every stored entry is a recorded value, also an exact 0.
+            present = by_column.indices[start:end].astype(np.int64, copy=False)
+            missing = np.setdiff1d(np.arange(n_rows, dtype=np.int64), present).astype(
+                np.int64, copy=False
+            )
+            missing_by_source[covariate_id] = missing
+            fill_rows.append(missing)
+            fill_columns.append(np.full(missing.size, j, dtype=np.int64))
+            fill_values.append(np.full(missing.size, value, dtype=np.float64))
+        if not fill_rows:
+            return features
+        # The filled cells are absent from the matrix, so the entries are joined rather than
+        # added: adding sparse matrices would drop the stored zeros.
+        stored = matrix.tocoo()
+        filled = coo_matrix(
+            (
+                np.concatenate([stored.data, *fill_values]),
+                (
+                    np.concatenate([stored.row, *fill_rows]),
+                    np.concatenate([stored.col, *fill_columns]),
+                ),
+            ),
+            shape=matrix.shape,
+        ).tocsr()
+        reference = features.reference
+        added = [
+            row
+            for row in self._indicators
+            if int(row["source_covariate_id"]) in missing_by_source
+            and int(row["covariate_id"]) not in position
+        ]
+        if added:
+            blocks = []
+            for row in added:
+                missing = missing_by_source[int(row["source_covariate_id"])]
+                blocks.append(
+                    coo_matrix(
+                        (np.ones(missing.size), (missing, np.zeros(missing.size, dtype=np.int64))),
+                        shape=(n_rows, 1),
+                    )
+                )
+            filled = hstack([filled, *blocks], format="csr")
+            rows = [{k: v for k, v in row.items() if k != "source_covariate_id"} for row in added]
+            reference = pa.concat_tables([reference, pa.Table.from_pylist(rows, reference.schema)])
+        events = getattr(features, "_events", None)
+        if events is not None and added:
+            events = events.append_static_columns(len(added))
+        return Features.from_csr(
+            csr_matrix(filled), reference, row_ids=features.row_ids, events=events
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return the method, the filled covariates with their values, and the indicators."""
+        return {
+            "method": self._method,
+            "covariate_ids": [int(i) for i in self._ids],
+            "values": [float(v) for v in self._values],
+            "indicators": [dict(row) for row in self._indicators],
+        }
+
+
+def fit_impute(features: Features, method: str, add_indicator: bool) -> FittedImputation:
+    """Learn the value to fill in for each numeric covariate whose absence is not a zero.
+
+    A covariate is present in a row where it is stored, even when the recorded value is
+    exactly 0; only rows where it is not stored are filled. Covariates that are never
+    present in the training rows are left alone: there is nothing to learn a value from.
+    """
+    from prognos._db.covariates import covariate_id as hashed_id
+
+    unknown = _absence_is_unknown(features)
+    if not bool(np.any(unknown)):
+        return FittedImputation(method, (), (), ())
+    reference = features.reference
+    rows = reference.to_pylist()
+    unknown_idx = np.flatnonzero(unknown)
+    by_column = _filter_csr_columns(features.to_csr(), unknown_idx).tocsc()
+    n_rows = features.n_rows
+    ids: list[int] = []
+    values: list[float] = []
+    indicators: list[dict[str, Any]] = []
+    for col_pos, j in enumerate(unknown_idx.tolist()):
+        row = rows[j]
+        start, end = by_column.indptr[col_pos], by_column.indptr[col_pos + 1]
+        # stored entries, a recorded 0 included
+        present = by_column.data[start:end].astype(np.float64, copy=False)
+        if not present.size:
+            continue
+        ids.append(int(row["covariate_id"]))
+        values.append(float(np.median(present) if method == "median" else np.mean(present)))
+        if add_indicator and present.size < n_rows:
+            indicators.append(
+                {
+                    **row,
+                    "covariate_id": hashed_id(["Impute.indicator", int(row["covariate_id"])]),
+                    "name": f"missing: {row['name']}",
+                    "analysis": "Impute",
+                    "is_binary": True,
+                    "missing_means_zero": True,
+                    "source_covariate_id": int(row["covariate_id"]),
+                }
+            )
+    return FittedImputation(method, ids, values, indicators)
+
+
+def load_imputation(state: Mapping[str, Any]) -> FittedImputation:
+    """Rebuild a `FittedImputation` from its state."""
+    ids = _int_list(state, "covariate_ids")
+    values = state.get("values")
+    indicators = state.get("indicators")
+    if (
+        not isinstance(values, list)
+        or len(values) != len(ids)
+        or not isinstance(indicators, list)
+        or not all(isinstance(row, Mapping) for row in indicators)
+    ):
+        raise DataError(
+            message(
+                "The fitted imputation's state is not one value per covariate with a list "
+                "of indicators.",
+                "The state is written by FittedStep.state and read back unchanged.",
+                "Load a model file written by prognos, without editing it.",
+                type(values).__name__,
+            )
+        )
+    return FittedImputation(
+        str(state.get("method", "median")), ids, [float(v) for v in values], indicators
+    )
+
+
+def _int_list(state: Mapping[str, Any], key: str) -> list[int]:
+    value = state.get(key) if isinstance(state, Mapping) else None
+    if not isinstance(value, list) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in value
+    ):
+        raise DataError(
+            message(
+                f"The fitted step's state has no list of integers under {key!r}.",
+                "The state is written by FittedStep.state and read back unchanged.",
+                "Load a model file written by prognos, without editing it.",
+                type(value).__name__,
+            )
+        )
+    return value
+
+
+def load_removal(state: Mapping[str, Any]) -> FittedRemoval:
+    """Rebuild a `FittedRemoval` from its state."""
+    return FittedRemoval(_int_list(state, "removed_covariate_ids"))
+
+
+def load_scaling(state: Mapping[str, Any]) -> FittedScaling:
+    """Rebuild a `FittedScaling` from its state."""
+    ids = _int_list(state, "covariate_ids")
+    factors = state.get("factors")
+    if (
+        not isinstance(factors, list)
+        or len(factors) != len(ids)
+        or not all(isinstance(f, int | float) and not isinstance(f, bool) for f in factors)
+        or not all(f > 0 for f in factors)
+    ):
+        raise DataError(
+            message(
+                "The fitted step's factors are not one positive number per covariate.",
+                "Each listed covariate is divided by its factor.",
+                "Load a model file written by prognos, without editing it.",
+                type(factors).__name__,
+            )
+        )
+    return FittedScaling(ids, [float(f) for f in factors])

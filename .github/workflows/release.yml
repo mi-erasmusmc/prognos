@@ -1,0 +1,195 @@
+name: Release wheels and sdist
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Which release artifacts to build"
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    name: Verify version metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify package versions match release tag
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          rs_ver = tomllib.loads(Path("rust/Cargo.toml").read_text())["package"]["version"]
+          init_text = Path("src/prognos/__init__.py").read_text()
+          m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+          assert m_init is not None, "__version__ not found in src/prognos/__init__.py"
+          mod_ver = m_init.group(1)
+          cff_text = Path("CITATION.cff").read_text()
+          m_cff = re.search(r'^version:\s*"?([^"\n]+)"?', cff_text, re.MULTILINE)
+          assert m_cff is not None, "version not found in CITATION.cff"
+          cff_ver = m_cff.group(1).strip()
+
+          versions = {py_ver, rs_ver, mod_ver, cff_ver}
+          assert len(versions) == 1, (
+              f"Version mismatch: pyproject={py_ver!r}, Cargo.toml={rs_ver!r}, "
+              f"__init__.py={mod_ver!r}, CITATION.cff={cff_ver!r}"
+          )
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              expected = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+              assert py_ver == expected, f"Tag {expected!r} does not match package version {py_ver!r}"
+              print(f"Verified tag v{expected} matches all version metadata")
+          else:
+              print(f"Verified all version metadata match ({py_ver})")
+          PY
+
+  linux:
+    needs: [check-version]
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: 2_28
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist
+
+  macos:
+    needs: [check-version]
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist
+
+  windows:
+    needs: [check-version]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-windows-x64
+          path: dist
+
+  sdist:
+    needs: [check-version]
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheels-sdist
+          path: dist
+
+  verify:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
+    needs: [linux, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: wheels-linux-x86_64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist-sdist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      - name: Smoke-test built abi3 wheel on Python 3.11, 3.13, and 3.14
+        run: |
+          shopt -s nullglob
+          wheels=(dist/prognos-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHEEL="${wheels[0]}"
+          for py in 3.11 3.13 3.14; do
+            uv run --python "${py}" --no-project --with "${WHEEL}" python -c \
+              "from pathlib import Path; import prognos as pg; from prognos._engine.native import native_module; assert native_module() is not None; assert (Path(pg.__file__).parent / 'py.typed').is_file(); print('${py} OK:', pg.__version__)"
+            uv run --python "${py}" --no-project --with "${WHEEL}" prognos --version
+          done
+      - name: Smoke-test source build from sdist on Python 3.12
+        run: |
+          shopt -s nullglob
+          sdists=(dist-sdist/prognos-*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          SDIST="${sdists[0]}"
+          uv run --python 3.12 --no-project --with "${SDIST}" python -c \
+            "from pathlib import Path; import prognos as pg; from prognos._engine.native import native_module; assert native_module() is not None; assert (Path(pg.__file__).parent / 'py.typed').is_file(); print('sdist OK:', pg.__version__)"
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-version, linux, macos, windows, sdist, verify]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/prognos/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

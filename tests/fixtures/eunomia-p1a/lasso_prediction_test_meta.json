@@ -1,0 +1,8 @@
+{
+  "modelType": "binary",
+  "targetId": 1,
+  "outcomeId": 3,
+  "timepoint": 365,
+  "tidyCovariates": true,
+  "featureEngineering": false
+}

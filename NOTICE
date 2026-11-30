@@ -1,0 +1,37 @@
+prognos
+Copyright 2026 Observational Health Data Sciences and Informatics
+
+This product includes software developed within the OHDSI (Observational Health
+Data Sciences and Informatics) community (https://www.ohdsi.org/), licensed
+under the Apache License, Version 2.0.
+
+This repository incorporates or adapts portions of the following Apache-2.0
+licensed OHDSI projects:
+
+- OHDSI/Circepy (https://github.com/OHDSI/Circepy)
+  Copyright 2025 OHDSI Community
+  Adapted in src/prognos/_cohorts/_fast_sqlrender.py (accelerated SqlRender
+  tokenization and pattern translation).
+
+- OHDSI/SqlRender (https://github.com/OHDSI/SqlRender)
+  Copyright Observational Health Data Sciences and Informatics
+  SqlRender translation semantics adapted via OHDSI/Circepy in
+  src/prognos/_cohorts/_fast_sqlrender.py.
+
+- OHDSI/FeatureExtraction (https://github.com/OHDSI/FeatureExtraction)
+  Copyright Observational Health Data Sciences and Informatics
+  Comorbidity risk score SQL definitions (Charlson, CHADS2, CHA2DS2-VASc, DCSI)
+  ported in src/prognos/_db/risk_scores.py.
+
+- OHDSI/Eunomia (https://github.com/OHDSI/Eunomia)
+  Copyright Observational Health Data Sciences and Informatics
+  Cohort table SQL ported in src/prognos/_db/eunomia.py; synthetic GiBleed
+  test fixtures in tests/fixtures/.
+
+- OHDSI/CohortGenerator (https://github.com/OHDSI/CohortGenerator)
+  Copyright Observational Health Data Sciences and Informatics
+  Synthetic ATLAS Circe cohort JSON test fixtures in tests/fixtures/cohorts/.
+
+- OHDSI/PLPBenchmarks (https://github.com/OHDSI/PLPBenchmarks)
+  Copyright Observational Health Data Sciences and Informatics
+  ATLAS Circe cohort JSON test fixtures in tests/fixtures/cohorts/plpbenchmarks/.

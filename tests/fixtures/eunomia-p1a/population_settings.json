@@ -1,0 +1,32 @@
+{
+  "binary": {
+    "binary": true,
+    "includeAllOutcomes": true,
+    "firstExposureOnly": false,
+    "washoutPeriod": 0,
+    "removeSubjectsWithPriorOutcome": true,
+    "priorOutcomeLookback": 99999,
+    "requireTimeAtRisk": true,
+    "minTimeAtRisk": 364,
+    "riskWindowStart": 1,
+    "startAnchor": "cohort start",
+    "riskWindowEnd": 365,
+    "endAnchor": "cohort start",
+    "restrictTarToCohortEnd": false
+  },
+  "cox": {
+    "binary": false,
+    "includeAllOutcomes": true,
+    "firstExposureOnly": false,
+    "washoutPeriod": 0,
+    "removeSubjectsWithPriorOutcome": true,
+    "priorOutcomeLookback": 99999,
+    "requireTimeAtRisk": false,
+    "minTimeAtRisk": 364,
+    "riskWindowStart": 1,
+    "startAnchor": "cohort start",
+    "riskWindowEnd": 365,
+    "endAnchor": "cohort start",
+    "restrictTarToCohortEnd": false
+  }
+}

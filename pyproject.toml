@@ -1,0 +1,222 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "prognos"
+version = "0.1.0"
+description = "Patient-level prediction on the OMOP Common Data Model"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "The prognos authors" }]
+keywords = ["OHDSI", "OMOP", "prediction", "observational health data"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Typing :: Typed",
+]
+# Core dependencies are kept to four.
+# No upper bounds: compatibility is handled in code and by scheduled CI on the oldest and
+# newest supported versions.
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pyarrow>=15",
+    "duckdb>=1.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/OHDSI/prognos"
+Repository = "https://github.com/OHDSI/prognos"
+Issues = "https://github.com/OHDSI/prognos/issues"
+Documentation = "https://ohdsi.github.io/prognos/"
+Changelog = "https://github.com/OHDSI/prognos/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+cohorts = ["ohdsi-circepy>=0.3.0"]
+# No lower bound: upstream's version metadata is 3.7.1.dev0 while the module reports 4.0.0.
+cyclops = ["ohdsi-cyclops"]
+xgboost = ["xgboost>=2.0"]
+lightgbm = ["lightgbm>=4.0"]
+torch = ["torch>=2.2", "safetensors>=0.4"]
+postgresql = ["adbc-driver-postgresql>=1.0", "adbc-driver-manager>=1.0"]
+adbc = ["adbc-driver-manager>=1.0"]
+databricks = ["databricks-sql-connector>=4.0"]
+plots = ["matplotlib>=3.8"]
+sklearn = ["scikit-learn>=1.4", "skops>=0.10"]
+
+[project.scripts]
+prognos = "prognos._cli:main"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.9.4,<2.0",
+    "ty>=0.0.107",
+    "ruff>=0.6",
+    "pytest>=8",
+    "pytest-xdist>=3.8",
+    "hypothesis>=6.100",
+    "scipy-stubs>=1.14",
+    "pyarrow-stubs>=15",
+    "import-linter>=2.1",
+    "pre-commit>=3.7",
+    "scikit-learn>=1.4",
+    "skops>=0.10",
+    "xgboost>=2.0",
+    "lightgbm>=4.0",
+]
+docs = [
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.26",
+]
+
+# Cyclops' Python package is not on PyPI yet, so development installs build it from
+# the upstream repository. Remove this when wheels are published.
+[tool.uv.sources]
+ohdsi-cyclops = { git = "https://github.com/OHDSI/Cyclops", branch = "develop", subdirectory = "python" }
+
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+python-source = "src"
+module-name = "prognos._native"
+exclude = ["src/prognos/_native*.so", "src/prognos/_native*.pyd"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["src/prognos"]
+
+[[tool.ty.overrides]]
+include = [
+    "src/prognos/_analysis/study.py",
+    "src/prognos/_backends/_torch_types.py",
+    "src/prognos/_backends/boosting.py",
+    "src/prognos/_backends/cyclops.py",
+    "src/prognos/_backends/lightgbm.py",
+    "src/prognos/_backends/sklearn.py",
+    "src/prognos/_backends/torch_backend.py",
+    "src/prognos/_backends/torch_data.py",
+    "src/prognos/_backends/torch_io.py",
+    "src/prognos/_backends/torch_models.py",
+    "src/prognos/_cohorts/*.py",
+    "src/prognos/_database.py",
+    "src/prognos/_db/connection.py",
+    "src/prognos/_evaluation.py",
+    "src/prognos/_plots.py",
+]
+
+[tool.ty.overrides.rules]
+import-not-found = "ignore"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src"]
+# rust/ is the native crate.
+extend-exclude = ["rust"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "D", "ANN", "RUF"]
+ignore = ["D105", "D107", "RUF009"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+"src/prognos/models.py" = ["ANN401"]
+"src/prognos/_database.py" = ["ANN401"]
+"src/prognos/_backends/*" = ["ANN401"]
+
+[tool.pytest.ini_options]
+addopts = "--doctest-modules --strict-markers -n auto --maxprocesses=12 --dist worksteal"
+testpaths = ["tests", "src"]
+markers = [
+    "boosting: needs the optional XGBoost backend",
+    "cohorts: needs the optional ohdsi-circepy cohort-generation backend",
+    "cyclops: needs the optional Cyclops backend",
+    "gpu: needs a CUDA or MPS GPU",
+    "lightgbm: needs the optional LightGBM backend",
+    "postgresql: needs a PostgreSQL server (Docker)",
+    "ohdsi_servers: needs OHDSI test server credentials (CDM5_* env vars)",
+    "sklearn: needs the optional scikit-learn and skops backend",
+    "slow: end-to-end journeys and heavy integration tests (deselected locally unless --runslow, -m slow, -k, or node id is passed; always run in CI)",
+    "torch: needs the optional PyTorch and safetensors backend",
+]
+
+# Module architecture layer rules. A new module is added to its layer here.
+[tool.importlinter]
+root_package = "prognos"
+exclude_type_checking_imports = true
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: interfaces, orchestration, stages, backends, domain"
+type = "layers"
+layers = [
+    "prognos._cli : prognos.bridge : prognos.types",
+    "prognos._analysis",
+    "prognos._validation",
+    "prognos._results : prognos._report : prognos._ledger",
+    "prognos._model : prognos._prepared : prognos._coefficients : prognos._evaluation : prognos._diagnostics",
+    "prognos._persistence",
+    "prognos._data : prognos._split : prognos._fitting : prognos._export",
+    "prognos._database : prognos._db : prognos._cohorts : prognos._engine : prognos._backends : prognos._metrics : prognos._plots",
+    "prognos._problem : prognos.covariates : prognos.preprocessing : prognos.models : prognos._tuning : prognos.extend : prognos._provenance : prognos._errors : prognos._codec : prognos._seeds : prognos._progress",
+    "prognos._sqlopt",
+]
+# Built-in specifications reach their backend/db implementation from inside methods.
+ignore_imports = [
+    "prognos.models -> prognos._backends.**",
+    "prognos.preprocessing -> prognos._backends.**",
+    "prognos.covariates -> prognos._db.**",
+    "prognos.extend -> prognos._engine.**",
+    "prognos.extend -> prognos._db.**",
+]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+name = "Nothing imports the bridge"
+type = "forbidden"
+source_modules = ["prognos._analysis", "prognos._validation", "prognos._data", "prognos._split", "prognos._model", "prognos._evaluation", "prognos._diagnostics", "prognos._database", "prognos._cli"]
+forbidden_modules = ["prognos.bridge"]
+
+[[tool.importlinter.contracts]]
+name = "sqlopt has zero prognos or third-party imports"
+type = "forbidden"
+source_modules = ["prognos._sqlopt"]
+forbidden_modules = [
+    "prognos._problem",
+    "prognos.covariates",
+    "prognos.preprocessing",
+    "prognos.models",
+    "prognos._tuning",
+    "prognos.extend",
+    "prognos._provenance",
+    "prognos._errors",
+    "prognos._codec",
+    "prognos._seeds",
+    "prognos._progress",
+    "prognos._database",
+    "prognos._db",
+    "prognos._cohorts",
+    "numpy",
+    "scipy",
+    "pyarrow",
+    "duckdb",
+    "adbc_driver_postgresql",
+    "psycopg",
+    "psycopg2",
+    "pyodbc",
+    "databricks",
+    "circe",
+]

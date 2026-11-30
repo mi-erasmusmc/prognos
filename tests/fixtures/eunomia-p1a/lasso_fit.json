@@ -1,0 +1,45 @@
+{
+  "finalModelParameters": {
+    "variance": 0.124606669850229,
+    "log_likelihood": -610.475014081313
+  },
+  "hyperParamSearch": [
+    {
+      "metric": "AUC",
+      "fold": "CV",
+      "value": 0.69522869783875,
+      "startingVariance": 0.01,
+      "lowerLimit": 0.01,
+      "upperLimit": 20,
+      "tolerance": 2e-06
+    },
+    {
+      "metric": "AUC",
+      "fold": "Fold1",
+      "value": 0.685695642486552,
+      "startingVariance": 0.01,
+      "lowerLimit": 0.01,
+      "upperLimit": 20,
+      "tolerance": 2e-06
+    },
+    {
+      "metric": "AUC",
+      "fold": "Fold2",
+      "value": 0.704507113982876,
+      "startingVariance": 0.01,
+      "lowerLimit": 0.01,
+      "upperLimit": 20,
+      "tolerance": 2e-06
+    },
+    {
+      "metric": "AUC",
+      "fold": "Fold3",
+      "value": 0.695483337046822,
+      "startingVariance": 0.01,
+      "lowerLimit": 0.01,
+      "upperLimit": 20,
+      "tolerance": 2e-06
+    }
+  ],
+  "baselineSurvival": null
+}

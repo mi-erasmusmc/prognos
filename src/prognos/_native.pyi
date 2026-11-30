@@ -1,0 +1,446 @@
+"""Type stubs for the compiled Rust extension ``prognos._native``."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+def filter_csr_columns(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    keep: NDArray[Any],
+    n_cols: int,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def take_csr_rows(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    positions: NDArray[Any],
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def scale_csr_data(
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    scale: NDArray[Any],
+) -> NDArray[Any]: ...
+def normalize_max_csr(
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_cols: int,
+) -> NDArray[Any]: ...
+def covariate_summary_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    outcome: NDArray[Any],
+    is_binary: NDArray[Any],
+    n_cols: int,
+) -> tuple[
+    NDArray[Any],
+    NDArray[Any],
+    NDArray[Any],
+    NDArray[Any],
+    NDArray[Any],
+    NDArray[Any],
+]: ...
+def build_csr_from_chunks(
+    row_chunks: Sequence[NDArray[Any]],
+    col_chunks: Sequence[NDArray[Any]],
+    val_chunks: Sequence[NDArray[Any]],
+    row_ids: NDArray[Any],
+    covariate_ids: NDArray[Any],
+    is_binary: NDArray[Any],
+    all_cols_known: bool,
+    as_float32: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def prepare_csr_dense_zeros(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    dense_cols: NDArray[Any],
+    drop_zero: NDArray[Any],
+    n_cols: int,
+    fill_value: float = 0.0,
+    as_float32: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def csr_to_csc_chunk(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    first_col: int,
+    last_col: int,
+    inv_order: NDArray[Any] | None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def present_counts_csr(
+    indices: NDArray[Any],
+    data: NDArray[np.float32] | NDArray[np.float64],
+    unknown: NDArray[Any] | None,
+    n_cols: int,
+) -> NDArray[Any]: ...
+def remap_covariates_chunks(
+    row_chunks: Sequence[NDArray[Any]],
+    cov_chunks: Sequence[NDArray[Any]],
+    val_chunks: Sequence[NDArray[Any]],
+    day_chunks: Sequence[NDArray[Any]] | None,
+    cohort_row_ids: NDArray[Any],
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any] | None]: ...
+def unique_int64_chunks(chunks: Sequence[NDArray[Any]]) -> NDArray[Any]: ...
+def map_int64_chunks_to_ids(
+    chunks: Sequence[NDArray[Any]],
+    keys: NDArray[Any],
+    ids: NDArray[Any],
+) -> NDArray[Any]: ...
+def filter_row_key_by_flag(
+    row_chunks: Sequence[NDArray[Any]],
+    key_chunks: Sequence[NDArray[Any]],
+    flag_chunks: Sequence[NDArray[Any]],
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def sort_covariates_chunks(
+    row_chunks: Sequence[NDArray[Any]],
+    cov_chunks: Sequence[NDArray[Any]],
+    val_chunks: Sequence[NDArray[Any]],
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None: ...
+def csr_finite_and_indicators(
+    indices: NDArray[Any],
+    data: NDArray[np.float32] | NDArray[np.float64],
+    n_cols: int,
+) -> tuple[bool, bool, NDArray[np.bool_]]: ...
+
+class CsrStreamBuilder:
+    def __init__(
+        self,
+        row_ids: NDArray[np.int64],
+        covariate_ids: NDArray[np.int64],
+        is_binary: NDArray[np.bool_],
+        all_cols_known: bool,
+        as_float32: bool = False,
+    ) -> None: ...
+    def count_batch(self, rows: NDArray[Any], cols: NDArray[Any] | None = None) -> None: ...
+    def prepare_fill(self) -> int: ...
+    def fill_batch(self, rows: NDArray[Any], cols: NDArray[Any], vals: NDArray[Any]) -> None: ...
+    def finish(self) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+
+class PresentCountsAccumulator:
+    def __init__(
+        self,
+        row_ids: NDArray[np.int64],
+        covariate_ids: NDArray[np.int64],
+        is_binary: NDArray[np.bool_],
+        absence_is_unknown: NDArray[np.bool_],
+    ) -> None: ...
+    def update_batch(self, rows: NDArray[Any], cols: NDArray[Any], vals: NDArray[Any]) -> bool: ...
+    def finish(self) -> NDArray[np.int64] | None: ...
+
+class ParquetColumnStatsAccumulator:
+    def __init__(
+        self,
+        row_ids: NDArray[np.int64],
+        covariate_ids: NDArray[np.int64],
+        is_binary: NDArray[np.bool_],
+        absence_is_unknown: NDArray[np.bool_],
+        residual: NDArray[np.float64] | None = None,
+    ) -> None: ...
+    def update_batch(self, rows: NDArray[Any], cols: NDArray[Any], vals: NDArray[Any]) -> bool: ...
+    def finish(
+        self,
+    ) -> (
+        tuple[
+            NDArray[np.int64],
+            NDArray[np.int64],
+            NDArray[np.float64],
+            NDArray[np.bool_],
+            NDArray[np.float64],
+            NDArray[np.float64] | None,
+        ]
+        | None
+    ): ...
+
+class CscBandStreamer:
+    def __init__(
+        self,
+        row_ids: NDArray[np.int64],
+        covariate_ids: NDArray[np.int64],
+        is_binary: NDArray[np.bool_],
+        scale: NDArray[np.float64],
+        col_nnz: NDArray[np.int64],
+        col_is_indicator: NDArray[np.bool_],
+        band_starts: NDArray[np.int64],
+        inv_order: NDArray[np.int32] | None = None,
+        spill_dir: str | None = None,
+    ) -> None: ...
+    def push_batch(self, rows: NDArray[Any], cols: NDArray[Any], vals: NDArray[Any]) -> bool: ...
+    def finish_push(self) -> bool: ...
+    def take_band(
+        self, band_idx: int
+    ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+
+class ParquetLinearDotAccumulator:
+    def __init__(
+        self,
+        row_ids: NDArray[np.int64],
+        covariate_ids: NDArray[np.int64],
+        is_binary: NDArray[np.bool_],
+        scale: NDArray[np.float64],
+        weights: NDArray[np.float64],
+    ) -> None: ...
+    def update_batch(self, rows: NDArray[Any], cols: NDArray[Any], vals: NDArray[Any]) -> bool: ...
+    def finish(self) -> NDArray[np.float64] | None: ...
+
+def parquet_covariate_summary(
+    path: str,
+    row_ids: NDArray[np.int64],
+    outcome: NDArray[np.bool_],
+    covariate_ids: NDArray[np.int64],
+    is_binary: NDArray[np.bool_],
+    max_threads: int = 16,
+) -> (
+    tuple[
+        NDArray[np.int64],
+        NDArray[np.int64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ]
+    | None
+): ...
+def parquet_multi_fold_stats(
+    path: str,
+    row_ids: NDArray[np.int64],
+    fold_of_row: NDArray[np.int16],
+    n_folds: int,
+    covariate_ids: NDArray[np.int64],
+    is_binary: NDArray[np.bool_],
+    absence_is_unknown: NDArray[np.bool_],
+    fold_residuals: Sequence[NDArray[np.float64]] | None = None,
+    max_threads: int = 16,
+) -> (
+    list[
+        tuple[
+            NDArray[np.int64],
+            NDArray[np.int64],
+            NDArray[np.float64],
+            NDArray[np.bool_],
+            NDArray[np.float64],
+            NDArray[np.float64] | None,
+        ]
+    ]
+    | None
+): ...
+def parquet_stream_csc_bands(
+    path: str,
+    row_ids: NDArray[np.int64],
+    covariate_ids: NDArray[np.int64],
+    is_binary: NDArray[np.bool_],
+    scale: NDArray[np.float64],
+    col_nnz: NDArray[np.int64],
+    col_is_indicator: NDArray[np.bool_],
+    band_starts: NDArray[np.int64],
+    inv_order: NDArray[np.int32] | None = None,
+    spill_dir: str | None = None,
+    max_threads: int = 8,
+) -> CscBandStreamer | None: ...
+def parquet_linear_dot(
+    path: str,
+    row_ids: NDArray[np.int64],
+    covariate_ids: NDArray[np.int64],
+    is_binary: NDArray[np.bool_],
+    scale: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    max_threads: int = 16,
+) -> NDArray[np.float64] | None: ...
+
+class CovariateSummaryAccumulator:
+    def __init__(
+        self,
+        row_ids: NDArray[np.int64],
+        outcome: NDArray[np.bool_],
+        covariate_ids: NDArray[np.int64],
+        is_binary: NDArray[np.bool_],
+    ) -> None: ...
+    def update_batch(self, rows: NDArray[Any], cols: NDArray[Any], vals: NDArray[Any]) -> bool: ...
+    def finish(
+        self,
+    ) -> (
+        tuple[
+            NDArray[np.int64],
+            NDArray[np.int64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+        ]
+        | None
+    ): ...
+
+def build_ancestor_csr(
+    descendants: NDArray[Any],
+    ancestors: NDArray[Any],
+    excluded: NDArray[np.int64] | None = None,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]: ...
+def pack_flag_columns(flag_cols: Sequence[NDArray[Any]]) -> NDArray[np.uint64]: ...
+def partition_concept_base(
+    row_chunks: Sequence[NDArray[Any]],
+    concept_chunks: Sequence[NDArray[Any]],
+    flag_chunks_by_window: Sequence[Sequence[NDArray[Any]]],
+    n_buckets: int,
+) -> list[tuple[NDArray[np.int32], NDArray[np.int64], NDArray[np.uint64]]]: ...
+def expand_concept_bucket(
+    rows: NDArray[Any],
+    concepts: NDArray[Any],
+    masks: NDArray[np.uint64],
+    desc_keys: NDArray[np.int64],
+    edge_offsets: NDArray[np.int64],
+    edge_ancestors: NDArray[np.int64],
+    excluded: NDArray[np.int64] | None = None,
+    n_flags: int = 0,
+    has_enclosing: bool = True,
+) -> tuple[
+    list[tuple[NDArray[np.int32], NDArray[np.int64]]],
+    list[NDArray[np.int64]],
+]: ...
+def binary_metrics_weighted(
+    counts: NDArray[Any],
+    person: NDArray[Any],
+    risk: NDArray[Any],
+    y: NDArray[Any],
+    x: NDArray[Any],
+    x2: NDArray[Any],
+    risk_g: NDArray[Any],
+    x_g: NDArray[Any],
+    x2_g: NDArray[Any],
+    starts: NDArray[Any],
+    l1p_i_g: NDArray[Any],
+    p_i_g: NDArray[Any],
+    l1p_s_g: NDArray[Any],
+    p_s_g: NDArray[Any],
+    has_ties: bool,
+    extreme: int,
+    start_intercept: float,
+    start_slope_a: float,
+    start_slope_b: float,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def smoothed_calibration_weighted(
+    counts: NDArray[Any],
+    weights: NDArray[Any] | None,
+    person: NDArray[Any],
+    order: NDArray[Any] | None,
+    risk: NDArray[Any],
+    y: NDArray[Any],
+    starts: NDArray[Any],
+    support_low: NDArray[Any],
+    support_high: NDArray[Any],
+    curve_grid: NDArray[Any],
+) -> tuple[NDArray[Any], NDArray[Any], int]: ...
+def survival_metrics_weighted(
+    counts: NDArray[Any],
+    person: NDArray[Any],
+    day: NDArray[Any],
+    event: NDArray[Any],
+    event_idx: NDArray[Any],
+    event_day: NDArray[Any],
+    size: int,
+    horizons: Sequence[int],
+    last_risk: NDArray[Any],
+    conc_key: NDArray[Any],
+    conc_events: NDArray[Any],
+    conc_event_key: NDArray[Any],
+    conc_n_keys: int,
+    conc_levels: Sequence[
+        tuple[
+            NDArray[Any],
+            NDArray[Any] | None,
+            NDArray[Any] | None,
+            NDArray[Any],
+            NDArray[Any] | None,
+        ]
+    ],
+    max_later: int,
+    grid: Sequence[int],
+    grid_case: NDArray[Any],
+    grid_control: NDArray[Any],
+    h_scalars: Sequence[tuple[int, bool, int, float, float, float]],
+    h_arrays: Sequence[
+        tuple[
+            tuple[
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+            ],
+            tuple[
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+                NDArray[Any],
+            ],
+        ]
+    ],
+    h_smooth: Sequence[
+        tuple[
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+        ]
+    ]
+    | None,
+    smoothed: bool,
+    curve_grid: NDArray[Any],
+) -> tuple[NDArray[Any], NDArray[Any], int, NDArray[Any]]: ...
+def binary_bootstrap_batch(
+    counts_batch: NDArray[Any],
+    groups: Sequence[
+        tuple[
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            NDArray[Any],
+            bool,
+            int,
+            float,
+            float,
+            float,
+        ]
+    ],
+    smooth: tuple[
+        NDArray[Any],
+        NDArray[Any],
+        NDArray[Any],
+        NDArray[Any],
+        NDArray[Any],
+        NDArray[Any],
+    ]
+    | None,
+    curve_grid: NDArray[Any],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def survival_bootstrap_batch(
+    counts_batch: NDArray[Any],
+    groups: Sequence[tuple[Any, ...]],
+    curve_grid: NDArray[Any],
+) -> tuple[list[NDArray[np.float64]], NDArray[np.float64]]: ...

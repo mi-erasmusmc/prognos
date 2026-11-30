@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+dist/
+*.duckdb
+*.parquet
+!tests/fixtures/**/*.parquet
+site/
+.env
+.env.*
+rust/target/
+src/prognos/_native*.so
+src/prognos/_native*.pyd
