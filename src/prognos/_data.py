@@ -674,6 +674,74 @@ class CovariateData:
                     return None
         return acc.finish()
 
+    def _present_counts(self, *, row_ids: NDArray[np.int64]) -> NDArray[np.int64]:
+        """Return per-column present counts over ``row_ids`` without materializing long Arrow.
+
+        Matches ``RemoveRareCovariates``: a covariate with ``missing_means_zero=True`` counts
+        non-zero entries; a covariate with ``missing_means_zero=False`` counts stored entries
+        (including recorded zeros).
+        """
+        import pyarrow as pa
+
+        n_cols = int(self._reference.num_rows)
+        rows = np.asarray(row_ids, dtype=np.int64)
+        if n_cols == 0 or rows.size == 0:
+            return np.zeros(n_cols, dtype=np.int64)
+        if rows.size > 1 and not bool(np.all(rows[1:] > rows[:-1])):
+            rows = np.unique(rows)
+
+        if self._path is not None:
+            streamed = self._try_stream_present_counts(row_ids=rows)
+            if streamed is not None:
+                return streamed
+
+        unk: NDArray[np.bool_] | None = None
+        if "missing_means_zero" in self._reference.column_names:
+            zero_col = self._reference.column("missing_means_zero")
+            if zero_col.null_count:
+                zero_col = zero_col.fill_null(pa.scalar(True, type=pa.bool_()))
+            unk_arr = ~np.asarray(zero_col.to_numpy(zero_copy_only=False), dtype=np.bool_)
+            if bool(np.any(unk_arr)):
+                unk = unk_arr
+
+        native = native_module()
+        if self._csr is not None:
+            self._validate_row_ids(rows)
+            mapped = self._map_row_ids(rows)
+            if mapped.size == self._csr.shape[0] and bool(
+                np.array_equal(mapped, np.arange(mapped.size, dtype=np.int64))
+            ):
+                indices, values = self._csr.indices, self._csr.data
+            elif native is not None:
+                _, indices, values = native.take_csr_rows(
+                    self._csr.indptr, self._csr.indices, self._csr.data, mapped
+                )
+            else:
+                sub = self._csr[mapped]
+                indices, values = sub.indices, sub.data
+        else:
+            ref_ids = np.asarray(
+                self._reference.column("covariate_id").to_numpy(zero_copy_only=False),
+                dtype=np.int64,
+            )
+            sub = self._to_csr(row_ids=rows, covariate_ids=ref_ids, dtype="float64")
+            indices, values = sub.indices, sub.data
+
+        if values.size == 0:
+            return np.zeros(n_cols, dtype=np.int64)
+        if native is not None:
+            counts_native: NDArray[np.int64] = native.present_counts_csr(
+                indices, values, unk, n_cols
+            )
+            return counts_native
+        if not bool(np.any(values == 0)):
+            return np.bincount(indices, minlength=n_cols).astype(np.int64)
+        if unk is None:
+            return np.bincount(indices[values != 0], minlength=n_cols).astype(np.int64)
+        nonzero = np.bincount(indices[values != 0], minlength=n_cols)
+        stored = np.bincount(indices, minlength=n_cols)
+        return np.where(unk, stored, nonzero).astype(np.int64)
+
     def _to_events(
         self,
         *,
