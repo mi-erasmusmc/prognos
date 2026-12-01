@@ -1174,15 +1174,27 @@ def _subgroup_levels(table: pa.Table, variable: str) -> list[tuple[str, NDArray[
     if variable not in table.column_names:
         return []
     column = table[variable]
+    if column.null_count == len(column):
+        return []
     if pa.types.is_dictionary(column.type):
         column = column.cast(column.type.value_type)
-    recorded = column.is_valid().to_numpy(zero_copy_only=False)
-    text = column.cast(pa.string()).to_numpy(zero_copy_only=False)
-    names, inverse = np.unique(text[recorded].astype(str), return_inverse=True)
-    codes = np.full(len(text), -1, dtype=np.intp)
-    codes[recorded] = inverse.reshape(-1)
-    order = range(len(names))
-    return [(f"{variable}={names[i]}", np.flatnonzero(codes == i)) for i in order]
+    if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+        column = column.cast(pa.string())
+    enc = column.combine_chunks().dictionary_encode()
+    dict_vals = [str(v) for v in enc.dictionary.to_pylist()]
+    if not dict_vals:
+        return []
+    codes = np.asarray(
+        enc.indices.fill_null(pa.scalar(-1, type=enc.indices.type)).to_numpy(zero_copy_only=False),
+        dtype=np.int32,
+    )
+    order = sorted(range(len(dict_vals)), key=lambda i: dict_vals[i])
+    result: list[tuple[str, NDArray[np.intp]]] = []
+    for i in order:
+        rows = np.flatnonzero(codes == i)
+        if rows.size:
+            result.append((f"{variable}={dict_vals[i]}", rows))
+    return result
 
 
 _BOOTSTRAP_WORK_THRESHOLD = 50_000_000
@@ -1319,6 +1331,33 @@ def _run_bootstrap(
         return [item for part in parts for item in part]
 
 
+def _pcg64_states(
+    streams: Sequence[np.random.SeedSequence],
+) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]] | None:
+    """Extract NumPy PCG64 ``(state_hi, state_lo, inc_hi, inc_lo)`` for each stream, or ``None``."""
+    if not streams:
+        empty = np.zeros(0, dtype=np.uint64)
+        return empty, empty, empty, empty
+    probe = np.random.default_rng(streams[0]).bit_generator
+    if not isinstance(probe, np.random.PCG64) or probe.state.get("bit_generator") != "PCG64":
+        return None
+    n = len(streams)
+    s_hi = np.empty(n, dtype=np.uint64)
+    s_lo = np.empty(n, dtype=np.uint64)
+    i_hi = np.empty(n, dtype=np.uint64)
+    i_lo = np.empty(n, dtype=np.uint64)
+    mask = 0xFFFF_FFFF_FFFF_FFFF
+    for idx, stream in enumerate(streams):
+        st = np.random.PCG64(stream).state["state"]
+        s = int(st["state"])
+        inc = int(st["inc"])
+        s_hi[idx] = s >> 64
+        s_lo[idx] = s & mask
+        i_hi[idx] = inc >> 64
+        i_lo[idx] = inc & mask
+    return s_hi, s_lo, i_hi, i_lo
+
+
 def _bootstrap_counts_batch(
     streams: Sequence[np.random.SeedSequence], n_persons: int
 ) -> NDArray[Any]:
@@ -1434,17 +1473,39 @@ def _evaluate_binary(
     person_index = person_index.reshape(-1).astype(np.intp)
     n_persons = int(np.max(person_index)) + 1 if person_index.size else 0
 
-    groups: list[tuple[str | None, BinaryKernel]] = [
-        (None, BinaryKernel(risk, outcome, person_index))
-    ]
-    group_rows: list[NDArray[np.intp]] = [np.arange(risk.size, dtype=np.intp)]
-    sizes: list[tuple[str, int, int]] = []
+    sub_levels: list[tuple[str, NDArray[np.intp]]] = []
     for variable in dict.fromkeys(subgroups):
-        for name, rows in _subgroup_levels(table, variable):
-            groups.append((name, BinaryKernel(risk[rows], outcome[rows], person_index[rows])))
-            group_rows.append(rows)
-            sizes.append((name, int(rows.size), int(outcome[rows].sum())))
-    points = [kernel.metrics() for _, kernel in groups]
+        sub_levels.extend(_subgroup_levels(table, variable))
+
+    def _build_binary_item(
+        item: tuple[str | None, NDArray[np.intp] | None],
+    ) -> tuple[str | None, BinaryKernel, tuple[NDArray[np.float64], dict[str, str]]]:
+        name, rows = item
+        k = (
+            BinaryKernel(risk, outcome, person_index)
+            if rows is None
+            else BinaryKernel(risk[rows], outcome[rows], person_index[rows])
+        )
+        return name, k, k.metrics()
+
+    work_items: list[tuple[str | None, NDArray[np.intp] | None]] = [(None, None), *sub_levels]
+    with _single_thread_blas():
+        if len(work_items) >= 2 and risk.size >= 20_000:
+            n_init_workers = min(len(work_items), os.cpu_count() or 1, 8)
+            with ThreadPoolExecutor(max_workers=n_init_workers) as pool:
+                built = list(pool.map(_build_binary_item, work_items))
+        else:
+            built = [_build_binary_item(item) for item in work_items]
+
+    groups: list[tuple[str | None, BinaryKernel]] = [(name, k) for name, k, _ in built]
+    points = [pt for _, _, pt in built]
+    group_rows: list[NDArray[np.intp]] = [
+        np.arange(risk.size, dtype=np.intp),
+        *(rows for _, rows in sub_levels),
+    ]
+    sizes: list[tuple[str, int, int]] = [
+        (name, int(rows.size), int(outcome[rows].sum())) for name, rows in sub_levels
+    ]
 
     full_detail = detail == "full"
     smoother: SmoothedCalibration | None = None
@@ -1478,7 +1539,29 @@ def _evaluate_binary(
         root = np.random.SeedSequence(derive_seed(seed, "evaluate.bootstrap"))
         streams = root.spawn(bootstrap_samples)
         native = native_module()
-        if native is not None and smoother is not None:
+        pcg = (
+            _pcg64_states(streams)
+            if (
+                native is not None
+                and n_persons <= 0xFFFF_FFFF
+                and hasattr(native, "binary_bootstrap_pcg64")
+            )
+            else None
+        )
+        if native is not None and pcg is not None:
+            group_specs = [kernel._native_spec() for _, kernel in groups]
+            smooth_spec = None if smoother is None else smoother._native_spec()
+            n_groups = len(groups)
+            s_hi, s_lo, i_hi, i_lo = pcg
+            out_values, out_smoothed, out_curve = native.binary_bootstrap_pcg64(
+                s_hi, s_lo, i_hi, i_lo, n_persons, group_specs, smooth_spec, CURVE_GRID
+            )
+            for g in range(n_groups):
+                lower[g], upper[g] = percentile_interval(out_values[g], confidence_level)
+            if smoother is not None:
+                smoothed_lower, smoothed_upper = percentile_interval(out_smoothed, confidence_level)
+                curve_lower, curve_upper = percentile_interval(out_curve, confidence_level)
+        elif native is not None and smoother is not None:
             group_specs = [kernel._native_spec() for _, kernel in groups]
             smooth_spec = smoother._native_spec()
             n_groups = len(groups)
@@ -1720,20 +1803,45 @@ def _evaluate_survival(
         )
 
     full_detail = detail == "full"
-    groups: list[tuple[str | None, SurvivalKernel]] = [(None, kernel(None, smoothed=full_detail))]
-    group_rows: list[NDArray[np.intp]] = [np.arange(day.size, dtype=np.intp)]
+    sub_levels_s: list[tuple[str, NDArray[np.intp]]] = []
+    for variable in dict.fromkeys(subgroups):
+        sub_levels_s.extend(_subgroup_levels(table, variable))
+
+    def _build_surv_item(
+        item: tuple[str | None, NDArray[np.intp] | None, bool],
+    ) -> tuple[str | None, SurvivalKernel, Any]:
+        name, rows, do_smooth = item
+        k = kernel(rows, smoothed=do_smooth)
+        return name, k, k.metrics()
+
+    surv_work: list[tuple[str | None, NDArray[np.intp] | None, bool]] = [
+        (None, None, full_detail),
+        *((name, rows, False) for name, rows in sub_levels_s),
+    ]
+    with _single_thread_blas():
+        if len(surv_work) >= 2 and day.size >= 20_000:
+            n_init_workers = min(len(surv_work), os.cpu_count() or 1, 8)
+            with ThreadPoolExecutor(max_workers=n_init_workers) as pool:
+                built_s = list(pool.map(_build_surv_item, surv_work))
+        else:
+            built_s = [_build_surv_item(item) for item in surv_work]
+
+    groups: list[tuple[str | None, SurvivalKernel]] = [(name, k) for name, k, _ in built_s]
+    points = [pt for _, _, pt in built_s]
+    group_rows: list[NDArray[np.intp]] = [
+        np.arange(day.size, dtype=np.intp),
+        *(rows for _, rows in sub_levels_s),
+    ]
     sizes: list[tuple[str, int, int]] = []
     sub_h_counts: dict[tuple[str, int], tuple[int, int, int]] = {}
-    for variable in dict.fromkeys(subgroups):
-        for name, rows in _subgroup_levels(table, variable):
-            groups.append((name, kernel(rows, smoothed=False)))
-            group_rows.append(rows)
-            sizes.append((name, int(rows.size), int(event[rows].sum())))
-            for h in horizons:
-                ev_h = int(np.count_nonzero(event[rows] & (day[rows] <= h)))
-                cen_h = int(np.count_nonzero(~event[rows] & (day[rows] < h)))
-                sub_h_counts[(name, int(h))] = (int(rows.size), ev_h, cen_h)
-    points = [k.metrics() for _, k in groups]
+    for name, rows in sub_levels_s:
+        ev_r = event[rows]
+        day_r = day[rows]
+        sizes.append((name, int(rows.size), int(ev_r.sum())))
+        for h in horizons:
+            ev_h = int(np.count_nonzero(ev_r & (day_r <= h)))
+            cen_h = int(np.count_nonzero(~ev_r & (day_r < h)))
+            sub_h_counts[(name, int(h))] = (int(rows.size), ev_h, cen_h)
     main = groups[0][1]
 
     extras = [m for m in extra_metrics if m.outcome_type == "survival"]
@@ -1763,7 +1871,32 @@ def _evaluate_survival(
         streams = root.spawn(bootstrap_samples)
         native = native_module()
         raw_specs = [k._native_spec() for _, k in groups] if native is not None else []
-        if native is not None and full_detail and all(spec is not None for spec in raw_specs):
+        pcg_s = (
+            _pcg64_states(streams)
+            if (
+                native is not None
+                and n_persons <= 0xFFFF_FFFF
+                and all(spec is not None for spec in raw_specs)
+                and hasattr(native, "survival_bootstrap_pcg64")
+            )
+            else None
+        )
+        if native is not None and pcg_s is not None:
+            surv_specs = [spec for spec in raw_specs if spec is not None]
+            n_groups = len(groups)
+            s_hi, s_lo, i_hi, i_lo = pcg_s
+            out_values, out_curves = native.survival_bootstrap_pcg64(
+                s_hi, s_lo, i_hi, i_lo, n_persons, surv_specs, CURVE_GRID
+            )
+            for g in range(n_groups):
+                lower[g], upper[g] = percentile_interval(out_values[g], confidence_level)
+            if full_detail:
+                flat_lower, flat_upper = percentile_interval(
+                    out_curves.reshape(bootstrap_samples, -1), confidence_level
+                )
+                curve_lower = flat_lower.reshape(len(horizons), CURVE_GRID.size)
+                curve_upper = flat_upper.reshape(len(horizons), CURVE_GRID.size)
+        elif native is not None and full_detail and all(spec is not None for spec in raw_specs):
             surv_specs = [spec for spec in raw_specs if spec is not None]
             n_groups = len(groups)
             out_values = [

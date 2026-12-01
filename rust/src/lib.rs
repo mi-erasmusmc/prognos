@@ -1,8 +1,10 @@
 //! Compiled Rust extension module for prognos sparse matrix and evaluation kernels.
 
+mod concordance;
 mod csr;
 mod metrics;
 mod parquet_fast;
+mod pcg64;
 mod preprocess;
 
 use pyo3::prelude::*;
@@ -38,11 +40,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(csr::pack_flag_columns, m)?)?;
     m.add_function(wrap_pyfunction!(csr::partition_concept_base, m)?)?;
     m.add_function(wrap_pyfunction!(csr::expand_concept_bucket, m)?)?;
+    m.add_function(wrap_pyfunction!(concordance::build_concordance_native, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::binary_metrics_weighted, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::binary_bootstrap_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::binary_bootstrap_pcg64, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::smoothed_calibration_weighted, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_metrics_weighted, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_bootstrap_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::survival_bootstrap_pcg64, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::remove_redundant_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::robust_scale_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::impute_csr, m)?)?;

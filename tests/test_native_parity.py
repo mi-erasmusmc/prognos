@@ -1840,3 +1840,150 @@ def test_csr_stream_builder_parallel_run_length_parity(tmp_path: Path) -> None:
         assert np.array_equal(got.indptr, ref.indptr)
         assert np.array_equal(got.indices, ref.indices)
         assert np.allclose(got.data, ref.data, rtol=1e-6, atol=1e-6)
+
+
+def test_concordance_native_builder_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native parallel linear-radix _Concordance builder matches pure-Python identically."""
+    from prognos._metrics import _Concordance
+
+    rng = np.random.default_rng(2025)
+    cases = [
+        # Heavy ties in both day and risk
+        (
+            rng.integers(1, 30, size=600, dtype=np.int64),
+            rng.random(600) < 0.35,
+            np.round(rng.random(600), 1),
+            25,
+        ),
+        # Continuous risks & large day span (> 262_144 triggers sort fallback)
+        (
+            rng.integers(1, 400_000, size=400, dtype=np.int64),
+            rng.random(400) < 0.25,
+            rng.random(400),
+            300_000,
+        ),
+        # No events before horizon
+        (
+            np.full(50, 100, dtype=np.int64),
+            np.zeros(50, dtype=np.bool_),
+            rng.random(50),
+            50,
+        ),
+        # Single key
+        (
+            np.full(40, 10, dtype=np.int64),
+            np.ones(40, dtype=np.bool_),
+            rng.random(40),
+            10,
+        ),
+    ]
+    for day, event, risk, last in cases:
+        nat, py = _both(
+            monkeypatch, lambda d=day, e=event, r=risk, h=last: _Concordance(d, e, r, h)
+        )
+        assert nat._n_keys == py._n_keys
+        assert np.array_equal(nat._events, py._events)
+        w = rng.integers(0, 4, size=day.size).astype(np.float64)
+        lo_nat, la_nat = nat.sums(w)
+        lo_py, la_py = py.sums(w)
+        assert np.allclose(lo_nat, lo_py, rtol=1e-13, atol=1e-13)
+        assert np.allclose(la_nat, la_py, rtol=1e-13, atol=1e-13)
+
+
+def test_pcg64_bootstrap_and_tiled_ibs_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full-core Rust PCG64 bootstrap + fused log_loss + tiled IBS matches Python & legacy batch."""
+    import prognos as pg
+    import prognos._evaluation as eval_mod
+    from prognos._model import Predictions
+
+    rng = np.random.default_rng(77)
+    n = 400
+    # Include multi-row persons, ties, subgroups, and null subgroup values
+    person_id = rng.integers(1, 260, size=n, dtype=np.int64)
+    risk = np.clip(np.round(rng.beta(1.5, 6.0, size=n), 3), 1e-4, 1 - 1e-4)
+    outcome = (rng.random(n) < risk).astype(np.int64)
+    sex = pa.array(
+        [None if i % 25 == 0 else ("female" if i % 2 == 0 else "male") for i in range(n)],
+        type=pa.string(),
+    )
+    age = pa.array(rng.integers(25, 85, size=n).astype(np.float64), type=pa.float64())
+
+    bin_tbl = pa.table(
+        {
+            "row_id": pa.array(np.arange(1, n + 1, dtype=np.int64)),
+            "person_id": pa.array(person_id, pa.int64()),
+            "index_date": pa.array(np.full(n, 18000, dtype=np.int32), type=pa.date32()),
+            "outcome": pa.array(outcome, pa.int64()),
+            "days_at_risk": pa.array(np.full(n, 365, dtype=np.int64)),
+            "risk": pa.array(risk, pa.float64()),
+            "age": age,
+            "sex": sex,
+        }
+    )
+    bin_preds = Predictions._create(bin_tbl, outcome_type="binary", horizons=(365,), label="test")
+
+    horizons = (180, 365)
+    grid = (60, 120, 180, 240, 300, 365)
+    lam = rng.gamma(1.5, 0.001, size=n)
+    t_ev = rng.exponential(1.0 / lam)
+    t_cn = rng.uniform(50, 500, size=n)
+    day = np.maximum(1, np.floor(np.minimum(t_ev, t_cn))).astype(np.int64)
+    ev = (t_ev <= t_cn).astype(np.int64)
+    surv_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(1, n + 1, dtype=np.int64)),
+        "person_id": pa.array(person_id, pa.int64()),
+        "index_date": pa.array(np.full(n, 18000, dtype=np.int32), type=pa.date32()),
+        "outcome": pa.array(ev, pa.int64()),
+        "days_at_risk": pa.array(day, pa.int64()),
+        "age": age,
+        "sex": sex,
+    }
+    for h in horizons:
+        surv_cols[f"risk_{h}"] = pa.array(
+            np.clip(1.0 - np.exp(-lam * h), 1e-4, 1 - 1e-4), pa.float64()
+        )
+    for g in grid:
+        surv_cols[f"risk_grid_{g}"] = pa.array(
+            np.clip(1.0 - np.exp(-lam * g), 1e-4, 1 - 1e-4), pa.float64()
+        )
+    surv_preds = Predictions._create(
+        pa.table(surv_cols), outcome_type="survival", label="test", horizons=horizons, grid=grid
+    )
+
+    def assert_eval_close(a: pg.Evaluation, b: pg.Evaluation) -> None:
+        assert len(a._values) == len(b._values)
+        for va, vb in zip(a._values, b._values, strict=True):
+            assert (va.metric, va.horizon, va.subgroup) == (vb.metric, vb.horizon, vb.subgroup)
+            for field in ("value", "lower", "upper"):
+                xa, xb = getattr(va, field), getattr(vb, field)
+                if xa is None or xb is None:
+                    assert xa is xb
+                else:
+                    assert abs(xa - xb) < 1e-10, f"{va.metric} {field}: {xa} vs {xb}"
+
+    for preds in (bin_preds, surv_preds):
+        for detail in ("full", "metrics_only"):
+            ev_pcg = pg.evaluate(
+                preds,
+                bootstrap_samples=35,
+                subgroups=("sex", "age_group"),
+                detail=detail,
+                seed=19,
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(eval_mod, "_pcg64_states", lambda _streams: None)
+                ev_legacy = pg.evaluate(
+                    preds,
+                    bootstrap_samples=35,
+                    subgroups=("sex", "age_group"),
+                    detail=detail,
+                    seed=19,
+                )
+            assert_eval_close(ev_pcg, ev_legacy)
+            ev_nat, ev_py = _both(
+                monkeypatch,
+                lambda p=preds, d=detail: pg.evaluate(
+                    p, bootstrap_samples=35, subgroups=("sex", "age_group"), detail=d, seed=19
+                ),
+            )
+            assert_eval_close(ev_nat, ev_py)

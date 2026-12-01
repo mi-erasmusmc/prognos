@@ -377,15 +377,21 @@ class BinaryKernel:
         self,
         risk: NDArray[np.float64],
         outcome: NDArray[np.bool_],
-        person_index: NDArray[np.intp] | None = None,
+        person_index: NDArray[np.int32 | np.intp] | None = None,
     ) -> None:
         risk = np.asarray(risk, dtype=np.float64)
         order = np.argsort(risk, kind="stable")
         self._risk = risk[order]
         self._y = np.asarray(outcome, dtype=np.float64)[order]
-        self._person = (
-            order if person_index is None else np.asarray(person_index, dtype=np.intp)[order]
-        )
+        idx_dtype: type[np.int32] | type[np.intp] = np.int32 if risk.size < 2**31 - 1 else np.intp
+        if person_index is None:
+            self._person: NDArray[np.int32 | np.intp] = order.astype(idx_dtype, copy=False)
+        else:
+            p_ord = np.asarray(person_index, dtype=np.intp)[order]
+            p_dtype: type[np.int32] | type[np.intp] = (
+                np.int32 if (p_ord.size == 0 or int(np.max(p_ord)) < 2**31 - 1) else np.intp
+            )
+            self._person = p_ord.astype(p_dtype, copy=False)
         p15 = np.clip(self._risk, 1e-15, 1.0 - 1e-15)
         self._logloss = -(self._y * np.log(p15) + (1.0 - self._y) * np.log1p(-p15))
         clipped = np.clip(self._risk, _RISK_CLIP, 1.0 - _RISK_CLIP)
@@ -399,9 +405,11 @@ class BinaryKernel:
             new_group = np.empty(risk.size, dtype=bool)
             new_group[0] = True
             np.not_equal(self._risk[1:], self._risk[:-1], out=new_group[1:])
-            self._starts = np.flatnonzero(new_group)
+            self._starts: NDArray[np.int32 | np.intp] = np.flatnonzero(new_group).astype(
+                idx_dtype, copy=False
+            )
         else:
-            self._starts = np.zeros(0, dtype=np.intp)
+            self._starts = np.zeros(0, dtype=idx_dtype)
         self._has_ties = self._starts.size < risk.size
         if self._has_ties:
             self._risk_g = self._risk[self._starts]
@@ -412,11 +420,24 @@ class BinaryKernel:
             self._x_g = self._x
             self._x2_g = self._x2
         # The recalibration fits start from the calibrated model; the unweighted call
-        # replaces these with the fitted coefficients.
+        # replaces these with the fitted coefficients. Both `_linear` (pure-Python fallback
+        # only) and `_step0_cache` are built lazily so native paths skip unused allocations.
         self._intercept = 0.0
         self._slope = (0.0, 1.0)
-        self._linear = self._linear_rows()
-        self._step0_cache = self._build_step0_cache()
+        self._linear: NDArray[np.float64] | None = None
+        self._step0_cache: (
+            tuple[
+                NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]
+            ]
+            | None
+        ) = None
+
+    def _ensure_step0_cache(
+        self,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        if self._step0_cache is None:
+            self._step0_cache = self._build_step0_cache()
+        return self._step0_cache
 
     def _build_step0_cache(
         self,
@@ -472,7 +493,7 @@ class BinaryKernel:
 
     def _native_spec(self) -> tuple[Any, ...]:
         """Return kernel arrays and scalar starts for batched native bootstrap."""
-        l1p_i_g, p_i_g, l1p_s_g, p_s_g = self._step0_cache
+        l1p_i_g, p_i_g, l1p_s_g, p_s_g = self._ensure_step0_cache()
         return (
             self._person,
             self._risk,
@@ -492,6 +513,7 @@ class BinaryKernel:
             self._intercept,
             self._slope[0],
             self._slope[1],
+            self._logloss,
         )
 
     def metrics(
@@ -515,7 +537,7 @@ class BinaryKernel:
         reasons: dict[str, str] = {}
         if counts is not None and (native := native_module()) is not None:
             counts_arr = np.ascontiguousarray(counts, dtype=np.float64)
-            l1p_i_g, p_i_g, l1p_s_g, p_s_g = self._step0_cache
+            l1p_i_g, p_i_g, l1p_s_g, p_s_g = self._ensure_step0_cache()
             out_values, codes = native.binary_metrics_weighted(
                 counts_arr,
                 self._person,
@@ -549,12 +571,20 @@ class BinaryKernel:
                 out_full[8] = np.nan
                 decoded["log_loss"] = "There are no entries to evaluate."
             return out_full, decoded
+        sums: NDArray[np.float64] | None = None
         if counts is None:
             w = np.ones(self.n)
+            total = float(self.n)
+            n_pos = float(self._y.sum())
+            expected = float(self._risk.sum())
+            diff = self._risk - self._y
+            squared = _dot(diff, diff)
         else:
             w = np.asarray(counts, dtype=np.float64)[self._person]
-        sums = self._linear @ w
-        total, n_pos, expected, squared = (float(s) for s in sums[:4])
+            if self._linear is None:
+                self._linear = self._linear_rows()
+            sums = self._linear @ w
+            total, n_pos, expected, squared = (float(s) for s in sums[:4])
         if total <= 0:
             for name in BINARY_METRICS:
                 reasons[name] = "There are no entries to evaluate."
@@ -635,6 +665,7 @@ class BinaryKernel:
             start = math.log(n_pos / expected) if expected > 0 else 0.0
             intercept = self._fit_intercept(n_g, pos_g, start, None, store=True)
         else:
+            assert sums is not None
             first = (float(sums[11]), float(sums[4]), float(sums[5]))
             intercept = self._fit_intercept(n_g, pos_g, self._intercept, first, store=False)
         if intercept.reason is None:
@@ -650,6 +681,7 @@ class BinaryKernel:
                 a0 = intercept.intercept if intercept.reason is None else 0.0
                 slope = self._fit_slope(n_g, pos_g, neg_g, (a0, 1.0), None, store=True)
             else:
+                assert sums is not None
                 first_s = (float(sums[12]), *(float(v) for v in sums[6:11]))
                 slope = self._fit_slope(n_g, pos_g, neg_g, self._slope, first_s, store=False)
             if slope.reason is None:
@@ -657,7 +689,7 @@ class BinaryKernel:
             else:
                 reasons["calibration_slope"] = slope.reason
         if store:
-            self._linear = self._linear_rows()
+            self._linear = None
             self._step0_cache = self._build_step0_cache()
         return values, reasons
 
@@ -1118,7 +1150,7 @@ class SmoothedCalibration:
         self,
         risk: NDArray[np.float64],
         outcome: NDArray[np.bool_],
-        person_index: NDArray[np.intp] | None = None,
+        person_index: NDArray[np.int32 | np.intp] | None = None,
     ) -> None:
         risk = np.asarray(risk, dtype=np.float64)
         order = np.argsort(risk, kind="stable")
@@ -1883,6 +1915,23 @@ class _Concordance:
         last: int,
     ) -> None:
         n = day.size
+        native = native_module()
+        if native is not None and n < 2**31 - 1 and hasattr(native, "build_concordance_native"):
+            key_i32, n_keys, events_i64, event_key_i32, levels, max_later = (
+                native.build_concordance_native(
+                    np.ascontiguousarray(day, dtype=np.int64),
+                    np.ascontiguousarray(event, dtype=np.bool_),
+                    np.ascontiguousarray(risk, dtype=np.float64),
+                    int(last),
+                )
+            )
+            self._key = key_i32
+            self._n_keys = int(n_keys)
+            self._events = events_i64.astype(np.intp, copy=False)
+            self._event_key = event_key_i32
+            self._levels = levels
+            self._max_later = int(max_later)
+            return
         key = 2 * day.astype(np.int64) + (~event).astype(np.int64)
         keys, key_code = np.unique(key, return_inverse=True)
         key_code = key_code.reshape(-1).astype(np.int64)
@@ -2001,13 +2050,13 @@ class _Horizon:
     risk: NDArray[np.float64]
     case: NDArray[np.float64]
     control: NDArray[np.float64]
-    order: NDArray[np.intp]
-    starts: NDArray[np.intp]
+    order: NDArray[np.int32 | np.intp]
+    starts: NDArray[np.int32 | np.intp]
     has_ties: bool
     brier_case: NDArray[np.float64]
     brier_control: NDArray[np.float64]
-    case_rows: NDArray[np.intp]
-    control_rows: NDArray[np.intp]
+    case_rows: NDArray[np.int32 | np.intp]
+    control_rows: NDArray[np.int32 | np.intp]
     case_x: NDArray[np.float64]
     control_x: NDArray[np.float64]
     case_x2: NDArray[np.float64]
@@ -2015,7 +2064,7 @@ class _Horizon:
     case_expected: NDArray[np.float64]
     control_expected: NDArray[np.float64]
     extreme: int
-    known_rows: NDArray[np.intp]
+    known_rows: NDArray[np.int32 | np.intp]
     smoother: SmoothedCalibration | None
 
 
@@ -2140,13 +2189,17 @@ class SurvivalKernel:
         self._event = event
         self._event_idx = np.flatnonzero(event)
         self._event_day = day[self._event_idx]
-        self._person = (
-            np.arange(n) if person_index is None else np.asarray(person_index, dtype=np.intp)
-        )
+        if person_index is None:
+            p_dtype: type[np.int32] | type[np.intp] = np.int32 if n < 2**31 - 1 else np.intp
+            self._person: NDArray[np.int32 | np.intp] = np.arange(n, dtype=p_dtype)
+        else:
+            p_arr = np.asarray(person_index, dtype=np.intp)
+            p_dtype = np.int32 if (p_arr.size == 0 or int(np.max(p_arr)) < 2**31 - 1) else np.intp
+            self._person = p_arr.astype(p_dtype, copy=False)
         self._horizons = tuple(int(h) for h in horizons)
         self._size = max(int(np.max(day, initial=0)), self._horizons[-1], max(grid, default=0)) + 2
         self._smoothed = smoothed
-        self._last_risk = risks[:, -1]
+        self._last_risk = np.ascontiguousarray(risks[:, -1])
         self._concordance = _Concordance(day, event, self._last_risk, self._horizons[-1])
         # Starting points of the calibration fits per horizon (intercept fit, slope fit);
         # the unweighted call replaces them with the point estimates.
@@ -2180,21 +2233,25 @@ class SurvivalKernel:
         self._prepared = [self._prepare(risks[:, k], h) for k, h in enumerate(self._horizons)]
 
     def _prepare(self, risk: NDArray[np.float64], h: int) -> _Horizon:
+        risk = np.ascontiguousarray(risk, dtype=np.float64)
         day, event = self._day, self._event
+        idx_dtype: type[np.int32] | type[np.intp] = np.int32 if risk.size < 2**31 - 1 else np.intp
         case = event & (day <= h)
         control = ~case & (day >= h)
-        order = np.argsort(risk, kind="stable")
+        order = np.argsort(risk, kind="stable").astype(idx_dtype, copy=False)
         sorted_risk = risk[order]
         if risk.size:
             new_group = np.empty(risk.size, dtype=bool)
             new_group[0] = True
             np.not_equal(sorted_risk[1:], sorted_risk[:-1], out=new_group[1:])
-            starts = np.flatnonzero(new_group)
+            starts: NDArray[np.int32 | np.intp] = np.flatnonzero(new_group).astype(
+                idx_dtype, copy=False
+            )
         else:
-            starts = np.zeros(0, dtype=np.intp)
-        case_rows = np.flatnonzero(case)
-        control_rows = np.flatnonzero(control)
-        known = np.flatnonzero(case | control)
+            starts = np.zeros(0, dtype=idx_dtype)
+        case_rows = np.flatnonzero(case).astype(idx_dtype, copy=False)
+        control_rows = np.flatnonzero(control).astype(idx_dtype, copy=False)
+        known = np.flatnonzero(case | control).astype(idx_dtype, copy=False)
         x = _cloglog(risk)
         expected = -np.log1p(-np.clip(risk, 0.0, 1.0 - _RISK_CLIP))
         case_x = x[case_rows]
