@@ -405,9 +405,41 @@ class Partition:
                 )
         row_id = np.asarray(table.column("row_id").to_numpy(zero_copy_only=False), np.int64)
         person = np.asarray(table.column("person_id").to_numpy(zero_copy_only=False), np.int64)
-        labels = np.array([str(p) for p in table.column("part").to_pylist()], dtype=object)
-        names, codes = np.unique(labels, return_inverse=True)
-        bad = [str(n) for n in names if not _PART.fullmatch(str(n))]
+        part_col = table.column("part")
+        part_type = part_col.type
+        is_str_part = (
+            pa.types.is_string(part_type)
+            or pa.types.is_large_string(part_type)
+            or (
+                pa.types.is_dictionary(part_type)
+                and (
+                    pa.types.is_string(part_type.value_type)
+                    or pa.types.is_large_string(part_type.value_type)
+                )
+            )
+        )
+        if is_str_part:
+            import pyarrow.compute as pc
+
+            part_str_col = (
+                part_col.cast(pa.string()) if not pa.types.is_string(part_type) else part_col
+            )
+            encoded_raw = pc.dictionary_encode(part_str_col)
+            encoded = (
+                encoded_raw.combine_chunks()
+                if isinstance(encoded_raw, pa.ChunkedArray)
+                else encoded_raw
+            )
+            assert isinstance(encoded, pa.DictionaryArray)
+            names_list = [str(n) for n in encoded.dictionary.to_pylist()]
+            codes = np.asarray(encoded.indices.to_numpy(zero_copy_only=False), dtype=np.intp)
+            labels_obj: NDArray[np.object_] | None = None
+        else:
+            part_str_col = None
+            labels_obj = np.array([str(p) for p in part_col.to_pylist()], dtype=object)
+            names_arr, codes = np.unique(labels_obj, return_inverse=True)
+            names_list = [str(n) for n in names_arr.tolist()]
+        bad = [n for n in names_list if not _PART.fullmatch(n)]
         if bad:
             raise DataError(
                 message(
@@ -417,54 +449,82 @@ class Partition:
                     bad[0],
                 )
             )
-        values = [_TEST if n == "test" else _UNUSED if n == "unused" else int(n[5:]) for n in names]
+        values = [
+            _TEST if n == "test" else _UNUSED if n == "unused" else int(n[5:]) for n in names_list
+        ]
         fold = np.array(values, dtype=np.int64)[codes]
-        n_folds = int(np.max(fold, initial=-1)) + 1
-        if np.unique(fold[fold >= 0]).size != n_folds:
+        distinct_folds = {v for v in values if v >= 0}
+        n_folds = (max(distinct_folds) + 1) if distinct_folds else 0
+        if len(distinct_folds) != n_folds:
             raise DataError(
                 message(
                     "The folds of the partition are not numbered from fold_0 without gaps.",
                     "Fold k is addressed by its index from 0 to n_folds - 1.",
                     "Number the folds fold_0, fold_1, and so on.",
-                    sorted(str(n) for n in names if str(n).startswith("fold_")),
+                    sorted(n for n in names_list if n.startswith("fold_")),
                 )
             )
-        order = np.argsort(row_id, kind="stable")
-        row_id, person, fold, labels = row_id[order], person[order], fold[order], labels[order]
-        repeated = row_id[1:] == row_id[:-1]
-        if bool(np.any(repeated)):
-            raise DataError(
-                message(
-                    "A row_id appears more than once in the partition.",
-                    "Each cohort entry belongs to exactly one part.",
-                    "Pass one row per cohort entry.",
-                    int(row_id[1:][repeated][0]),
+        already_strictly_sorted = row_id.size <= 1 or bool(np.all(row_id[1:] > row_id[:-1]))
+        if not already_strictly_sorted:
+            order = np.argsort(row_id, kind="stable")
+            row_id, person, fold = row_id[order], person[order], fold[order]
+            repeated = row_id[1:] == row_id[:-1]
+            if bool(np.any(repeated)):
+                raise DataError(
+                    message(
+                        "A row_id appears more than once in the partition.",
+                        "Each cohort entry belongs to exactly one part.",
+                        "Pass one row per cohort entry.",
+                        int(row_id[1:][repeated][0]),
+                    )
                 )
-            )
+        else:
+            order = None
         used = fold != _UNUSED
-        by_person = np.lexsort((fold[used], person[used]))
-        p, f = person[used][by_person], fold[used][by_person]
-        clash = (p[1:] == p[:-1]) & (f[1:] != f[:-1])
-        if bool(np.any(clash)):
-            n_clashing = int(np.unique(p[1:][clash]).size)
-            raise DataError(
-                message(
-                    "A person appears in more than one part of the partition.",
-                    "Entries of one person in two parts would leak information between "
-                    "training and evaluation.",
-                    "Assign all of a person's entries to the same part.",
-                    f"{safe_log_count(n_clashing)} persons in multiple parts",
-                )
-            )
+        p_used = person[used]
+        if p_used.size > 1:
+            if bool(np.all(p_used[1:] > p_used[:-1])):
+                clash_any = False
+            else:
+                f_used = fold[used]
+                if bool(np.all(p_used[1:] >= p_used[:-1])):
+                    p, f = p_used, f_used
+                else:
+                    by_person = np.lexsort((f_used, p_used))
+                    p, f = p_used[by_person], f_used[by_person]
+                clash = (p[1:] == p[:-1]) & (f[1:] != f[:-1])
+                clash_any = bool(np.any(clash))
+                if clash_any:
+                    n_clashing = int(np.unique(p[1:][clash]).size)
+                    raise DataError(
+                        message(
+                            "A person appears in more than one part of the partition.",
+                            "Entries of one person in two parts would leak information between "
+                            "training and evaluation.",
+                            "Assign all of a person's entries to the same part.",
+                            f"{safe_log_count(n_clashing)} persons in multiple parts",
+                        )
+                    )
         partition = cls.__new__(cls)
         row_id.flags.writeable = False
         fold.flags.writeable = False
+        if is_str_part:
+            assert part_str_col is not None
+            part_str = (
+                part_str_col.take(pa.array(order, type=pa.int64()))
+                if order is not None
+                else part_str_col
+            )
+        else:
+            assert labels_obj is not None
+            part_str = pa.array(labels_obj if order is None else labels_obj[order], pa.string())
         stored = pa.table(
-            {
-                "row_id": pa.array(row_id, pa.int64()),
-                "person_id": pa.array(person, pa.int64()),
-                "part": pa.array(labels, pa.string()),
-            }
+            [
+                pa.array(row_id, pa.int64()),
+                pa.array(person, pa.int64()),
+                part_str,
+            ],
+            names=["row_id", "person_id", "part"],
         )
         object.__setattr__(partition, "_table", stored)
         object.__setattr__(partition, "_row_id", row_id)
@@ -1185,9 +1245,25 @@ def _partition(population: pa.Table, split: Split, *, seed: int, tar_end: int) -
     row_id = np.asarray(population.column("row_id").to_numpy(zero_copy_only=False), np.int64)
     person = np.asarray(population.column("person_id").to_numpy(zero_copy_only=False), np.int64)
     outcome = np.asarray(population.column("outcome").to_numpy(zero_copy_only=False), np.bool_)
-    persons, inverse = np.unique(person, return_inverse=True)
-    n_persons = persons.size
-    has_outcome = np.bincount(inverse, weights=outcome, minlength=n_persons) > 0
+    if person.size <= 1 or bool(np.all(person[1:] > person[:-1])):
+        persons = person
+        inverse = np.arange(person.size, dtype=np.intp)
+        n_persons = persons.size
+        has_outcome = outcome
+    elif bool(np.all(person[1:] >= person[:-1])):
+        new_p = np.empty(person.size, dtype=np.bool_)
+        new_p[0] = True
+        np.not_equal(person[1:], person[:-1], out=new_p[1:])
+        persons = person[new_p]
+        inverse = np.empty(person.size, dtype=np.intp)
+        inverse[0] = 0
+        np.cumsum(new_p[1:], out=inverse[1:])
+        n_persons = persons.size
+        has_outcome = np.bincount(inverse, weights=outcome, minlength=n_persons) > 0
+    else:
+        persons, inverse = np.unique(person, return_inverse=True)
+        n_persons = persons.size
+        has_outcome = np.bincount(inverse, weights=outcome, minlength=n_persons) > 0
     step_seed = derive_seed(seed, "split")
     unused = np.zeros(row_id.size, dtype=np.bool_)
     tf, k = float(split.test_fraction), split.folds

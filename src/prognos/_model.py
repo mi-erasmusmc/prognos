@@ -452,7 +452,7 @@ class Predictions:
         tables = [p._table.select(common_cols) for p in items]
         combined = pa.concat_tables(tables)
         row_ids = np.asarray(combined.column("row_id").to_numpy(zero_copy_only=False), np.int64)
-        if row_ids.size != np.unique(row_ids).size:
+        if not _all_unique_int(row_ids):
             raise DataError(
                 message(
                     "Cannot concatenate Predictions with overlapping row_id values.",
@@ -2422,7 +2422,7 @@ def predict(
                 )
             )
         rows = raw_rows.astype(np.int64, copy=False)
-        if np.unique(rows).size != rows.size:
+        if not _all_unique_int(rows):
             raise DataError(
                 message(
                     "The row ids contain duplicates.",
@@ -2913,15 +2913,43 @@ def _column(
     return values if positions is None else values[positions]
 
 
+def _all_unique_int(arr: NDArray[Any]) -> bool:
+    """Return True when every integer entry in a 1D array is unique (O(n) fast path if sorted)."""
+    if arr.size <= 1:
+        return True
+    if bool(np.all(arr[1:] > arr[:-1])):
+        return True
+    return int(np.unique(arr).size) == int(arr.size)
+
+
 def _positions(population: pa.Table, rows: NDArray[np.int64]) -> NDArray[np.int64]:
     """Return where each ``row_id`` of ``rows`` is in the population table."""
-    row_ids = _column(population, "row_id", None).astype(np.int64)
-    order = np.argsort(row_ids, kind="stable")
-    found = np.searchsorted(row_ids[order], rows)
-    found = np.minimum(found, len(row_ids) - 1) if len(row_ids) else found
-    positions: NDArray[np.int64] = order[found] if len(row_ids) else found
-    if len(rows) and (len(row_ids) == 0 or not np.array_equal(row_ids[positions], rows)):
-        missing = rows if len(row_ids) == 0 else rows[row_ids[positions] != rows]
+    row_ids = np.asarray(_column(population, "row_id", None), dtype=np.int64)
+    n_pop = int(row_ids.size)
+    if len(rows) == 0:
+        return np.empty(0, dtype=np.int64)
+    if n_pop > 0 and (n_pop == 1 or bool(np.all(row_ids[1:] > row_ids[:-1]))):
+        if int(row_ids[0]) == 0 and int(row_ids[-1]) == n_pop - 1:
+            if int(np.min(rows)) >= 0 and int(np.max(rows)) < n_pop:
+                return np.asarray(rows, dtype=np.int64)
+            missing = rows[(rows < 0) | (rows >= n_pop)]
+            raise DataError(
+                message(
+                    "Some rows are not in the data.",
+                    "Every row_id must be one of the population's.",
+                    "Pass row ids from data.population or from the partition made on this data.",
+                    missing[:5].tolist(),
+                )
+            )
+        found = np.searchsorted(row_ids, rows)
+        positions: NDArray[np.int64] = np.minimum(found, n_pop - 1)
+    else:
+        order = np.argsort(row_ids, kind="stable")
+        found = np.searchsorted(row_ids[order], rows)
+        found = np.minimum(found, n_pop - 1) if n_pop else found
+        positions = order[found] if n_pop else found
+    if n_pop == 0 or not np.array_equal(row_ids[positions], rows):
+        missing = rows if n_pop == 0 else rows[row_ids[positions] != rows]
         raise DataError(
             message(
                 "Some rows are not in the data.",

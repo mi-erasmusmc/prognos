@@ -624,7 +624,7 @@ class CovariateData:
 
         self._validate_row_ids(row_ids)
         unique_rows = np.asarray(row_ids, dtype=np.int64)
-        if np.unique(unique_rows).size != unique_rows.size:
+        if not _all_unique_int(unique_rows):
             return None
         unique_rows = self._map_row_ids(unique_rows)
         cov_ids = np.asarray(
@@ -1948,9 +1948,7 @@ def _checked_population(table: pa.Table, *, allow_sparse: bool = False) -> pa.Ta
             )
     row_id = np.asarray(population.column("row_id").to_numpy(zero_copy_only=False), dtype=np.int64)
     if allow_sparse:
-        if row_id.size and (
-            int(np.min(row_id)) < 0 or len(np.unique(row_id)) != population.num_rows
-        ):
+        if row_id.size and (int(np.min(row_id)) < 0 or not _all_unique_int(row_id)):
             raise DataError(
                 message(
                     "The population row_id values are invalid.",
@@ -2221,7 +2219,7 @@ def _covariate_data_from_csr(
                 )
             )
         cov_ids = cov_arr.astype(np.int64, copy=False)
-        if np.unique(cov_ids).size != n_cols:
+        if not _all_unique_int(cov_ids):
             raise DataError(
                 message(
                     "covariate_ids contains duplicates.",
@@ -2284,7 +2282,7 @@ def _slice_csr_covariates(
     """Slice rows and align columns on an in-memory canonical CSR matrix."""
     from prognos._engine.native import canonical_csr
 
-    if np.unique(row_ids).size != row_ids.size:
+    if not _all_unique_int(row_ids):
         raise DataError(
             message(
                 "The row ids contain duplicates.",
@@ -2293,7 +2291,7 @@ def _slice_csr_covariates(
                 int(row_ids.size - np.unique(row_ids).size),
             )
         )
-    if np.unique(covariate_ids).size != covariate_ids.size:
+    if not _all_unique_int(covariate_ids):
         raise DataError(
             message(
                 "The covariate ids contain duplicates.",
@@ -2537,6 +2535,15 @@ def _covariate_summary(data: PredictionData) -> pa.Table:
     return pa.table(columns)
 
 
+def _all_unique_int(arr: NDArray[Any]) -> bool:
+    """Return True when every integer entry in a 1D array is unique (O(n) fast path if sorted)."""
+    if arr.size <= 1:
+        return True
+    if bool(np.all(arr[1:] > arr[:-1])):
+        return True
+    return int(np.unique(arr).size) == int(arr.size)
+
+
 def _try_stream_covariate_summary(
     covariate_data: CovariateData,
     *,
@@ -2561,10 +2568,7 @@ def _try_stream_covariate_summary(
     import pyarrow as pa
 
     covariate_data._validate_row_ids(pop_rows)
-    if (
-        np.unique(pop_rows).size != pop_rows.size
-        or np.unique(covariate_ids).size != covariate_ids.size
-    ):
+    if not _all_unique_int(pop_rows) or not _all_unique_int(covariate_ids):
         return None
     row_arr = np.ascontiguousarray(covariate_data._map_row_ids(pop_rows), dtype=np.int64)
     out_arr = np.ascontiguousarray(outcome, dtype=np.bool_)

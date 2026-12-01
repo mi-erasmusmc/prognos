@@ -299,9 +299,9 @@ type SlopeState = (f64, f64, f64, f64, f64, f64);
 type Step0Moments = (InterceptState, SlopeState);
 
 #[inline(always)]
-fn ensure_len(v: &mut Vec<f64>, len: usize) {
+fn ensure_len<T: Copy + Default>(v: &mut Vec<T>, len: usize) {
     if v.len() < len {
-        v.resize(len, 0.0);
+        v.resize(len, T::default());
     }
 }
 
@@ -958,23 +958,15 @@ mod avx2 {
             let km1 = fast_expm1_2_pd(_mm256_fmadd_pd(vdb, xi, vda));
             let k = _mm256_add_pd(vone, km1);
             let u = _mm256_mul_pd(km1, p0);
-            let p = _mm256_div_pd(_mm256_mul_pd(k, p0), _mm256_add_pd(vone, u));
+            let one_plus_u = _mm256_add_pd(vone, u);
+            let p = _mm256_div_pd(_mm256_mul_pd(k, p0), one_plus_u);
             let abs_u = _mm256_andnot_pd(sign_mask, u);
-            let ln1p_u =
-                if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(abs_u, v002)) == 0xF {
-                    fast_ln1p_small_pd(u)
-                } else {
-                    let mut ua = [0.0_f64; 4];
-                    _mm256_storeu_pd(ua.as_mut_ptr(), u);
-                    for v in &mut ua {
-                        *v = if v.abs() <= 0.02 {
-                            fast_ln1p_small_t::<true>(*v)
-                        } else {
-                            v.ln_1p()
-                        };
-                    }
-                    _mm256_loadu_pd(ua.as_ptr())
-                };
+            let le_002 = _mm256_cmp_pd::<_CMP_LE_OQ>(abs_u, v002);
+            let ln1p_u = if _mm256_movemask_pd(le_002) == 0xF {
+                fast_ln1p_small_pd(u)
+            } else {
+                _mm256_blendv_pd(fast_ln_pd(one_plus_u), fast_ln1p_small_pd(u), le_002)
+            };
             let l1p = _mm256_add_pd(_mm256_loadu_pd(pl1.add(i)), ln1p_u);
             let eta = _mm256_fmadd_pd(vb, xi, va);
             let ni_p = _mm256_mul_pd(ni, p);
@@ -1136,6 +1128,486 @@ mod avx2 {
             i += 1;
         }
         ((ll_i, grad_i, hess_i), (ll_s, g0_s, g1_s, h00_s, h01_s, h11_s))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn binary_step0_moments_packed_avx2(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_i_g: &[f64],
+        l1p_i_g: &[f64],
+        p_s_g: &[f64],
+        l1p_s_g: &[f64],
+        start_i: f64,
+        start_sa: f64,
+        start_sb: f64,
+    ) -> Step0Moments {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_i_g.len())
+            .min(l1p_i_g.len())
+            .min(p_s_g.len())
+            .min(l1p_s_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let ppi = p_i_g.as_ptr();
+        let pl1i = l1p_i_g.as_ptr();
+        let pps = p_s_g.as_ptr();
+        let pl1s = l1p_s_g.as_ptr();
+
+        let vsi = _mm256_set1_pd(start_i);
+        let vsa = _mm256_set1_pd(start_sa);
+        let vsb = _mm256_set1_pd(start_sb);
+        let vone = _mm256_set1_pd(1.0);
+        let vzero = _mm256_setzero_pd();
+        let vmask7f = _mm_set1_epi32(0x7F);
+        let mut lli_a = _mm256_setzero_pd();
+        let mut gi_a = _mm256_setzero_pd();
+        let mut hi_a = _mm256_setzero_pd();
+        let mut lls_a = _mm256_setzero_pd();
+        let mut g0_a = _mm256_setzero_pd();
+        let mut g1_a = _mm256_setzero_pd();
+        let mut h00_a = _mm256_setzero_pd();
+        let mut h01_a = _mm256_setzero_pd();
+        let mut h11_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw4 = core::ptr::read_unaligned(pwy.add(i) as *const i32);
+            let bytes_i32 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw4));
+            let tot = _mm256_cvtepi32_pd(_mm_and_si128(bytes_i32, vmask7f));
+            let y_mask64 = _mm256_cvtepi32_epi64(bytes_i32);
+            let pg = _mm256_blendv_pd(vzero, tot, _mm256_castsi256_pd(y_mask64));
+            let xg = _mm256_loadu_pd(px.add(i));
+
+            let p_i = _mm256_loadu_pd(ppi.add(i));
+            let l1p_i = _mm256_loadu_pd(pl1i.add(i));
+            let eta_i = _mm256_add_pd(vsi, xg);
+            let tot_pi = _mm256_mul_pd(tot, p_i);
+            lli_a = _mm256_fnmadd_pd(tot, l1p_i, _mm256_fmadd_pd(pg, eta_i, lli_a));
+            gi_a = _mm256_add_pd(gi_a, _mm256_sub_pd(pg, tot_pi));
+            hi_a = _mm256_fmadd_pd(tot_pi, _mm256_sub_pd(vone, p_i), hi_a);
+
+            let p_s = _mm256_loadu_pd(pps.add(i));
+            let l1p_s = _mm256_loadu_pd(pl1s.add(i));
+            let eta_s = _mm256_fmadd_pd(vsb, xg, vsa);
+            let tot_ps = _mm256_mul_pd(tot, p_s);
+            let res_s = _mm256_sub_pd(pg, tot_ps);
+            let var_s = _mm256_mul_pd(tot_ps, _mm256_sub_pd(vone, p_s));
+            let vx = _mm256_mul_pd(var_s, xg);
+            lls_a = _mm256_fnmadd_pd(tot, l1p_s, _mm256_fmadd_pd(pg, eta_s, lls_a));
+            g0_a = _mm256_add_pd(g0_a, res_s);
+            g1_a = _mm256_fmadd_pd(res_s, xg, g1_a);
+            h00_a = _mm256_add_pd(h00_a, var_s);
+            h01_a = _mm256_add_pd(h01_a, vx);
+            h11_a = _mm256_fmadd_pd(vx, xg, h11_a);
+            i += 4;
+        }
+        let mut ll_i = hsum256(lli_a);
+        let mut grad_i = hsum256(gi_a);
+        let mut hess_i = hsum256(hi_a);
+        let mut ll_s = hsum256(lls_a);
+        let mut g0_s = hsum256(g0_a);
+        let mut g1_s = hsum256(g1_a);
+        let mut h00_s = hsum256(h00_a);
+        let mut h01_s = hsum256(h01_a);
+        let mut h11_s = hsum256(h11_a);
+        while i < n {
+            let b = *pwy.add(i);
+            let tot = f64::from(b & 0x7F);
+            let pg = if (b & 0x80) != 0 { tot } else { 0.0 };
+            let xg = *px.add(i);
+            let p_i = *ppi.add(i);
+            let l1p_i = *pl1i.add(i);
+            let eta_i = start_i + xg;
+            let tot_pi = tot * p_i;
+            ll_i = fmadd::<true>(pg, eta_i, ll_i) - tot * l1p_i;
+            grad_i += pg - tot_pi;
+            hess_i = fmadd::<true>(tot_pi, 1.0 - p_i, hess_i);
+
+            let p_s = *pps.add(i);
+            let l1p_s = *pl1s.add(i);
+            let eta_s = fmadd::<true>(start_sb, xg, start_sa);
+            let tot_ps = tot * p_s;
+            let res_s = pg - tot_ps;
+            let var_s = tot_ps * (1.0 - p_s);
+            let vx = var_s * xg;
+            ll_s = fmadd::<true>(pg, eta_s, ll_s) - tot * l1p_s;
+            g0_s += res_s;
+            g1_s = fmadd::<true>(res_s, xg, g1_s);
+            h00_s += var_s;
+            h01_s += vx;
+            h11_s = fmadd::<true>(vx, xg, h11_s);
+            i += 1;
+        }
+        ((ll_i, grad_i, hess_i), (ll_s, g0_s, g1_s, h00_s, h01_s, h11_s))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn binary_intercept_small_packed_avx2(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_i_g: &[f64],
+        l1p_i_g: &[f64],
+        a: f64,
+        k: f64,
+        km1: f64,
+    ) -> (f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_i_g.len())
+            .min(l1p_i_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let ppi = p_i_g.as_ptr();
+        let pl1 = l1p_i_g.as_ptr();
+
+        let va = _mm256_set1_pd(a);
+        let vk = _mm256_set1_pd(k);
+        let vkm1 = _mm256_set1_pd(km1);
+        let vone = _mm256_set1_pd(1.0);
+        let vzero = _mm256_setzero_pd();
+        let vmask7f = _mm_set1_epi32(0x7F);
+        let mut ll_a = _mm256_setzero_pd();
+        let mut g_a = _mm256_setzero_pd();
+        let mut h_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw4 = core::ptr::read_unaligned(pwy.add(i) as *const i32);
+            let bytes_i32 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw4));
+            let ni = _mm256_cvtepi32_pd(_mm_and_si128(bytes_i32, vmask7f));
+            let y_mask64 = _mm256_cvtepi32_epi64(bytes_i32);
+            let pi_y = _mm256_blendv_pd(vzero, ni, _mm256_castsi256_pd(y_mask64));
+            let p0 = _mm256_loadu_pd(ppi.add(i));
+            let u = _mm256_mul_pd(vkm1, p0);
+            let p = _mm256_div_pd(_mm256_mul_pd(vk, p0), _mm256_add_pd(vone, u));
+            let l1p = _mm256_add_pd(_mm256_loadu_pd(pl1.add(i)), fast_ln1p_small_pd(u));
+            let eta = _mm256_add_pd(va, _mm256_loadu_pd(px.add(i)));
+            let ni_p = _mm256_mul_pd(ni, p);
+            ll_a = _mm256_fnmadd_pd(ni, l1p, _mm256_fmadd_pd(pi_y, eta, ll_a));
+            g_a = _mm256_add_pd(g_a, _mm256_sub_pd(pi_y, ni_p));
+            h_a = _mm256_fmadd_pd(ni_p, _mm256_sub_pd(vone, p), h_a);
+            i += 4;
+        }
+        let mut ll = hsum256(ll_a);
+        let mut grad = hsum256(g_a);
+        let mut hess = hsum256(h_a);
+        while i < n {
+            let b = *pwy.add(i);
+            let ni = f64::from(b & 0x7F);
+            let pi_y = if (b & 0x80) != 0 { ni } else { 0.0 };
+            let p0 = *ppi.add(i);
+            let u = km1 * p0;
+            let p = (k * p0) / (1.0 + u);
+            let l1p = *pl1.add(i) + fast_ln1p_small_t::<true>(u);
+            let eta = a + *px.add(i);
+            let ni_p = ni * p;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            grad += pi_y - ni_p;
+            hess = fmadd::<true>(ni_p, 1.0 - p, hess);
+            i += 1;
+        }
+        (ll, grad, hess)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn binary_slope_small_packed_avx2(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_s_g: &[f64],
+        l1p_s_g: &[f64],
+        a: f64,
+        b: f64,
+        da: f64,
+        db: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_s_g.len())
+            .min(l1p_s_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let pps = p_s_g.as_ptr();
+        let pl1 = l1p_s_g.as_ptr();
+
+        let va = _mm256_set1_pd(a);
+        let vb = _mm256_set1_pd(b);
+        let vda = _mm256_set1_pd(da);
+        let vdb = _mm256_set1_pd(db);
+        let vone = _mm256_set1_pd(1.0);
+        let vzero = _mm256_setzero_pd();
+        let vmask7f = _mm_set1_epi32(0x7F);
+        let mut ll_a = _mm256_setzero_pd();
+        let mut g0_a = _mm256_setzero_pd();
+        let mut g1_a = _mm256_setzero_pd();
+        let mut h00_a = _mm256_setzero_pd();
+        let mut h01_a = _mm256_setzero_pd();
+        let mut h11_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw4 = core::ptr::read_unaligned(pwy.add(i) as *const i32);
+            let bytes_i32 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw4));
+            let ni = _mm256_cvtepi32_pd(_mm_and_si128(bytes_i32, vmask7f));
+            let y_mask64 = _mm256_cvtepi32_epi64(bytes_i32);
+            let pi_y = _mm256_blendv_pd(vzero, ni, _mm256_castsi256_pd(y_mask64));
+            let xi = _mm256_loadu_pd(px.add(i));
+            let p0 = _mm256_loadu_pd(pps.add(i));
+            let km1 = fast_expm1_2_pd(_mm256_fmadd_pd(vdb, xi, vda));
+            let k = _mm256_add_pd(vone, km1);
+            let u = _mm256_mul_pd(km1, p0);
+            let p = _mm256_div_pd(_mm256_mul_pd(k, p0), _mm256_add_pd(vone, u));
+            let l1p = _mm256_add_pd(_mm256_loadu_pd(pl1.add(i)), fast_ln1p_small_pd(u));
+            let eta = _mm256_fmadd_pd(vb, xi, va);
+            let ni_p = _mm256_mul_pd(ni, p);
+            let r = _mm256_sub_pd(pi_y, ni_p);
+            let v = _mm256_mul_pd(ni_p, _mm256_sub_pd(vone, p));
+            let vx = _mm256_mul_pd(v, xi);
+            ll_a = _mm256_fnmadd_pd(ni, l1p, _mm256_fmadd_pd(pi_y, eta, ll_a));
+            g0_a = _mm256_add_pd(g0_a, r);
+            g1_a = _mm256_fmadd_pd(r, xi, g1_a);
+            h00_a = _mm256_add_pd(h00_a, v);
+            h01_a = _mm256_add_pd(h01_a, vx);
+            h11_a = _mm256_fmadd_pd(vx, xi, h11_a);
+            i += 4;
+        }
+        let mut ll = hsum256(ll_a);
+        let mut g0 = hsum256(g0_a);
+        let mut g1 = hsum256(g1_a);
+        let mut h00 = hsum256(h00_a);
+        let mut h01 = hsum256(h01_a);
+        let mut h11 = hsum256(h11_a);
+        while i < n {
+            let bv = *pwy.add(i);
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let xi = *px.add(i);
+            let p0 = *pps.add(i);
+            let km1 = fast_expm1_2_t::<true>(fmadd::<true>(db, xi, da));
+            let u = km1 * p0;
+            let p = ((1.0 + km1) * p0) / (1.0 + u);
+            let l1p = *pl1.add(i) + fast_ln1p_small_t::<true>(u);
+            let eta = fmadd::<true>(b, xi, a);
+            let ni_p = ni * p;
+            let r = pi_y - ni_p;
+            let v = ni_p * (1.0 - p);
+            let vx = v * xi;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            g0 += r;
+            g1 = fmadd::<true>(r, xi, g1);
+            h00 += v;
+            h01 += vx;
+            h11 = fmadd::<true>(vx, xi, h11);
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn binary_intercept_mid_packed_avx2(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_i_g: &[f64],
+        l1p_i_g: &[f64],
+        a: f64,
+        k: f64,
+        km1: f64,
+    ) -> (f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_i_g.len())
+            .min(l1p_i_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let ppi = p_i_g.as_ptr();
+        let pl1 = l1p_i_g.as_ptr();
+
+        let va = _mm256_set1_pd(a);
+        let vk = _mm256_set1_pd(k);
+        let vkm1 = _mm256_set1_pd(km1);
+        let vone = _mm256_set1_pd(1.0);
+        let v002 = _mm256_set1_pd(0.02);
+        let sign_mask = _mm256_set1_pd(-0.0);
+        let vzero = _mm256_setzero_pd();
+        let vmask7f = _mm_set1_epi32(0x7F);
+        let mut ll_a = _mm256_setzero_pd();
+        let mut g_a = _mm256_setzero_pd();
+        let mut h_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw4 = core::ptr::read_unaligned(pwy.add(i) as *const i32);
+            let bytes_i32 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw4));
+            let ni = _mm256_cvtepi32_pd(_mm_and_si128(bytes_i32, vmask7f));
+            let y_mask64 = _mm256_cvtepi32_epi64(bytes_i32);
+            let pi_y = _mm256_blendv_pd(vzero, ni, _mm256_castsi256_pd(y_mask64));
+            let p0 = _mm256_loadu_pd(ppi.add(i));
+            let u = _mm256_mul_pd(vkm1, p0);
+            let one_plus_u = _mm256_add_pd(vone, u);
+            let p = _mm256_div_pd(_mm256_mul_pd(vk, p0), one_plus_u);
+            let abs_u = _mm256_andnot_pd(sign_mask, u);
+            let le_002 = _mm256_cmp_pd::<_CMP_LE_OQ>(abs_u, v002);
+            let ln1p_u = if _mm256_movemask_pd(le_002) == 0xF {
+                fast_ln1p_small_pd(u)
+            } else {
+                _mm256_blendv_pd(fast_ln_pd(one_plus_u), fast_ln1p_small_pd(u), le_002)
+            };
+            let l1p = _mm256_add_pd(_mm256_loadu_pd(pl1.add(i)), ln1p_u);
+            let eta = _mm256_add_pd(va, _mm256_loadu_pd(px.add(i)));
+            let ni_p = _mm256_mul_pd(ni, p);
+            ll_a = _mm256_fnmadd_pd(ni, l1p, _mm256_fmadd_pd(pi_y, eta, ll_a));
+            g_a = _mm256_add_pd(g_a, _mm256_sub_pd(pi_y, ni_p));
+            h_a = _mm256_fmadd_pd(ni_p, _mm256_sub_pd(vone, p), h_a);
+            i += 4;
+        }
+        let mut ll = hsum256(ll_a);
+        let mut grad = hsum256(g_a);
+        let mut hess = hsum256(h_a);
+        while i < n {
+            let b = *pwy.add(i);
+            let ni = f64::from(b & 0x7F);
+            let pi_y = if (b & 0x80) != 0 { ni } else { 0.0 };
+            let p0 = *ppi.add(i);
+            let u = km1 * p0;
+            let p = (k * p0) / (1.0 + u);
+            let l1p = *pl1.add(i)
+                + if u.abs() <= 0.02 {
+                    fast_ln1p_small_t::<true>(u)
+                } else {
+                    u.ln_1p()
+                };
+            let eta = a + *px.add(i);
+            let ni_p = ni * p;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            grad += pi_y - ni_p;
+            hess = fmadd::<true>(ni_p, 1.0 - p, hess);
+            i += 1;
+        }
+        (ll, grad, hess)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn binary_slope_mid_packed_avx2(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_s_g: &[f64],
+        l1p_s_g: &[f64],
+        a: f64,
+        b: f64,
+        da: f64,
+        db: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_s_g.len())
+            .min(l1p_s_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let pps = p_s_g.as_ptr();
+        let pl1 = l1p_s_g.as_ptr();
+
+        let va = _mm256_set1_pd(a);
+        let vb = _mm256_set1_pd(b);
+        let vda = _mm256_set1_pd(da);
+        let vdb = _mm256_set1_pd(db);
+        let vone = _mm256_set1_pd(1.0);
+        let v002 = _mm256_set1_pd(0.02);
+        let sign_mask = _mm256_set1_pd(-0.0);
+        let vzero = _mm256_setzero_pd();
+        let vmask7f = _mm_set1_epi32(0x7F);
+        let mut ll_a = _mm256_setzero_pd();
+        let mut g0_a = _mm256_setzero_pd();
+        let mut g1_a = _mm256_setzero_pd();
+        let mut h00_a = _mm256_setzero_pd();
+        let mut h01_a = _mm256_setzero_pd();
+        let mut h11_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw4 = core::ptr::read_unaligned(pwy.add(i) as *const i32);
+            let bytes_i32 = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw4));
+            let ni = _mm256_cvtepi32_pd(_mm_and_si128(bytes_i32, vmask7f));
+            let y_mask64 = _mm256_cvtepi32_epi64(bytes_i32);
+            let pi_y = _mm256_blendv_pd(vzero, ni, _mm256_castsi256_pd(y_mask64));
+            let xi = _mm256_loadu_pd(px.add(i));
+            let p0 = _mm256_loadu_pd(pps.add(i));
+            let km1 = fast_expm1_2_pd(_mm256_fmadd_pd(vdb, xi, vda));
+            let k = _mm256_add_pd(vone, km1);
+            let u = _mm256_mul_pd(km1, p0);
+            let one_plus_u = _mm256_add_pd(vone, u);
+            let p = _mm256_div_pd(_mm256_mul_pd(k, p0), one_plus_u);
+            let abs_u = _mm256_andnot_pd(sign_mask, u);
+            let le_002 = _mm256_cmp_pd::<_CMP_LE_OQ>(abs_u, v002);
+            let ln1p_u = if _mm256_movemask_pd(le_002) == 0xF {
+                fast_ln1p_small_pd(u)
+            } else {
+                _mm256_blendv_pd(fast_ln_pd(one_plus_u), fast_ln1p_small_pd(u), le_002)
+            };
+            let l1p = _mm256_add_pd(_mm256_loadu_pd(pl1.add(i)), ln1p_u);
+            let eta = _mm256_fmadd_pd(vb, xi, va);
+            let ni_p = _mm256_mul_pd(ni, p);
+            let r = _mm256_sub_pd(pi_y, ni_p);
+            let v = _mm256_mul_pd(ni_p, _mm256_sub_pd(vone, p));
+            let vx = _mm256_mul_pd(v, xi);
+            ll_a = _mm256_fnmadd_pd(ni, l1p, _mm256_fmadd_pd(pi_y, eta, ll_a));
+            g0_a = _mm256_add_pd(g0_a, r);
+            g1_a = _mm256_fmadd_pd(r, xi, g1_a);
+            h00_a = _mm256_add_pd(h00_a, v);
+            h01_a = _mm256_add_pd(h01_a, vx);
+            h11_a = _mm256_fmadd_pd(vx, xi, h11_a);
+            i += 4;
+        }
+        let mut ll = hsum256(ll_a);
+        let mut g0 = hsum256(g0_a);
+        let mut g1 = hsum256(g1_a);
+        let mut h00 = hsum256(h00_a);
+        let mut h01 = hsum256(h01_a);
+        let mut h11 = hsum256(h11_a);
+        while i < n {
+            let bv = *pwy.add(i);
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let xi = *px.add(i);
+            let p0 = *pps.add(i);
+            let km1 = fast_expm1_2_t::<true>(fmadd::<true>(db, xi, da));
+            let u = km1 * p0;
+            let p = ((1.0 + km1) * p0) / (1.0 + u);
+            let l1p = *pl1.add(i)
+                + if u.abs() <= 0.02 {
+                    fast_ln1p_small_t::<true>(u)
+                } else {
+                    u.ln_1p()
+                };
+            let eta = fmadd::<true>(b, xi, a);
+            let ni_p = ni * p;
+            let r = pi_y - ni_p;
+            let v = ni_p * (1.0 - p);
+            let vx = v * xi;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            g0 += r;
+            g1 = fmadd::<true>(r, xi, g1);
+            h00 += v;
+            h01 += vx;
+            h11 = fmadd::<true>(vx, xi, h11);
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1878,6 +2350,185 @@ mod avx2 {
             i += 1;
         }
     }
+
+    /// Fused 4-replicate L2-blocked reverse scan reading 4-byte-interleaved `counts4: &[u32]`.
+    /// Caller guarantees every `to_usize(person[g]) < counts4.len()` for `lo <= g < hi` and `y` in `{0.0, 1.0}`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scan_binary_no_ties_packed4_block_avx2<
+        P: Copy,
+        const HAS_LL: bool,
+        const SAME_RISK: bool,
+    >(
+        counts4: &[u32],
+        person: &[P],
+        to_usize: impl Fn(P) -> usize,
+        spec: &super::BinaryView<'_>,
+        logloss: &[f64],
+        lo: usize,
+        hi: usize,
+        packed0: &mut [u8],
+        packed1: &mut [u8],
+        packed2: &mut [u8],
+        packed3: &mut [u8],
+        scans: &mut [super::BinaryScanState; 4],
+    ) {
+        assert!(
+            hi <= person.len()
+                && hi <= spec.y.len()
+                && hi <= spec.risk.len()
+                && (SAME_RISK || hi <= spec.risk_g.len())
+                && hi <= packed0.len()
+                && hi <= packed1.len()
+                && hi <= packed2.len()
+                && hi <= packed3.len()
+                && (!HAS_LL || hi <= logloss.len())
+        );
+        let p_counts4 = counts4.as_ptr();
+        let p_person = person.as_ptr();
+        let risk = spec.risk.as_ptr();
+        let y = spec.y.as_ptr();
+        let risk_g = spec.risk_g.as_ptr();
+        let p_ll = logloss.as_ptr();
+        let p0 = packed0.as_mut_ptr();
+        let p1 = packed1.as_mut_ptr();
+        let p2 = packed2.as_mut_ptr();
+        let p3 = packed3.as_mut_ptr();
+
+        let vone = _mm256_set1_pd(1.0);
+        let vzero_i = _mm_setzero_si128();
+        let mut occ_i = _mm_setzero_si128();
+        let mut total_v = _mm256_set_pd(
+            scans[3].total,
+            scans[2].total,
+            scans[1].total,
+            scans[0].total,
+        );
+        let mut expected_v = _mm256_set_pd(
+            scans[3].expected,
+            scans[2].expected,
+            scans[1].expected,
+            scans[0].expected,
+        );
+        let mut squared_v = _mm256_set_pd(
+            scans[3].squared,
+            scans[2].squared,
+            scans[1].squared,
+            scans[0].squared,
+        );
+        let mut ll_v = _mm256_set_pd(
+            scans[3].ll_sum,
+            scans[2].ll_sum,
+            scans[1].ll_sum,
+            scans[0].ll_sum,
+        );
+        let mut tp_v = _mm256_set_pd(scans[3].tp, scans[2].tp, scans[1].tp, scans[0].tp);
+        let mut ap_sum_v = _mm256_set_pd(
+            scans[3].ap_sum,
+            scans[2].ap_sum,
+            scans[1].ap_sum,
+            scans[0].ap_sum,
+        );
+        let mut above_v = _mm256_set_pd(
+            scans[3].above,
+            scans[2].above,
+            scans[1].above,
+            scans[0].above,
+        );
+        let mut sum_above_v = _mm256_set_pd(
+            scans[3].sum_above,
+            scans[2].sum_above,
+            scans[1].sum_above,
+            scans[0].sum_above,
+        );
+        let mut max_w_u32 = 0_u32;
+
+        macro_rules! scan_row {
+            ($g:expr) => {{
+                let g = $g;
+                let pid = to_usize(*p_person.add(g));
+                debug_assert!(pid < counts4.len());
+                let raw4 = *p_counts4.add(pid);
+                max_w_u32 |= raw4;
+                let w_i32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(raw4 as i32));
+                occ_i = _mm_sub_epi32(occ_i, _mm_cmpgt_epi32(w_i32, vzero_i));
+                let vw = _mm256_cvtepi32_pd(w_i32);
+                let ri = *risk.add(g);
+                let yi = *y.add(g);
+                let rg = if SAME_RISK { ri } else { *risk_g.add(g) };
+                total_v = _mm256_add_pd(total_v, vw);
+                expected_v = _mm256_fmadd_pd(vw, _mm256_set1_pd(rg), expected_v);
+                if HAS_LL {
+                    ll_v = _mm256_fmadd_pd(vw, _mm256_set1_pd(*p_ll.add(g)), ll_v);
+                }
+                let base4 = raw4 & 0x7F7F_7F7F;
+                if yi == 0.0 {
+                    *p0.add(g) = base4 as u8;
+                    *p1.add(g) = (base4 >> 8) as u8;
+                    *p2.add(g) = (base4 >> 16) as u8;
+                    *p3.add(g) = (base4 >> 24) as u8;
+                    squared_v = _mm256_fmadd_pd(vw, _mm256_set1_pd(ri * ri), squared_v);
+                    above_v = _mm256_add_pd(above_v, vw);
+                } else {
+                    let packed4 = base4 | 0x8080_8080;
+                    *p0.add(g) = packed4 as u8;
+                    *p1.add(g) = (packed4 >> 8) as u8;
+                    *p2.add(g) = (packed4 >> 16) as u8;
+                    *p3.add(g) = (packed4 >> 24) as u8;
+                    let diff = ri - 1.0;
+                    squared_v = _mm256_fmadd_pd(vw, _mm256_set1_pd(diff * diff), squared_v);
+                    tp_v = _mm256_add_pd(tp_v, vw);
+                    sum_above_v = _mm256_fmadd_pd(vw, above_v, sum_above_v);
+                    let safe_tot = _mm256_max_pd(total_v, vone);
+                    ap_sum_v = _mm256_fmadd_pd(vw, _mm256_div_pd(tp_v, safe_tot), ap_sum_v);
+                }
+            }};
+        }
+
+        const PF_DIST: usize = 16;
+        let pf_lo = lo.saturating_add(PF_DIST).min(hi);
+        for g in (pf_lo..hi).rev() {
+            let pf_pid = to_usize(*p_person.add(g - PF_DIST));
+            debug_assert!(pf_pid < counts4.len());
+            _mm_prefetch(p_counts4.add(pf_pid) as *const i8, _MM_HINT_T0);
+            scan_row!(g);
+        }
+        for g in (lo..pf_lo).rev() {
+            scan_row!(g);
+        }
+
+        let mut occ_arr = [0_i32; 4];
+        let mut total_arr = [0.0_f64; 4];
+        let mut expected_arr = [0.0_f64; 4];
+        let mut squared_arr = [0.0_f64; 4];
+        let mut ll_arr = [0.0_f64; 4];
+        let mut tp_arr = [0.0_f64; 4];
+        let mut ap_arr = [0.0_f64; 4];
+        let mut above_arr = [0.0_f64; 4];
+        let mut sum_above_arr = [0.0_f64; 4];
+        _mm_storeu_si128(occ_arr.as_mut_ptr() as *mut __m128i, occ_i);
+        _mm256_storeu_pd(total_arr.as_mut_ptr(), total_v);
+        _mm256_storeu_pd(expected_arr.as_mut_ptr(), expected_v);
+        _mm256_storeu_pd(squared_arr.as_mut_ptr(), squared_v);
+        _mm256_storeu_pd(ll_arr.as_mut_ptr(), ll_v);
+        _mm256_storeu_pd(tp_arr.as_mut_ptr(), tp_v);
+        _mm256_storeu_pd(ap_arr.as_mut_ptr(), ap_sum_v);
+        _mm256_storeu_pd(above_arr.as_mut_ptr(), above_v);
+        _mm256_storeu_pd(sum_above_arr.as_mut_ptr(), sum_above_v);
+        for t in 0..4 {
+            scans[t].occ += occ_arr[t] as usize;
+            scans[t].total = total_arr[t];
+            scans[t].n_pos = tp_arr[t];
+            scans[t].expected = expected_arr[t];
+            scans[t].squared = squared_arr[t];
+            scans[t].ll_sum = ll_arr[t];
+            scans[t].tp = tp_arr[t];
+            scans[t].ap_sum = ap_arr[t];
+            scans[t].above = above_arr[t];
+            scans[t].sum_above = sum_above_arr[t];
+            scans[t].max_w |= (max_w_u32 >> (8 * t)) as u8;
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", has_avx512))]
@@ -2510,21 +3161,14 @@ mod avx512 {
             let km1 = fast_expm1_2_pd(_mm512_fmadd_pd(vdb, xi, vda));
             let k = _mm512_add_pd(vone, km1);
             let u = _mm512_mul_pd(km1, p0);
-            let p = _mm512_div_pd(_mm512_mul_pd(k, p0), _mm512_add_pd(vone, u));
+            let one_plus_u = _mm512_add_pd(vone, u);
+            let p = _mm512_div_pd(_mm512_mul_pd(k, p0), one_plus_u);
             let abs_u = _mm512_andnot_pd(sign_mask, u);
-            let ln1p_u = if _mm512_cmp_pd_mask::<_CMP_LE_OQ>(abs_u, v002) == 0xFF {
+            let le_002 = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(abs_u, v002);
+            let ln1p_u = if le_002 == 0xFF {
                 fast_ln1p_small_pd(u)
             } else {
-                let mut ua = [0.0_f64; 8];
-                _mm512_storeu_pd(ua.as_mut_ptr(), u);
-                for v in &mut ua {
-                    *v = if v.abs() <= 0.02 {
-                        fast_ln1p_small_t::<true>(*v)
-                    } else {
-                        v.ln_1p()
-                    };
-                }
-                _mm512_loadu_pd(ua.as_ptr())
+                _mm512_mask_blend_pd(le_002, fast_ln_pd(one_plus_u), fast_ln1p_small_pd(u))
             };
             let l1p = _mm512_add_pd(_mm512_loadu_pd(pl1.add(i)), ln1p_u);
             let eta = _mm512_fmadd_pd(vb, xi, va);
@@ -2687,6 +3331,481 @@ mod avx512 {
             i += 1;
         }
         ((ll_i, grad_i, hess_i), (ll_s, g0_s, g1_s, h00_s, h01_s, h11_s))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub(super) unsafe fn binary_step0_moments_packed_avx512(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_i_g: &[f64],
+        l1p_i_g: &[f64],
+        p_s_g: &[f64],
+        l1p_s_g: &[f64],
+        start_i: f64,
+        start_sa: f64,
+        start_sb: f64,
+    ) -> Step0Moments {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_i_g.len())
+            .min(l1p_i_g.len())
+            .min(p_s_g.len())
+            .min(l1p_s_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let ppi = p_i_g.as_ptr();
+        let pl1i = l1p_i_g.as_ptr();
+        let pps = p_s_g.as_ptr();
+        let pl1s = l1p_s_g.as_ptr();
+
+        let vsi = _mm512_set1_pd(start_i);
+        let vsa = _mm512_set1_pd(start_sa);
+        let vsb = _mm512_set1_pd(start_sb);
+        let vone = _mm512_set1_pd(1.0);
+        let vmask7f = _mm256_set1_epi32(0x7F);
+        let mut lli_a = _mm512_setzero_pd();
+        let mut gi_a = _mm512_setzero_pd();
+        let mut hi_a = _mm512_setzero_pd();
+        let mut lls_a = _mm512_setzero_pd();
+        let mut g0_a = _mm512_setzero_pd();
+        let mut g1_a = _mm512_setzero_pd();
+        let mut h00_a = _mm512_setzero_pd();
+        let mut h01_a = _mm512_setzero_pd();
+        let mut h11_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw8 = core::ptr::read_unaligned(pwy.add(i) as *const i64);
+            let bytes_i32 = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(raw8));
+            let tot = _mm512_cvtepi32_pd(_mm256_and_si256(bytes_i32, vmask7f));
+            let y_mask = _mm256_movepi32_mask(bytes_i32);
+            let pg = _mm512_maskz_mov_pd(y_mask, tot);
+            let xg = _mm512_loadu_pd(px.add(i));
+
+            let p_i = _mm512_loadu_pd(ppi.add(i));
+            let l1p_i = _mm512_loadu_pd(pl1i.add(i));
+            let eta_i = _mm512_add_pd(vsi, xg);
+            let tot_pi = _mm512_mul_pd(tot, p_i);
+            lli_a = _mm512_fnmadd_pd(tot, l1p_i, _mm512_fmadd_pd(pg, eta_i, lli_a));
+            gi_a = _mm512_add_pd(gi_a, _mm512_sub_pd(pg, tot_pi));
+            hi_a = _mm512_fmadd_pd(tot_pi, _mm512_sub_pd(vone, p_i), hi_a);
+
+            let p_s = _mm512_loadu_pd(pps.add(i));
+            let l1p_s = _mm512_loadu_pd(pl1s.add(i));
+            let eta_s = _mm512_fmadd_pd(vsb, xg, vsa);
+            let tot_ps = _mm512_mul_pd(tot, p_s);
+            let res_s = _mm512_sub_pd(pg, tot_ps);
+            let var_s = _mm512_mul_pd(tot_ps, _mm512_sub_pd(vone, p_s));
+            let vx = _mm512_mul_pd(var_s, xg);
+            lls_a = _mm512_fnmadd_pd(tot, l1p_s, _mm512_fmadd_pd(pg, eta_s, lls_a));
+            g0_a = _mm512_add_pd(g0_a, res_s);
+            g1_a = _mm512_fmadd_pd(res_s, xg, g1_a);
+            h00_a = _mm512_add_pd(h00_a, var_s);
+            h01_a = _mm512_add_pd(h01_a, vx);
+            h11_a = _mm512_fmadd_pd(vx, xg, h11_a);
+            i += 8;
+        }
+        let mut ll_i = _mm512_reduce_add_pd(lli_a);
+        let mut grad_i = _mm512_reduce_add_pd(gi_a);
+        let mut hess_i = _mm512_reduce_add_pd(hi_a);
+        let mut ll_s = _mm512_reduce_add_pd(lls_a);
+        let mut g0_s = _mm512_reduce_add_pd(g0_a);
+        let mut g1_s = _mm512_reduce_add_pd(g1_a);
+        let mut h00_s = _mm512_reduce_add_pd(h00_a);
+        let mut h01_s = _mm512_reduce_add_pd(h01_a);
+        let mut h11_s = _mm512_reduce_add_pd(h11_a);
+        while i < n {
+            let b = *pwy.add(i);
+            let tot = f64::from(b & 0x7F);
+            let pg = if (b & 0x80) != 0 { tot } else { 0.0 };
+            let xg = *px.add(i);
+            let p_i = *ppi.add(i);
+            let l1p_i = *pl1i.add(i);
+            let eta_i = start_i + xg;
+            let tot_pi = tot * p_i;
+            ll_i = fmadd::<true>(pg, eta_i, ll_i) - tot * l1p_i;
+            grad_i += pg - tot_pi;
+            hess_i = fmadd::<true>(tot_pi, 1.0 - p_i, hess_i);
+
+            let p_s = *pps.add(i);
+            let l1p_s = *pl1s.add(i);
+            let eta_s = fmadd::<true>(start_sb, xg, start_sa);
+            let tot_ps = tot * p_s;
+            let res_s = pg - tot_ps;
+            let var_s = tot_ps * (1.0 - p_s);
+            let vx = var_s * xg;
+            ll_s = fmadd::<true>(pg, eta_s, ll_s) - tot * l1p_s;
+            g0_s += res_s;
+            g1_s = fmadd::<true>(res_s, xg, g1_s);
+            h00_s += var_s;
+            h01_s += vx;
+            h11_s = fmadd::<true>(vx, xg, h11_s);
+            i += 1;
+        }
+        ((ll_i, grad_i, hess_i), (ll_s, g0_s, g1_s, h00_s, h01_s, h11_s))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub(super) unsafe fn binary_intercept_small_packed_avx512(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_i_g: &[f64],
+        l1p_i_g: &[f64],
+        a: f64,
+        k: f64,
+        km1: f64,
+    ) -> (f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_i_g.len())
+            .min(l1p_i_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let ppi = p_i_g.as_ptr();
+        let pl1 = l1p_i_g.as_ptr();
+
+        let va = _mm512_set1_pd(a);
+        let vk = _mm512_set1_pd(k);
+        let vkm1 = _mm512_set1_pd(km1);
+        let vone = _mm512_set1_pd(1.0);
+        let vmask7f = _mm256_set1_epi32(0x7F);
+        let mut ll_a = _mm512_setzero_pd();
+        let mut g_a = _mm512_setzero_pd();
+        let mut h_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw8 = core::ptr::read_unaligned(pwy.add(i) as *const i64);
+            let bytes_i32 = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(raw8));
+            let ni = _mm512_cvtepi32_pd(_mm256_and_si256(bytes_i32, vmask7f));
+            let y_mask = _mm256_movepi32_mask(bytes_i32);
+            let pi_y = _mm512_maskz_mov_pd(y_mask, ni);
+            let p0 = _mm512_loadu_pd(ppi.add(i));
+            let u = _mm512_mul_pd(vkm1, p0);
+            let p = _mm512_div_pd(_mm512_mul_pd(vk, p0), _mm512_add_pd(vone, u));
+            let l1p = _mm512_add_pd(_mm512_loadu_pd(pl1.add(i)), fast_ln1p_small_pd(u));
+            let eta = _mm512_add_pd(va, _mm512_loadu_pd(px.add(i)));
+            let ni_p = _mm512_mul_pd(ni, p);
+            ll_a = _mm512_fnmadd_pd(ni, l1p, _mm512_fmadd_pd(pi_y, eta, ll_a));
+            g_a = _mm512_add_pd(g_a, _mm512_sub_pd(pi_y, ni_p));
+            h_a = _mm512_fmadd_pd(ni_p, _mm512_sub_pd(vone, p), h_a);
+            i += 8;
+        }
+        let mut ll = _mm512_reduce_add_pd(ll_a);
+        let mut grad = _mm512_reduce_add_pd(g_a);
+        let mut hess = _mm512_reduce_add_pd(h_a);
+        while i < n {
+            let b = *pwy.add(i);
+            let ni = f64::from(b & 0x7F);
+            let pi_y = if (b & 0x80) != 0 { ni } else { 0.0 };
+            let p0 = *ppi.add(i);
+            let u = km1 * p0;
+            let p = (k * p0) / (1.0 + u);
+            let l1p = *pl1.add(i) + fast_ln1p_small_t::<true>(u);
+            let eta = a + *px.add(i);
+            let ni_p = ni * p;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            grad += pi_y - ni_p;
+            hess = fmadd::<true>(ni_p, 1.0 - p, hess);
+            i += 1;
+        }
+        (ll, grad, hess)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub(super) unsafe fn binary_slope_small_packed_avx512(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_s_g: &[f64],
+        l1p_s_g: &[f64],
+        a: f64,
+        b: f64,
+        da: f64,
+        db: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_s_g.len())
+            .min(l1p_s_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let pps = p_s_g.as_ptr();
+        let pl1 = l1p_s_g.as_ptr();
+
+        let va = _mm512_set1_pd(a);
+        let vb = _mm512_set1_pd(b);
+        let vda = _mm512_set1_pd(da);
+        let vdb = _mm512_set1_pd(db);
+        let vone = _mm512_set1_pd(1.0);
+        let vmask7f = _mm256_set1_epi32(0x7F);
+        let mut ll_a = _mm512_setzero_pd();
+        let mut g0_a = _mm512_setzero_pd();
+        let mut g1_a = _mm512_setzero_pd();
+        let mut h00_a = _mm512_setzero_pd();
+        let mut h01_a = _mm512_setzero_pd();
+        let mut h11_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw8 = core::ptr::read_unaligned(pwy.add(i) as *const i64);
+            let bytes_i32 = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(raw8));
+            let ni = _mm512_cvtepi32_pd(_mm256_and_si256(bytes_i32, vmask7f));
+            let y_mask = _mm256_movepi32_mask(bytes_i32);
+            let pi_y = _mm512_maskz_mov_pd(y_mask, ni);
+            let xi = _mm512_loadu_pd(px.add(i));
+            let p0 = _mm512_loadu_pd(pps.add(i));
+            let km1 = fast_expm1_2_pd(_mm512_fmadd_pd(vdb, xi, vda));
+            let k = _mm512_add_pd(vone, km1);
+            let u = _mm512_mul_pd(km1, p0);
+            let p = _mm512_div_pd(_mm512_mul_pd(k, p0), _mm512_add_pd(vone, u));
+            let l1p = _mm512_add_pd(_mm512_loadu_pd(pl1.add(i)), fast_ln1p_small_pd(u));
+            let eta = _mm512_fmadd_pd(vb, xi, va);
+            let ni_p = _mm512_mul_pd(ni, p);
+            let r = _mm512_sub_pd(pi_y, ni_p);
+            let v = _mm512_mul_pd(ni_p, _mm512_sub_pd(vone, p));
+            let vx = _mm512_mul_pd(v, xi);
+            ll_a = _mm512_fnmadd_pd(ni, l1p, _mm512_fmadd_pd(pi_y, eta, ll_a));
+            g0_a = _mm512_add_pd(g0_a, r);
+            g1_a = _mm512_fmadd_pd(r, xi, g1_a);
+            h00_a = _mm512_add_pd(h00_a, v);
+            h01_a = _mm512_add_pd(h01_a, vx);
+            h11_a = _mm512_fmadd_pd(vx, xi, h11_a);
+            i += 8;
+        }
+        let mut ll = _mm512_reduce_add_pd(ll_a);
+        let mut g0 = _mm512_reduce_add_pd(g0_a);
+        let mut g1 = _mm512_reduce_add_pd(g1_a);
+        let mut h00 = _mm512_reduce_add_pd(h00_a);
+        let mut h01 = _mm512_reduce_add_pd(h01_a);
+        let mut h11 = _mm512_reduce_add_pd(h11_a);
+        while i < n {
+            let bv = *pwy.add(i);
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let xi = *px.add(i);
+            let p0 = *pps.add(i);
+            let km1 = fast_expm1_2_t::<true>(fmadd::<true>(db, xi, da));
+            let u = km1 * p0;
+            let p = ((1.0 + km1) * p0) / (1.0 + u);
+            let l1p = *pl1.add(i) + fast_ln1p_small_t::<true>(u);
+            let eta = fmadd::<true>(b, xi, a);
+            let ni_p = ni * p;
+            let r = pi_y - ni_p;
+            let v = ni_p * (1.0 - p);
+            let vx = v * xi;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            g0 += r;
+            g1 = fmadd::<true>(r, xi, g1);
+            h00 += v;
+            h01 += vx;
+            h11 = fmadd::<true>(vx, xi, h11);
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub(super) unsafe fn binary_intercept_mid_packed_avx512(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_i_g: &[f64],
+        l1p_i_g: &[f64],
+        a: f64,
+        k: f64,
+        km1: f64,
+    ) -> (f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_i_g.len())
+            .min(l1p_i_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let ppi = p_i_g.as_ptr();
+        let pl1 = l1p_i_g.as_ptr();
+
+        let va = _mm512_set1_pd(a);
+        let vk = _mm512_set1_pd(k);
+        let vkm1 = _mm512_set1_pd(km1);
+        let vone = _mm512_set1_pd(1.0);
+        let v002 = _mm512_set1_pd(0.02);
+        let sign_mask = _mm512_set1_pd(-0.0);
+        let vmask7f = _mm256_set1_epi32(0x7F);
+        let mut ll_a = _mm512_setzero_pd();
+        let mut g_a = _mm512_setzero_pd();
+        let mut h_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw8 = core::ptr::read_unaligned(pwy.add(i) as *const i64);
+            let bytes_i32 = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(raw8));
+            let ni = _mm512_cvtepi32_pd(_mm256_and_si256(bytes_i32, vmask7f));
+            let y_mask = _mm256_movepi32_mask(bytes_i32);
+            let pi_y = _mm512_maskz_mov_pd(y_mask, ni);
+            let p0 = _mm512_loadu_pd(ppi.add(i));
+            let u = _mm512_mul_pd(vkm1, p0);
+            let one_plus_u = _mm512_add_pd(vone, u);
+            let p = _mm512_div_pd(_mm512_mul_pd(vk, p0), one_plus_u);
+            let abs_u = _mm512_andnot_pd(sign_mask, u);
+            let le_002 = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(abs_u, v002);
+            let ln1p_u = if le_002 == 0xFF {
+                fast_ln1p_small_pd(u)
+            } else {
+                _mm512_mask_blend_pd(le_002, fast_ln_pd(one_plus_u), fast_ln1p_small_pd(u))
+            };
+            let l1p = _mm512_add_pd(_mm512_loadu_pd(pl1.add(i)), ln1p_u);
+            let eta = _mm512_add_pd(va, _mm512_loadu_pd(px.add(i)));
+            let ni_p = _mm512_mul_pd(ni, p);
+            ll_a = _mm512_fnmadd_pd(ni, l1p, _mm512_fmadd_pd(pi_y, eta, ll_a));
+            g_a = _mm512_add_pd(g_a, _mm512_sub_pd(pi_y, ni_p));
+            h_a = _mm512_fmadd_pd(ni_p, _mm512_sub_pd(vone, p), h_a);
+            i += 8;
+        }
+        let mut ll = _mm512_reduce_add_pd(ll_a);
+        let mut grad = _mm512_reduce_add_pd(g_a);
+        let mut hess = _mm512_reduce_add_pd(h_a);
+        while i < n {
+            let b = *pwy.add(i);
+            let ni = f64::from(b & 0x7F);
+            let pi_y = if (b & 0x80) != 0 { ni } else { 0.0 };
+            let p0 = *ppi.add(i);
+            let u = km1 * p0;
+            let p = (k * p0) / (1.0 + u);
+            let l1p = *pl1.add(i)
+                + if u.abs() <= 0.02 {
+                    fast_ln1p_small_t::<true>(u)
+                } else {
+                    u.ln_1p()
+                };
+            let eta = a + *px.add(i);
+            let ni_p = ni * p;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            grad += pi_y - ni_p;
+            hess = fmadd::<true>(ni_p, 1.0 - p, hess);
+            i += 1;
+        }
+        (ll, grad, hess)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx2,fma")]
+    pub(super) unsafe fn binary_slope_mid_packed_avx512(
+        packed_wy: &[u8],
+        x_g: &[f64],
+        p_s_g: &[f64],
+        l1p_s_g: &[f64],
+        a: f64,
+        b: f64,
+        da: f64,
+        db: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = packed_wy
+            .len()
+            .min(x_g.len())
+            .min(p_s_g.len())
+            .min(l1p_s_g.len());
+        let pwy = packed_wy.as_ptr();
+        let px = x_g.as_ptr();
+        let pps = p_s_g.as_ptr();
+        let pl1 = l1p_s_g.as_ptr();
+
+        let va = _mm512_set1_pd(a);
+        let vb = _mm512_set1_pd(b);
+        let vda = _mm512_set1_pd(da);
+        let vdb = _mm512_set1_pd(db);
+        let vone = _mm512_set1_pd(1.0);
+        let v002 = _mm512_set1_pd(0.02);
+        let sign_mask = _mm512_set1_pd(-0.0);
+        let vmask7f = _mm256_set1_epi32(0x7F);
+        let mut ll_a = _mm512_setzero_pd();
+        let mut g0_a = _mm512_setzero_pd();
+        let mut g1_a = _mm512_setzero_pd();
+        let mut h00_a = _mm512_setzero_pd();
+        let mut h01_a = _mm512_setzero_pd();
+        let mut h11_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw8 = core::ptr::read_unaligned(pwy.add(i) as *const i64);
+            let bytes_i32 = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(raw8));
+            let ni = _mm512_cvtepi32_pd(_mm256_and_si256(bytes_i32, vmask7f));
+            let y_mask = _mm256_movepi32_mask(bytes_i32);
+            let pi_y = _mm512_maskz_mov_pd(y_mask, ni);
+            let xi = _mm512_loadu_pd(px.add(i));
+            let p0 = _mm512_loadu_pd(pps.add(i));
+            let km1 = fast_expm1_2_pd(_mm512_fmadd_pd(vdb, xi, vda));
+            let k = _mm512_add_pd(vone, km1);
+            let u = _mm512_mul_pd(km1, p0);
+            let one_plus_u = _mm512_add_pd(vone, u);
+            let p = _mm512_div_pd(_mm512_mul_pd(k, p0), one_plus_u);
+            let abs_u = _mm512_andnot_pd(sign_mask, u);
+            let le_002 = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(abs_u, v002);
+            let ln1p_u = if le_002 == 0xFF {
+                fast_ln1p_small_pd(u)
+            } else {
+                _mm512_mask_blend_pd(le_002, fast_ln_pd(one_plus_u), fast_ln1p_small_pd(u))
+            };
+            let l1p = _mm512_add_pd(_mm512_loadu_pd(pl1.add(i)), ln1p_u);
+            let eta = _mm512_fmadd_pd(vb, xi, va);
+            let ni_p = _mm512_mul_pd(ni, p);
+            let r = _mm512_sub_pd(pi_y, ni_p);
+            let v = _mm512_mul_pd(ni_p, _mm512_sub_pd(vone, p));
+            let vx = _mm512_mul_pd(v, xi);
+            ll_a = _mm512_fnmadd_pd(ni, l1p, _mm512_fmadd_pd(pi_y, eta, ll_a));
+            g0_a = _mm512_add_pd(g0_a, r);
+            g1_a = _mm512_fmadd_pd(r, xi, g1_a);
+            h00_a = _mm512_add_pd(h00_a, v);
+            h01_a = _mm512_add_pd(h01_a, vx);
+            h11_a = _mm512_fmadd_pd(vx, xi, h11_a);
+            i += 8;
+        }
+        let mut ll = _mm512_reduce_add_pd(ll_a);
+        let mut g0 = _mm512_reduce_add_pd(g0_a);
+        let mut g1 = _mm512_reduce_add_pd(g1_a);
+        let mut h00 = _mm512_reduce_add_pd(h00_a);
+        let mut h01 = _mm512_reduce_add_pd(h01_a);
+        let mut h11 = _mm512_reduce_add_pd(h11_a);
+        while i < n {
+            let bv = *pwy.add(i);
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let xi = *px.add(i);
+            let p0 = *pps.add(i);
+            let km1 = fast_expm1_2_t::<true>(fmadd::<true>(db, xi, da));
+            let u = km1 * p0;
+            let p = ((1.0 + km1) * p0) / (1.0 + u);
+            let l1p = *pl1.add(i)
+                + if u.abs() <= 0.02 {
+                    fast_ln1p_small_t::<true>(u)
+                } else {
+                    u.ln_1p()
+                };
+            let eta = fmadd::<true>(b, xi, a);
+            let ni_p = ni * p;
+            let r = pi_y - ni_p;
+            let v = ni_p * (1.0 - p);
+            let vx = v * xi;
+            ll = fmadd::<true>(pi_y, eta, ll) - ni * l1p;
+            g0 += r;
+            g1 = fmadd::<true>(r, xi, g1);
+            h00 += v;
+            h01 += vx;
+            h11 = fmadd::<true>(vx, xi, h11);
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
@@ -3715,13 +4834,12 @@ fn log1pexp_and_sigmoid(eta: f64) -> (f64, f64) {
 
 #[derive(Default)]
 struct BinaryScratch {
-    occ_n: Vec<f64>,
-    occ_pos: Vec<f64>,
-    occ_x: Vec<f64>,
-    occ_pi: Vec<f64>,
-    occ_l1pi: Vec<f64>,
-    occ_ps: Vec<f64>,
-    occ_l1ps: Vec<f64>,
+    /// Compact 1-byte/row weights + binary outcome (`bits 0..7 = count <= 127`, `bit 7 = y`)
+    /// in ascending risk order for the zero-copy `no_ties` fast path (`1 MB` at `N = 1M` vs `56 MB`).
+    packed_wy: Vec<u8>,
+    /// Fallback per-group weights (only allocated when `has_ties`, non-u8 counts, or `count > 127`).
+    grp_n: Vec<f64>,
+    grp_pos: Vec<f64>,
 }
 
 struct BinaryHolder<'a> {
@@ -3756,6 +4874,7 @@ struct BinaryView<'a> {
     p_s_g: Cow<'a, [f64]>,
     logloss: Option<Cow<'a, [f64]>>,
     has_ties: bool,
+    y_is_01: bool,
     extreme: usize,
     start_intercept: f64,
     start_slope_a: f64,
@@ -3865,10 +4984,12 @@ fn extract_binary_holder_tuple<'a>(tup: &Bound<'a, PyTuple>) -> PyResult<BinaryH
 
 impl<'a> BinaryHolder<'a> {
     fn view(&self) -> BinaryView<'_> {
+        let y = cow_slice(&self.y);
+        let y_is_01 = !self.has_ties && y.iter().all(|&v| v == 0.0 || v == 1.0);
         BinaryView {
             person: self.person.view(),
             risk: cow_slice(&self.risk),
-            y: cow_slice(&self.y),
+            y,
             risk_g: cow_slice(&self.risk_g),
             x_g: cow_slice(&self.x_g),
             starts: self.starts.view(),
@@ -3878,6 +4999,7 @@ impl<'a> BinaryHolder<'a> {
             p_s_g: cow_slice(&self.p_s_g),
             logloss: self.logloss.as_ref().map(cow_slice),
             has_ties: self.has_ties,
+            y_is_01,
             extreme: self.extreme,
             start_intercept: self.start_intercept,
             start_slope_a: self.start_slope_a,
@@ -4034,19 +5156,21 @@ fn binary_intercept_state_compact(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fit_binary_intercept_compact(
-    scratch: &BinaryScratch,
-    occupied: usize,
+fn fit_binary_intercept_direct(
+    grp_n: &[f64],
+    grp_pos: &[f64],
+    spec: &BinaryView<'_>,
+    g_len: usize,
     start: f64,
     x_min: f64,
     x_max: f64,
     first: (f64, f64, f64),
 ) -> Option<f64> {
-    let occ_n = &scratch.occ_n[..occupied];
-    let occ_pos = &scratch.occ_pos[..occupied];
-    let occ_x = &scratch.occ_x[..occupied];
-    let occ_pi = &scratch.occ_pi[..occupied];
-    let occ_l1pi = &scratch.occ_l1pi[..occupied];
+    let occ_n = &grp_n[..g_len];
+    let occ_pos = &grp_pos[..g_len];
+    let occ_x = &spec.x_g[..g_len];
+    let occ_pi = &spec.p_i_g[..g_len];
+    let occ_l1pi = &spec.l1p_i_g[..g_len];
     let mut a = start;
     let (mut ll, mut grad, mut hess) = first;
     for _ in 0..MAX_ITERATIONS {
@@ -4402,19 +5526,22 @@ fn binary_slope_state_compact(
     (ll, g0, g1, h00, h01, h11)
 }
 
-fn fit_binary_slope_compact(
-    scratch: &BinaryScratch,
-    occupied: usize,
+#[allow(clippy::too_many_arguments)]
+fn fit_binary_slope_direct(
+    grp_n: &[f64],
+    grp_pos: &[f64],
+    spec: &BinaryView<'_>,
+    g_len: usize,
     start: (f64, f64),
     x_min: f64,
     x_max: f64,
     first: (f64, f64, f64, f64, f64, f64),
 ) -> Option<f64> {
-    let occ_n = &scratch.occ_n[..occupied];
-    let occ_pos = &scratch.occ_pos[..occupied];
-    let occ_x = &scratch.occ_x[..occupied];
-    let occ_ps = &scratch.occ_ps[..occupied];
-    let occ_l1ps = &scratch.occ_l1ps[..occupied];
+    let occ_n = &grp_n[..g_len];
+    let occ_pos = &grp_pos[..g_len];
+    let occ_x = &spec.x_g[..g_len];
+    let occ_ps = &spec.p_s_g[..g_len];
+    let occ_l1ps = &spec.l1p_s_g[..g_len];
     let (mut a, mut b) = start;
     let (mut ll, mut g0, mut g1, mut h00, mut h01, mut h11) = first;
     for _ in 0..MAX_ITERATIONS {
@@ -4624,75 +5751,891 @@ fn binary_step0_moments_simd(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn compact_binary_no_ties<C: CountVal, P: Copy, const HAS_LL: bool>(
-    counts: &[C],
+fn binary_step0_moments_packed_impl<const FMA: bool>(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_i_g: &[f64],
+    l1p_i_g: &[f64],
+    p_s_g: &[f64],
+    l1p_s_g: &[f64],
+    start_i: f64,
+    start_sa: f64,
+    start_sb: f64,
+) -> Step0Moments {
+    let n = packed_wy
+        .len()
+        .min(x_g.len())
+        .min(p_i_g.len())
+        .min(l1p_i_g.len())
+        .min(p_s_g.len())
+        .min(l1p_s_g.len());
+    let mut lli_a = [0.0_f64; 4];
+    let mut gi_a = [0.0_f64; 4];
+    let mut hi_a = [0.0_f64; 4];
+    let mut lls_a = [0.0_f64; 4];
+    let mut g0_a = [0.0_f64; 4];
+    let mut g1_a = [0.0_f64; 4];
+    let mut h00_a = [0.0_f64; 4];
+    let mut h01_a = [0.0_f64; 4];
+    let mut h11_a = [0.0_f64; 4];
+    let full = n & !3;
+    for (((((cwy, cx), cpi), cl1i), cps), cl1s) in packed_wy[..n]
+        .chunks_exact(4)
+        .zip(x_g[..n].chunks_exact(4))
+        .zip(p_i_g[..n].chunks_exact(4))
+        .zip(l1p_i_g[..n].chunks_exact(4))
+        .zip(p_s_g[..n].chunks_exact(4))
+        .zip(l1p_s_g[..n].chunks_exact(4))
+    {
+        for l in 0..4 {
+            let b = cwy[l];
+            let tot = f64::from(b & 0x7F);
+            let pg = if (b & 0x80) != 0 { tot } else { 0.0 };
+            let xg = cx[l];
+            let p_i = cpi[l];
+            let l1p_i = cl1i[l];
+            let eta_i = start_i + xg;
+            let tot_pi = tot * p_i;
+            lli_a[l] = fmadd::<FMA>(pg, eta_i, lli_a[l]) - tot * l1p_i;
+            gi_a[l] += pg - tot_pi;
+            hi_a[l] = fmadd::<FMA>(tot_pi, 1.0 - p_i, hi_a[l]);
+
+            let p_s = cps[l];
+            let l1p_s = cl1s[l];
+            let eta_s = fmadd::<FMA>(start_sb, xg, start_sa);
+            let tot_ps = tot * p_s;
+            let res_s = pg - tot_ps;
+            let var_s = tot_ps * (1.0 - p_s);
+            let vx = var_s * xg;
+            lls_a[l] = fmadd::<FMA>(pg, eta_s, lls_a[l]) - tot * l1p_s;
+            g0_a[l] += res_s;
+            g1_a[l] = fmadd::<FMA>(res_s, xg, g1_a[l]);
+            h00_a[l] += var_s;
+            h01_a[l] += vx;
+            h11_a[l] = fmadd::<FMA>(vx, xg, h11_a[l]);
+        }
+    }
+    let mut ll_i = hsum(lli_a);
+    let mut grad_i = hsum(gi_a);
+    let mut hess_i = hsum(hi_a);
+    let mut ll_s = hsum(lls_a);
+    let mut g0_s = hsum(g0_a);
+    let mut g1_s = hsum(g1_a);
+    let mut h00_s = hsum(h00_a);
+    let mut h01_s = hsum(h01_a);
+    let mut h11_s = hsum(h11_a);
+    for i in full..n {
+        let b = packed_wy[i];
+        let tot = f64::from(b & 0x7F);
+        let pg = if (b & 0x80) != 0 { tot } else { 0.0 };
+        let xg = x_g[i];
+        let p_i = p_i_g[i];
+        let l1p_i = l1p_i_g[i];
+        let eta_i = start_i + xg;
+        let tot_pi = tot * p_i;
+        ll_i += pg * eta_i - tot * l1p_i;
+        grad_i += pg - tot_pi;
+        hess_i = fmadd::<FMA>(tot_pi, 1.0 - p_i, hess_i);
+
+        let p_s = p_s_g[i];
+        let l1p_s = l1p_s_g[i];
+        let eta_s = fmadd::<FMA>(start_sb, xg, start_sa);
+        let tot_ps = tot * p_s;
+        let res_s = pg - tot_ps;
+        let var_s = tot_ps * (1.0 - p_s);
+        let vx = var_s * xg;
+        ll_s += pg * eta_s - tot * l1p_s;
+        g0_s += res_s;
+        g1_s = fmadd::<FMA>(res_s, xg, g1_s);
+        h00_s += var_s;
+        h01_s += vx;
+        h11_s = fmadd::<FMA>(vx, xg, h11_s);
+    }
+    ((ll_i, grad_i, hess_i), (ll_s, g0_s, g1_s, h00_s, h01_s, h11_s))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn binary_step0_moments_packed_simd(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_i_g: &[f64],
+    l1p_i_g: &[f64],
+    p_s_g: &[f64],
+    l1p_s_g: &[f64],
+    start_i: f64,
+    start_sa: f64,
+    start_sb: f64,
+) -> Step0Moments {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::binary_step0_moments_packed_avx512(
+                    packed_wy, x_g, p_i_g, l1p_i_g, p_s_g, l1p_s_g, start_i, start_sa, start_sb,
+                )
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::binary_step0_moments_packed_avx2(
+                    packed_wy, x_g, p_i_g, l1p_i_g, p_s_g, l1p_s_g, start_i, start_sa, start_sb,
+                )
+            },
+            SimdTier::Scalar => binary_step0_moments_packed_impl::<false>(
+                packed_wy, x_g, p_i_g, l1p_i_g, p_s_g, l1p_s_g, start_i, start_sa, start_sb,
+            ),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        binary_step0_moments_packed_impl::<true>(
+            packed_wy, x_g, p_i_g, l1p_i_g, p_s_g, l1p_s_g, start_i, start_sa, start_sb,
+        )
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        binary_step0_moments_packed_impl::<false>(
+            packed_wy, x_g, p_i_g, l1p_i_g, p_s_g, l1p_s_g, start_i, start_sa, start_sb,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn binary_intercept_small_packed_impl<const FMA: bool>(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_i_g: &[f64],
+    l1p_i_g: &[f64],
+    a: f64,
+    k: f64,
+    km1: f64,
+) -> (f64, f64, f64) {
+    let n = packed_wy
+        .len()
+        .min(x_g.len())
+        .min(p_i_g.len())
+        .min(l1p_i_g.len());
+    let mut ll_a = [0.0_f64; 4];
+    let mut g_a = [0.0_f64; 4];
+    let mut h_a = [0.0_f64; 4];
+    let full = n & !3;
+    for (((cwy, cx), cpi), cl1) in packed_wy[..n]
+        .chunks_exact(4)
+        .zip(x_g[..n].chunks_exact(4))
+        .zip(p_i_g[..n].chunks_exact(4))
+        .zip(l1p_i_g[..n].chunks_exact(4))
+    {
+        for l in 0..4 {
+            let bv = cwy[l];
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let p0 = cpi[l];
+            let u = km1 * p0;
+            let p = (k * p0) / (1.0 + u);
+            let l1p = cl1[l] + fast_ln1p_small_t::<FMA>(u);
+            let eta = a + cx[l];
+            let ni_p = ni * p;
+            ll_a[l] = fmadd::<FMA>(pi_y, eta, ll_a[l]) - ni * l1p;
+            g_a[l] += pi_y - ni_p;
+            h_a[l] = fmadd::<FMA>(ni_p, 1.0 - p, h_a[l]);
+        }
+    }
+    let mut ll = hsum(ll_a);
+    let mut grad = hsum(g_a);
+    let mut hess = hsum(h_a);
+    for i in full..n {
+        let bv = packed_wy[i];
+        let ni = f64::from(bv & 0x7F);
+        let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+        let p0 = p_i_g[i];
+        let u = km1 * p0;
+        let p = (k * p0) / (1.0 + u);
+        let l1p = l1p_i_g[i] + fast_ln1p_small_t::<FMA>(u);
+        let eta = a + x_g[i];
+        let ni_p = ni * p;
+        ll += pi_y * eta - ni * l1p;
+        grad += pi_y - ni_p;
+        hess = fmadd::<FMA>(ni_p, 1.0 - p, hess);
+    }
+    (ll, grad, hess)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn binary_intercept_small_packed_simd(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_i_g: &[f64],
+    l1p_i_g: &[f64],
+    a: f64,
+    k: f64,
+    km1: f64,
+) -> (f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::binary_intercept_small_packed_avx512(
+                    packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1,
+                )
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::binary_intercept_small_packed_avx2(
+                    packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1,
+                )
+            },
+            SimdTier::Scalar => binary_intercept_small_packed_impl::<false>(
+                packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1,
+            ),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        binary_intercept_small_packed_impl::<true>(packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        binary_intercept_small_packed_impl::<false>(packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn binary_slope_small_packed_impl<const FMA: bool>(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_s_g: &[f64],
+    l1p_s_g: &[f64],
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let n = packed_wy
+        .len()
+        .min(x_g.len())
+        .min(p_s_g.len())
+        .min(l1p_s_g.len());
+    let mut ll_a = [0.0_f64; 4];
+    let mut g0_a = [0.0_f64; 4];
+    let mut g1_a = [0.0_f64; 4];
+    let mut h00_a = [0.0_f64; 4];
+    let mut h01_a = [0.0_f64; 4];
+    let mut h11_a = [0.0_f64; 4];
+    let full = n & !3;
+    for (((cwy, cx), cps), cl1) in packed_wy[..n]
+        .chunks_exact(4)
+        .zip(x_g[..n].chunks_exact(4))
+        .zip(p_s_g[..n].chunks_exact(4))
+        .zip(l1p_s_g[..n].chunks_exact(4))
+    {
+        for l in 0..4 {
+            let bv = cwy[l];
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let xi = cx[l];
+            let p0 = cps[l];
+            let km1 = fast_expm1_2_t::<FMA>(fmadd::<FMA>(db, xi, da));
+            let u = km1 * p0;
+            let p = ((1.0 + km1) * p0) / (1.0 + u);
+            let l1p = cl1[l] + fast_ln1p_small_t::<FMA>(u);
+            let eta = fmadd::<FMA>(b, xi, a);
+            let ni_p = ni * p;
+            let r = pi_y - ni_p;
+            let v = ni_p * (1.0 - p);
+            let vx = v * xi;
+            ll_a[l] = fmadd::<FMA>(pi_y, eta, ll_a[l]) - ni * l1p;
+            g0_a[l] += r;
+            g1_a[l] = fmadd::<FMA>(r, xi, g1_a[l]);
+            h00_a[l] += v;
+            h01_a[l] += vx;
+            h11_a[l] = fmadd::<FMA>(vx, xi, h11_a[l]);
+        }
+    }
+    let mut ll = hsum(ll_a);
+    let mut g0 = hsum(g0_a);
+    let mut g1 = hsum(g1_a);
+    let mut h00 = hsum(h00_a);
+    let mut h01 = hsum(h01_a);
+    let mut h11 = hsum(h11_a);
+    for i in full..n {
+        let bv = packed_wy[i];
+        let ni = f64::from(bv & 0x7F);
+        let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+        let xi = x_g[i];
+        let p0 = p_s_g[i];
+        let km1 = fast_expm1_2_t::<FMA>(fmadd::<FMA>(db, xi, da));
+        let u = km1 * p0;
+        let p = ((1.0 + km1) * p0) / (1.0 + u);
+        let l1p = l1p_s_g[i] + fast_ln1p_small_t::<FMA>(u);
+        let eta = fmadd::<FMA>(b, xi, a);
+        let ni_p = ni * p;
+        let r = pi_y - ni_p;
+        let v = ni_p * (1.0 - p);
+        let vx = v * xi;
+        ll += pi_y * eta - ni * l1p;
+        g0 += r;
+        g1 = fmadd::<FMA>(r, xi, g1);
+        h00 += v;
+        h01 += vx;
+        h11 = fmadd::<FMA>(vx, xi, h11);
+    }
+    (ll, g0, g1, h00, h01, h11)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn binary_slope_small_packed_simd(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_s_g: &[f64],
+    l1p_s_g: &[f64],
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::binary_slope_small_packed_avx512(
+                    packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db,
+                )
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::binary_slope_small_packed_avx2(
+                    packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db,
+                )
+            },
+            SimdTier::Scalar => binary_slope_small_packed_impl::<false>(
+                packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db,
+            ),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        binary_slope_small_packed_impl::<true>(packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        binary_slope_small_packed_impl::<false>(packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn binary_intercept_mid_packed_impl<const FMA: bool>(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_i_g: &[f64],
+    l1p_i_g: &[f64],
+    a: f64,
+    k: f64,
+    km1: f64,
+) -> (f64, f64, f64) {
+    let n = packed_wy
+        .len()
+        .min(x_g.len())
+        .min(p_i_g.len())
+        .min(l1p_i_g.len());
+    let mut ll_a = [0.0_f64; 4];
+    let mut g_a = [0.0_f64; 4];
+    let mut h_a = [0.0_f64; 4];
+    let full = n & !3;
+    for (((cwy, cx), cpi), cl1) in packed_wy[..n]
+        .chunks_exact(4)
+        .zip(x_g[..n].chunks_exact(4))
+        .zip(p_i_g[..n].chunks_exact(4))
+        .zip(l1p_i_g[..n].chunks_exact(4))
+    {
+        for l in 0..4 {
+            let bv = cwy[l];
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let p0 = cpi[l];
+            let u = km1 * p0;
+            let p = (k * p0) / (1.0 + u);
+            let ln1p_u = if u.abs() <= 0.02 {
+                fast_ln1p_small_t::<FMA>(u)
+            } else {
+                u.ln_1p()
+            };
+            let l1p = cl1[l] + ln1p_u;
+            let eta = a + cx[l];
+            let ni_p = ni * p;
+            ll_a[l] = fmadd::<FMA>(pi_y, eta, ll_a[l]) - ni * l1p;
+            g_a[l] += pi_y - ni_p;
+            h_a[l] = fmadd::<FMA>(ni_p, 1.0 - p, h_a[l]);
+        }
+    }
+    let mut ll = hsum(ll_a);
+    let mut grad = hsum(g_a);
+    let mut hess = hsum(h_a);
+    for i in full..n {
+        let bv = packed_wy[i];
+        let ni = f64::from(bv & 0x7F);
+        let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+        let p0 = p_i_g[i];
+        let u = km1 * p0;
+        let p = (k * p0) / (1.0 + u);
+        let l1p = l1p_i_g[i]
+            + if u.abs() <= 0.02 {
+                fast_ln1p_small_t::<FMA>(u)
+            } else {
+                u.ln_1p()
+            };
+        let eta = a + x_g[i];
+        let ni_p = ni * p;
+        ll += pi_y * eta - ni * l1p;
+        grad += pi_y - ni_p;
+        hess = fmadd::<FMA>(ni_p, 1.0 - p, hess);
+    }
+    (ll, grad, hess)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn binary_intercept_mid_packed_simd(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_i_g: &[f64],
+    l1p_i_g: &[f64],
+    a: f64,
+    k: f64,
+    km1: f64,
+) -> (f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::binary_intercept_mid_packed_avx512(
+                    packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1,
+                )
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::binary_intercept_mid_packed_avx2(
+                    packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1,
+                )
+            },
+            SimdTier::Scalar => binary_intercept_mid_packed_impl::<false>(
+                packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1,
+            ),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        binary_intercept_mid_packed_impl::<true>(packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        binary_intercept_mid_packed_impl::<false>(packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn binary_slope_mid_packed_impl<const FMA: bool>(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_s_g: &[f64],
+    l1p_s_g: &[f64],
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let n = packed_wy
+        .len()
+        .min(x_g.len())
+        .min(p_s_g.len())
+        .min(l1p_s_g.len());
+    let mut ll_a = [0.0_f64; 4];
+    let mut g0_a = [0.0_f64; 4];
+    let mut g1_a = [0.0_f64; 4];
+    let mut h00_a = [0.0_f64; 4];
+    let mut h01_a = [0.0_f64; 4];
+    let mut h11_a = [0.0_f64; 4];
+    let full = n & !3;
+    for (((cwy, cx), cps), cl1) in packed_wy[..n]
+        .chunks_exact(4)
+        .zip(x_g[..n].chunks_exact(4))
+        .zip(p_s_g[..n].chunks_exact(4))
+        .zip(l1p_s_g[..n].chunks_exact(4))
+    {
+        for l in 0..4 {
+            let bv = cwy[l];
+            let ni = f64::from(bv & 0x7F);
+            let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+            let xi = cx[l];
+            let p0 = cps[l];
+            let km1 = fast_expm1_2_t::<FMA>(fmadd::<FMA>(db, xi, da));
+            let u = km1 * p0;
+            let p = ((1.0 + km1) * p0) / (1.0 + u);
+            let ln1p_u = if u.abs() <= 0.02 {
+                fast_ln1p_small_t::<FMA>(u)
+            } else {
+                u.ln_1p()
+            };
+            let l1p = cl1[l] + ln1p_u;
+            let eta = fmadd::<FMA>(b, xi, a);
+            let ni_p = ni * p;
+            let r = pi_y - ni_p;
+            let v = ni_p * (1.0 - p);
+            let vx = v * xi;
+            ll_a[l] = fmadd::<FMA>(pi_y, eta, ll_a[l]) - ni * l1p;
+            g0_a[l] += r;
+            g1_a[l] = fmadd::<FMA>(r, xi, g1_a[l]);
+            h00_a[l] += v;
+            h01_a[l] += vx;
+            h11_a[l] = fmadd::<FMA>(vx, xi, h11_a[l]);
+        }
+    }
+    let mut ll = hsum(ll_a);
+    let mut g0 = hsum(g0_a);
+    let mut g1 = hsum(g1_a);
+    let mut h00 = hsum(h00_a);
+    let mut h01 = hsum(h01_a);
+    let mut h11 = hsum(h11_a);
+    for i in full..n {
+        let bv = packed_wy[i];
+        let ni = f64::from(bv & 0x7F);
+        let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+        let xi = x_g[i];
+        let p0 = p_s_g[i];
+        let km1 = fast_expm1_2_t::<FMA>(fmadd::<FMA>(db, xi, da));
+        let u = km1 * p0;
+        let p = ((1.0 + km1) * p0) / (1.0 + u);
+        let l1p = l1p_s_g[i]
+            + if u.abs() <= 0.02 {
+                fast_ln1p_small_t::<FMA>(u)
+            } else {
+                u.ln_1p()
+            };
+        let eta = fmadd::<FMA>(b, xi, a);
+        let ni_p = ni * p;
+        let r = pi_y - ni_p;
+        let v = ni_p * (1.0 - p);
+        let vx = v * xi;
+        ll += pi_y * eta - ni * l1p;
+        g0 += r;
+        g1 = fmadd::<FMA>(r, xi, g1);
+        h00 += v;
+        h01 += vx;
+        h11 = fmadd::<FMA>(vx, xi, h11);
+    }
+    (ll, g0, g1, h00, h01, h11)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn binary_slope_mid_packed_simd(
+    packed_wy: &[u8],
+    x_g: &[f64],
+    p_s_g: &[f64],
+    l1p_s_g: &[f64],
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::binary_slope_mid_packed_avx512(
+                    packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db,
+                )
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::binary_slope_mid_packed_avx2(
+                    packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db,
+                )
+            },
+            SimdTier::Scalar => binary_slope_mid_packed_impl::<false>(
+                packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db,
+            ),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        binary_slope_mid_packed_impl::<true>(packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        binary_slope_mid_packed_impl::<false>(packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn binary_intercept_state_packed(
+    packed_wy: &[u8],
+    spec: &BinaryView<'_>,
+    start_intercept: f64,
+    x_min: f64,
+    x_max: f64,
+    a: f64,
+) -> (f64, f64, f64) {
+    let n = packed_wy.len();
+    let x_g = &spec.x_g[..n];
+    let p_i_g = &spec.p_i_g[..n];
+    let l1p_i_g = &spec.l1p_i_g[..n];
+    let delta = a - start_intercept;
+    let eta0_min = start_intercept + x_min;
+    let eta0_max = start_intercept + x_max;
+    if delta.abs() <= 2.0 && eta0_min >= -600.0 && eta0_max <= 600.0 {
+        let k = delta.exp();
+        let km1 = delta.exp_m1();
+        if km1.abs() <= 0.02 {
+            return binary_intercept_small_packed_simd(packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1);
+        }
+        return binary_intercept_mid_packed_simd(packed_wy, x_g, p_i_g, l1p_i_g, a, k, km1);
+    }
+    let mut ll = 0.0_f64;
+    let mut grad = 0.0_f64;
+    let mut hess = 0.0_f64;
+    for i in 0..n {
+        let bv = packed_wy[i];
+        if (bv & 0x7F) == 0 {
+            continue;
+        }
+        let ni = f64::from(bv & 0x7F);
+        let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+        let eta = a + x_g[i];
+        let (l1p, p) = log1pexp_and_sigmoid(eta);
+        ll += pi_y * eta - ni * l1p;
+        grad += pi_y - ni * p;
+        hess += ni * p * (1.0 - p);
+    }
+    (ll, grad, hess)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_binary_intercept_packed_from(
+    packed_wy: &[u8],
+    spec: &BinaryView<'_>,
+    start: f64,
+    x_min: f64,
+    x_max: f64,
+    mut a: f64,
+    first: (f64, f64, f64),
+    rem_iters: usize,
+) -> Option<f64> {
+    let (mut ll, mut grad, mut hess) = first;
+    for _ in 0..rem_iters {
+        if not_gt(hess, 0.0) {
+            break;
+        }
+        let mut step = grad / hess;
+        if step.abs() < ACCEPT_STEP * (1.0 + a.abs()) {
+            return Some(a + step);
+        }
+        let mut next = None;
+        for _ in 0..MAX_HALVINGS {
+            let st = binary_intercept_state_packed(packed_wy, spec, start, x_min, x_max, a + step);
+            if st.0 >= ll - 1e-12 * ll.abs() {
+                next = Some(st);
+                break;
+            }
+            step *= 0.5;
+        }
+        let Some(st) = next else {
+            break;
+        };
+        a += step;
+        ll = st.0;
+        grad = st.1;
+        hess = st.2;
+        if not_lt(a.abs(), MAX_COEFFICIENT) {
+            break;
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn binary_slope_state_packed(
+    packed_wy: &[u8],
+    spec: &BinaryView<'_>,
+    start_slope: (f64, f64),
+    x_min: f64,
+    x_max: f64,
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let n = packed_wy.len();
+    let x_g = &spec.x_g[..n];
+    let p_s_g = &spec.p_s_g[..n];
+    let l1p_s_g = &spec.l1p_s_g[..n];
+    let (a0, b0) = start_slope;
+    let da = a - a0;
+    let db = b - b0;
+    let eta0_0 = a0 + b0 * x_min;
+    let eta0_1 = a0 + b0 * x_max;
+    let eta0_min = eta0_0.min(eta0_1);
+    let eta0_max = eta0_0.max(eta0_1);
+    let max_abs_z = (da + db * x_min).abs().max((da + db * x_max).abs());
+    if max_abs_z <= 2.0 && eta0_min >= -600.0 && eta0_max <= 600.0 {
+        if max_abs_z <= 0.019 {
+            return binary_slope_small_packed_simd(packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db);
+        }
+        return binary_slope_mid_packed_simd(packed_wy, x_g, p_s_g, l1p_s_g, a, b, da, db);
+    }
+    let mut ll = 0.0_f64;
+    let mut g0 = 0.0_f64;
+    let mut g1 = 0.0_f64;
+    let mut h00 = 0.0_f64;
+    let mut h01 = 0.0_f64;
+    let mut h11 = 0.0_f64;
+    for i in 0..n {
+        let bv = packed_wy[i];
+        if (bv & 0x7F) == 0 {
+            continue;
+        }
+        let ni = f64::from(bv & 0x7F);
+        let pi_y = if (bv & 0x80) != 0 { ni } else { 0.0 };
+        let xi = x_g[i];
+        let eta = a + b * xi;
+        let (l1p, p) = log1pexp_and_sigmoid(eta);
+        let ni_p = ni * p;
+        let r = pi_y - ni_p;
+        let v = ni_p * (1.0 - p);
+        let vx = v * xi;
+        ll += pi_y * eta - ni * l1p;
+        g0 += r;
+        g1 += r * xi;
+        h00 += v;
+        h01 += vx;
+        h11 += vx * xi;
+    }
+    (ll, g0, g1, h00, h01, h11)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_binary_slope_packed_from(
+    packed_wy: &[u8],
+    spec: &BinaryView<'_>,
+    start: (f64, f64),
+    x_min: f64,
+    x_max: f64,
+    (mut a, mut b): (f64, f64),
+    first: (f64, f64, f64, f64, f64, f64),
+    rem_iters: usize,
+) -> Option<f64> {
+    let (mut ll, mut g0, mut g1, mut h00, mut h01, mut h11) = first;
+    for _ in 0..rem_iters {
+        let det = h00 * h11 - h01 * h01;
+        if not_gt(det, 1e-300) {
+            break;
+        }
+        let mut da = (h11 * g0 - h01 * g1) / det;
+        let mut db = (h00 * g1 - h01 * g0) / det;
+        if da.abs() + db.abs() < ACCEPT_STEP * (1.0 + a.abs() + b.abs()) {
+            return Some(b + db);
+        }
+        let mut next = None;
+        for _ in 0..MAX_HALVINGS {
+            let st =
+                binary_slope_state_packed(packed_wy, spec, start, x_min, x_max, a + da, b + db);
+            if st.0 >= ll - 1e-12 * ll.abs() {
+                next = Some(st);
+                break;
+            }
+            da *= 0.5;
+            db *= 0.5;
+        }
+        let Some(st) = next else {
+            break;
+        };
+        a += da;
+        b += db;
+        ll = st.0;
+        g0 = st.1;
+        g1 = st.2;
+        h00 = st.3;
+        h01 = st.4;
+        h11 = st.5;
+        if !(a.abs() < MAX_COEFFICIENT && b.abs() < MAX_COEFFICIENT) {
+            break;
+        }
+    }
+    None
+}
+
+const BINARY_BLOCK: usize = 4_096;
+
+#[derive(Default, Clone, Copy)]
+struct BinaryScanState {
+    occ: usize,
+    total: f64,
+    n_pos: f64,
+    expected: f64,
+    squared: f64,
+    ll_sum: f64,
+    tp: f64,
+    ap_sum: f64,
+    above: f64,
+    sum_above: f64,
+    max_w: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn scan_binary_no_ties_packed_block<P: Copy, const HAS_LL: bool>(
+    counts: &[u8],
     person: &[P],
     to_usize: impl Fn(P) -> usize,
     spec: &BinaryView<'_>,
     logloss: &[f64],
-    occ_n: &mut [f64],
-    occ_pos: &mut [f64],
-    occ_x: &mut [f64],
-    occ_pi: &mut [f64],
-    occ_l1pi: &mut [f64],
-    occ_ps: &mut [f64],
-    occ_l1ps: &mut [f64],
-) -> (usize, f64, f64, f64, f64, f64, f64, f64) {
-    let n = spec.risk.len();
+    lo: usize,
+    hi: usize,
+    packed_wy: &mut [u8],
+    st: &mut BinaryScanState,
+) {
     assert!(
-        person.len() >= n
-            && spec.y.len() >= n
-            && spec.risk_g.len() >= n
-            && spec.x_g.len() >= n
-            && spec.p_i_g.len() >= n
-            && spec.l1p_i_g.len() >= n
-            && spec.p_s_g.len() >= n
-            && spec.l1p_s_g.len() >= n
-            && (!HAS_LL || logloss.len() >= n)
-            && occ_n.len() > n
-            && occ_pos.len() > n
-            && occ_x.len() > n
-            && occ_pi.len() > n
-            && occ_l1pi.len() > n
-            && occ_ps.len() > n
-            && occ_l1ps.len() > n
+        hi <= person.len()
+            && hi <= spec.y.len()
+            && hi <= spec.risk.len()
+            && hi <= spec.risk_g.len()
+            && hi <= packed_wy.len()
+            && (!HAS_LL || hi <= logloss.len())
     );
     let risk = spec.risk.as_ptr();
     let y = spec.y.as_ptr();
     let risk_g = spec.risk_g.as_ptr();
-    let x_g = spec.x_g.as_ptr();
-    let p_i_g = spec.p_i_g.as_ptr();
-    let l1p_i_g = spec.l1p_i_g.as_ptr();
-    let p_s_g = spec.p_s_g.as_ptr();
-    let l1p_s_g = spec.l1p_s_g.as_ptr();
     let p_ll = logloss.as_ptr();
     let p_person = person.as_ptr();
+    let p_wy = packed_wy.as_mut_ptr();
 
-    let o_n = occ_n.as_mut_ptr();
-    let o_pos = occ_pos.as_mut_ptr();
-    let o_x = occ_x.as_mut_ptr();
-    let o_pi = occ_pi.as_mut_ptr();
-    let o_l1pi = occ_l1pi.as_mut_ptr();
-    let o_ps = occ_ps.as_mut_ptr();
-    let o_l1ps = occ_l1ps.as_mut_ptr();
+    let mut occ = st.occ;
+    let mut total = st.total;
+    let mut n_pos = st.n_pos;
+    let mut expected = st.expected;
+    let mut squared = st.squared;
+    let mut ll_sum = st.ll_sum;
+    let mut tp = st.tp;
+    let mut ap_sum = st.ap_sum;
+    let mut above = st.above;
+    let mut sum_above = st.sum_above;
+    let mut max_w = st.max_w;
 
-    let mut occ = 0usize;
-    let mut total = 0.0_f64;
-    let mut n_pos = 0.0_f64;
-    let mut expected = 0.0_f64;
-    let mut squared = 0.0_f64;
-    let mut ll_sum = 0.0_f64;
-    let mut tp = 0.0_f64;
-    let mut ap_sum = 0.0_f64;
-    let mut above = 0.0_f64;
-    let mut sum_above = 0.0_f64;
-
-    for g in (0..n).rev() {
-        // SAFETY: `g < n` and all input slices were asserted to have len >= n.
+    for g in (lo..hi).rev() {
+        // SAFETY: `lo <= g < hi` and all slice bounds were checked above.
         let pid = to_usize(unsafe { *p_person.add(g) });
-        let w = counts[pid].as_f64();
+        let wu = counts[pid];
+        max_w |= wu;
+        let w = f64::from(wu);
         let yi = unsafe { *y.add(g) };
         let ri = unsafe { *risk.add(g) };
+        let y_bit = u8::from(yi != 0.0) << 7;
+        unsafe {
+            *p_wy.add(g) = (wu & 0x7F) | y_bit;
+        }
         let pg = w * yi;
         let ng = w - pg;
         let diff = ri - yi;
@@ -4709,22 +6652,538 @@ fn compact_binary_no_ties<C: CountVal, P: Copy, const HAS_LL: bool>(
             sum_above += pg * (above + 0.5 * ng);
         }
         above += ng;
-
-        // Branchless compaction: `occ <= n - 1 - g < n`, and output slices have len > n,
-        // so writing slot `occ` unconditionally and advancing on `w != 0.0` is always in-bounds
-        // and eliminates the ~37% random branch misprediction on bootstrap zero weights.
-        unsafe {
-            *o_n.add(occ) = w;
-            *o_pos.add(occ) = pg;
-            *o_x.add(occ) = *x_g.add(g);
-            *o_pi.add(occ) = *p_i_g.add(g);
-            *o_l1pi.add(occ) = *l1p_i_g.add(g);
-            *o_ps.add(occ) = *p_s_g.add(g);
-            *o_l1ps.add(occ) = *l1p_s_g.add(g);
-        }
-        occ += usize::from(w != 0.0);
+        occ += usize::from(wu != 0);
     }
-    (occ, total, n_pos, expected, squared, ap_sum, sum_above, ll_sum)
+
+    st.occ = occ;
+    st.total = total;
+    st.n_pos = n_pos;
+    st.expected = expected;
+    st.squared = squared;
+    st.ll_sum = ll_sum;
+    st.tp = tp;
+    st.ap_sum = ap_sum;
+    st.above = above;
+    st.sum_above = sum_above;
+    st.max_w = max_w;
+}
+
+/// Scalar/auto-vectorized fallback for 4-replicate interleaved reverse scan (`counts4: &[u32]`).
+/// Caller guarantees every `to_usize(person[g]) < counts4.len()` for `lo <= g < hi` and `y` in `{0.0, 1.0}`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn scan_binary_no_ties_packed4_block_scalar<
+    P: Copy,
+    const HAS_LL: bool,
+    const SAME_RISK: bool,
+>(
+    counts4: &[u32],
+    person: &[P],
+    to_usize: impl Fn(P) -> usize,
+    spec: &BinaryView<'_>,
+    logloss: &[f64],
+    lo: usize,
+    hi: usize,
+    packed0: &mut [u8],
+    packed1: &mut [u8],
+    packed2: &mut [u8],
+    packed3: &mut [u8],
+    scans: &mut [BinaryScanState; 4],
+) {
+    assert!(
+        hi <= person.len()
+            && hi <= spec.y.len()
+            && hi <= spec.risk.len()
+            && (SAME_RISK || hi <= spec.risk_g.len())
+            && hi <= packed0.len()
+            && hi <= packed1.len()
+            && hi <= packed2.len()
+            && hi <= packed3.len()
+            && (!HAS_LL || hi <= logloss.len())
+    );
+    let p_counts4 = counts4.as_ptr();
+    let p_person = person.as_ptr();
+    let risk = spec.risk.as_ptr();
+    let y = spec.y.as_ptr();
+    let risk_g = spec.risk_g.as_ptr();
+    let p_ll = logloss.as_ptr();
+    let p0 = packed0.as_mut_ptr();
+    let p1 = packed1.as_mut_ptr();
+    let p2 = packed2.as_mut_ptr();
+    let p3 = packed3.as_mut_ptr();
+
+    let mut occ = [scans[0].occ, scans[1].occ, scans[2].occ, scans[3].occ];
+    let mut total = [scans[0].total, scans[1].total, scans[2].total, scans[3].total];
+    let mut expected = [
+        scans[0].expected,
+        scans[1].expected,
+        scans[2].expected,
+        scans[3].expected,
+    ];
+    let mut squared = [
+        scans[0].squared,
+        scans[1].squared,
+        scans[2].squared,
+        scans[3].squared,
+    ];
+    let mut ll_sum = [
+        scans[0].ll_sum,
+        scans[1].ll_sum,
+        scans[2].ll_sum,
+        scans[3].ll_sum,
+    ];
+    let mut tp = [scans[0].tp, scans[1].tp, scans[2].tp, scans[3].tp];
+    let mut ap_sum = [
+        scans[0].ap_sum,
+        scans[1].ap_sum,
+        scans[2].ap_sum,
+        scans[3].ap_sum,
+    ];
+    let mut above = [scans[0].above, scans[1].above, scans[2].above, scans[3].above];
+    let mut sum_above = [
+        scans[0].sum_above,
+        scans[1].sum_above,
+        scans[2].sum_above,
+        scans[3].sum_above,
+    ];
+    let mut max_w_u32 = 0_u32;
+
+    for g in (lo..hi).rev() {
+        let pid = to_usize(unsafe { *p_person.add(g) });
+        debug_assert!(pid < counts4.len());
+        let raw4 = unsafe { *p_counts4.add(pid) };
+        max_w_u32 |= raw4;
+        let w = [
+            f64::from(raw4 as u8),
+            f64::from((raw4 >> 8) as u8),
+            f64::from((raw4 >> 16) as u8),
+            f64::from((raw4 >> 24) as u8),
+        ];
+        occ[0] += usize::from((raw4 as u8) != 0);
+        occ[1] += usize::from(((raw4 >> 8) as u8) != 0);
+        occ[2] += usize::from(((raw4 >> 16) as u8) != 0);
+        occ[3] += usize::from(((raw4 >> 24) as u8) != 0);
+        let ri = unsafe { *risk.add(g) };
+        let yi = unsafe { *y.add(g) };
+        let rg = if SAME_RISK {
+            ri
+        } else {
+            unsafe { *risk_g.add(g) }
+        };
+        let ll_g = if HAS_LL {
+            unsafe { *p_ll.add(g) }
+        } else {
+            0.0
+        };
+        let base4 = raw4 & 0x7F7F_7F7F;
+        if yi == 0.0 {
+            unsafe {
+                *p0.add(g) = base4 as u8;
+                *p1.add(g) = (base4 >> 8) as u8;
+                *p2.add(g) = (base4 >> 16) as u8;
+                *p3.add(g) = (base4 >> 24) as u8;
+            }
+            let r2 = ri * ri;
+            for t in 0..4 {
+                total[t] += w[t];
+                expected[t] += w[t] * rg;
+                squared[t] += w[t] * r2;
+                if HAS_LL {
+                    ll_sum[t] += w[t] * ll_g;
+                }
+                above[t] += w[t];
+            }
+        } else {
+            let packed4 = base4 | 0x8080_8080;
+            unsafe {
+                *p0.add(g) = packed4 as u8;
+                *p1.add(g) = (packed4 >> 8) as u8;
+                *p2.add(g) = (packed4 >> 16) as u8;
+                *p3.add(g) = (packed4 >> 24) as u8;
+            }
+            let diff = ri - 1.0;
+            let d2 = diff * diff;
+            for t in 0..4 {
+                total[t] += w[t];
+                expected[t] += w[t] * rg;
+                squared[t] += w[t] * d2;
+                if HAS_LL {
+                    ll_sum[t] += w[t] * ll_g;
+                }
+                tp[t] += w[t];
+                sum_above[t] += w[t] * above[t];
+                let safe_tot = total[t].max(1.0);
+                ap_sum[t] += w[t] * (tp[t] / safe_tot);
+            }
+        }
+    }
+
+    for t in 0..4 {
+        scans[t].occ = occ[t];
+        scans[t].total = total[t];
+        scans[t].n_pos = tp[t];
+        scans[t].expected = expected[t];
+        scans[t].squared = squared[t];
+        scans[t].ll_sum = ll_sum[t];
+        scans[t].tp = tp[t];
+        scans[t].ap_sum = ap_sum[t];
+        scans[t].above = above[t];
+        scans[t].sum_above = sum_above[t];
+        scans[t].max_w |= (max_w_u32 >> (8 * t)) as u8;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn scan_binary_no_ties_packed4_block<
+    P: Copy,
+    const HAS_LL: bool,
+    const SAME_RISK: bool,
+>(
+    counts4: &[u32],
+    person: &[P],
+    to_usize: impl Fn(P) -> usize,
+    spec: &BinaryView<'_>,
+    logloss: &[f64],
+    lo: usize,
+    hi: usize,
+    packed_bufs: &mut [Vec<u8>; 4],
+    scans: &mut [BinaryScanState; 4],
+) {
+    let (s0, rest) = packed_bufs.split_first_mut().unwrap();
+    let (s1, rest) = rest.split_first_mut().unwrap();
+    let (s2, rest) = rest.split_first_mut().unwrap();
+    let s3 = &mut rest[0];
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx2::scan_binary_no_ties_packed4_block_avx2::<P, HAS_LL, SAME_RISK>(
+                    counts4, person, to_usize, spec, logloss, lo, hi, s0, s1, s2, s3, scans,
+                );
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::scan_binary_no_ties_packed4_block_avx2::<P, HAS_LL, SAME_RISK>(
+                    counts4, person, to_usize, spec, logloss, lo, hi, s0, s1, s2, s3, scans,
+                );
+            },
+            SimdTier::Scalar => unsafe {
+                scan_binary_no_ties_packed4_block_scalar::<P, HAS_LL, SAME_RISK>(
+                    counts4, person, to_usize, spec, logloss, lo, hi, s0, s1, s2, s3, scans,
+                );
+            },
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        scan_binary_no_ties_packed4_block_scalar::<P, HAS_LL, SAME_RISK>(
+            counts4, person, to_usize, spec, logloss, lo, hi, s0, s1, s2, s3, scans,
+        );
+    }
+}
+
+#[inline]
+fn fill_binary_base_metrics(
+    st: &BinaryScanState,
+    has_ll: bool,
+    n: usize,
+    extreme: usize,
+    values: &mut [f64; 9],
+    codes: &mut [u8; 9],
+) -> (bool, bool) {
+    if st.total <= 0.0 {
+        codes.fill(1);
+        return (false, false);
+    }
+    if has_ll {
+        values[8] = st.ll_sum / st.total;
+    }
+    let n_neg = st.total - st.n_pos;
+    let one_class = if st.n_pos <= 0.0 {
+        2_u8
+    } else if n_neg <= 0.0 {
+        3_u8
+    } else {
+        0_u8
+    };
+    let constant = st.occ < 2;
+
+    if one_class != 0 {
+        codes[0] = one_class;
+    } else if constant {
+        codes[0] = 4;
+    } else {
+        values[0] = (1.0 - st.sum_above / (st.n_pos * n_neg)).clamp(0.0, 1.0);
+    }
+
+    if st.n_pos <= 0.0 {
+        codes[1] = 2;
+    } else {
+        values[1] = st.ap_sum / st.n_pos;
+    }
+
+    let observed = st.n_pos / st.total;
+    let brier = st.squared / st.total;
+    values[2] = brier;
+    let reference = observed * (1.0 - observed);
+    if reference > 0.0 {
+        values[3] = 1.0 - brier / reference;
+    } else {
+        codes[3] = 7;
+    }
+    values[4] = observed - st.expected / st.total;
+    if st.expected > 0.0 {
+        values[7] = st.n_pos / st.expected;
+    } else {
+        codes[7] = 6;
+    }
+
+    if one_class != 0 {
+        codes[5] = 8;
+        codes[6] = 8;
+        return (false, false);
+    }
+    if extreme > 0 {
+        let ec = if extreme == n { 10 } else { 9 };
+        codes[5] = ec;
+        codes[6] = ec;
+        return (false, false);
+    }
+    if constant {
+        codes[6] = 5;
+        return (true, false);
+    }
+    (true, true)
+}
+
+#[inline]
+fn packed_endpoints_and_sep(packed_wy: &[u8], x_g: &[f64]) -> (f64, f64, bool) {
+    let x_min = packed_wy
+        .iter()
+        .position(|&b| (b & 0x7F) != 0)
+        .map_or(f64::INFINITY, |i| x_g[i]);
+    let x_max = packed_wy
+        .iter()
+        .rposition(|&b| (b & 0x7F) != 0)
+        .map_or(f64::NEG_INFINITY, |i| x_g[i]);
+    let min_x_pos = packed_wy
+        .iter()
+        .position(|&b| b > 0x80)
+        .map_or(f64::INFINITY, |i| x_g[i]);
+    let max_x_pos = packed_wy
+        .iter()
+        .rposition(|&b| b > 0x80)
+        .map_or(f64::NEG_INFINITY, |i| x_g[i]);
+    let min_x_neg = packed_wy
+        .iter()
+        .position(|&b| b != 0 && b < 0x80)
+        .map_or(f64::INFINITY, |i| x_g[i]);
+    let max_x_neg = packed_wy
+        .iter()
+        .rposition(|&b| b != 0 && b < 0x80)
+        .map_or(f64::NEG_INFINITY, |i| x_g[i]);
+    let separated = max_x_neg <= min_x_pos || max_x_pos <= min_x_neg;
+    (x_min, x_max, separated)
+}
+
+#[inline]
+fn add_step0(dst: &mut Step0Moments, rhs: Step0Moments) {
+    (dst.0).0 += (rhs.0).0;
+    (dst.0).1 += (rhs.0).1;
+    (dst.0).2 += (rhs.0).2;
+    (dst.1).0 += (rhs.1).0;
+    (dst.1).1 += (rhs.1).1;
+    (dst.1).2 += (rhs.1).2;
+    (dst.1).3 += (rhs.1).3;
+    (dst.1).4 += (rhs.1).4;
+    (dst.1).5 += (rhs.1).5;
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn scan_binary_no_ties_f64<C: CountVal, P: Copy, const HAS_LL: bool>(
+    counts: &[C],
+    person: &[P],
+    to_usize: impl Fn(P) -> usize,
+    spec: &BinaryView<'_>,
+    logloss: &[f64],
+    grp_n: &mut [f64],
+    grp_pos: &mut [f64],
+) -> BinaryScanState {
+    let n = spec.risk.len();
+    assert!(
+        person.len() >= n
+            && spec.y.len() >= n
+            && spec.risk_g.len() >= n
+            && (!HAS_LL || logloss.len() >= n)
+            && grp_n.len() >= n
+            && grp_pos.len() >= n
+    );
+    let risk = spec.risk.as_ptr();
+    let y = spec.y.as_ptr();
+    let risk_g = spec.risk_g.as_ptr();
+    let p_ll = logloss.as_ptr();
+    let p_person = person.as_ptr();
+    let gn = grp_n.as_mut_ptr();
+    let gp = grp_pos.as_mut_ptr();
+
+    let mut st = BinaryScanState::default();
+    for g in (0..n).rev() {
+        // SAFETY: `g < n` and all slice bounds were asserted above.
+        let pid = to_usize(unsafe { *p_person.add(g) });
+        let w = counts[pid].as_f64();
+        let yi = unsafe { *y.add(g) };
+        let ri = unsafe { *risk.add(g) };
+        let pg = w * yi;
+        let ng = w - pg;
+        let diff = ri - yi;
+        st.squared += w * diff * diff;
+        if HAS_LL {
+            st.ll_sum += w * unsafe { *p_ll.add(g) };
+        }
+        st.total += w;
+        st.n_pos += pg;
+        st.expected += w * unsafe { *risk_g.add(g) };
+        if pg > 0.0 {
+            st.tp += pg;
+            st.ap_sum += pg * (st.tp / st.total);
+            st.sum_above += pg * (st.above + 0.5 * ng);
+        }
+        st.above += ng;
+        st.occ += usize::from(w != 0.0);
+        unsafe {
+            *gn.add(g) = w;
+            *gp.add(g) = pg;
+        }
+    }
+    st
+}
+
+fn binary_metrics_core_packed_u8(
+    counts: &[u8],
+    spec: &BinaryView<'_>,
+    packed_wy: &mut Vec<u8>,
+) -> Option<([f64; 9], [u8; 9])> {
+    let n = spec.risk.len();
+    ensure_len(packed_wy, n);
+    let pwy = &mut packed_wy[..n];
+    let has_ll = spec.logloss.is_some();
+    let ll_slice: &[f64] = spec.logloss.as_deref().unwrap_or(&[]);
+
+    let mut st = BinaryScanState::default();
+    let mut step0: Step0Moments = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+    let mut hi = n;
+    while hi > 0 {
+        let lo = hi.saturating_sub(BINARY_BLOCK);
+        match (&spec.person, has_ll) {
+            (IntSlice::I64(p), true) => scan_binary_no_ties_packed_block::<_, true>(
+                counts,
+                p,
+                |v| v as usize,
+                spec,
+                ll_slice,
+                lo,
+                hi,
+                pwy,
+                &mut st,
+            ),
+            (IntSlice::I64(p), false) => scan_binary_no_ties_packed_block::<_, false>(
+                counts,
+                p,
+                |v| v as usize,
+                spec,
+                ll_slice,
+                lo,
+                hi,
+                pwy,
+                &mut st,
+            ),
+            (IntSlice::I32(p), true) => scan_binary_no_ties_packed_block::<_, true>(
+                counts,
+                p,
+                |v| v as usize,
+                spec,
+                ll_slice,
+                lo,
+                hi,
+                pwy,
+                &mut st,
+            ),
+            (IntSlice::I32(p), false) => scan_binary_no_ties_packed_block::<_, false>(
+                counts,
+                p,
+                |v| v as usize,
+                spec,
+                ll_slice,
+                lo,
+                hi,
+                pwy,
+                &mut st,
+            ),
+        }
+        if (st.max_w & 0x80) != 0 {
+            return None;
+        }
+        if spec.extreme == 0 {
+            let m = binary_step0_moments_packed_simd(
+                &pwy[lo..hi],
+                &spec.x_g[lo..hi],
+                &spec.p_i_g[lo..hi],
+                &spec.l1p_i_g[lo..hi],
+                &spec.p_s_g[lo..hi],
+                &spec.l1p_s_g[lo..hi],
+                spec.start_intercept,
+                spec.start_slope_a,
+                spec.start_slope_b,
+            );
+            add_step0(&mut step0, m);
+        }
+        hi = lo;
+    }
+
+    let mut values = [f64::NAN; 9];
+    let mut codes = [0_u8; 9];
+    let (need_i, need_s) =
+        fill_binary_base_metrics(&st, has_ll, n, spec.extreme, &mut values, &mut codes);
+    if !need_i {
+        return Some((values, codes));
+    }
+
+    let (x_min, x_max, separated) = packed_endpoints_and_sep(pwy, &spec.x_g[..n]);
+    match fit_binary_intercept_packed_from(
+        pwy,
+        spec,
+        spec.start_intercept,
+        x_min,
+        x_max,
+        spec.start_intercept,
+        step0.0,
+        MAX_ITERATIONS,
+    ) {
+        Some(a) => values[5] = a,
+        None => codes[5] = 11,
+    }
+    if need_s {
+        if separated {
+            codes[6] = 12;
+        } else {
+            match fit_binary_slope_packed_from(
+                pwy,
+                spec,
+                (spec.start_slope_a, spec.start_slope_b),
+                x_min,
+                x_max,
+                (spec.start_slope_a, spec.start_slope_b),
+                step0.1,
+                MAX_ITERATIONS,
+            ) {
+                Some(b) => values[6] = b,
+                None => codes[6] = 13,
+            }
+        }
+    }
+    Some((values, codes))
 }
 
 fn binary_metrics_core<C: CountVal>(
@@ -4740,95 +7199,69 @@ fn binary_metrics_core<C: CountVal>(
         return (values, codes);
     }
 
+    // Fast 1-byte/row packed zero-copy path when `!has_ties`, `y ∈ {0, 1}`, and `C` is `u8`.
+    if !spec.has_ties && spec.y_is_01 && C::IS_U8 {
+        // SAFETY: `C::IS_U8` is true only for `u8` (`size_of::<C>() == 1`).
+        let u8_counts: &[u8] =
+            unsafe { std::slice::from_raw_parts(counts.as_ptr().cast::<u8>(), counts.len()) };
+        if let Some(res) = binary_metrics_core_packed_u8(u8_counts, spec, &mut scratch.packed_wy) {
+            return res;
+        }
+    }
+
     let g_len = if spec.has_ties {
         spec.starts.len()
     } else {
         n
     };
-    let cap = g_len + 1;
-    ensure_len(&mut scratch.occ_n, cap);
-    ensure_len(&mut scratch.occ_pos, cap);
-    ensure_len(&mut scratch.occ_x, cap);
-    ensure_len(&mut scratch.occ_pi, cap);
-    ensure_len(&mut scratch.occ_l1pi, cap);
-    ensure_len(&mut scratch.occ_ps, cap);
-    ensure_len(&mut scratch.occ_l1ps, cap);
+    ensure_len(&mut scratch.grp_n, g_len);
+    ensure_len(&mut scratch.grp_pos, g_len);
 
     let has_ll = spec.logloss.is_some();
     let ll_slice: &[f64] = spec.logloss.as_deref().unwrap_or(&[]);
 
-    let (occupied, total, n_pos, expected, squared, ap_sum, sum_above, ll_sum) = if !spec.has_ties {
+    let st = if !spec.has_ties {
         match (&spec.person, has_ll) {
-            (IntSlice::I64(p), true) => compact_binary_no_ties::<_, _, true>(
+            (IntSlice::I64(p), true) => scan_binary_no_ties_f64::<_, _, true>(
                 counts,
                 p,
                 |v| v as usize,
                 spec,
                 ll_slice,
-                &mut scratch.occ_n,
-                &mut scratch.occ_pos,
-                &mut scratch.occ_x,
-                &mut scratch.occ_pi,
-                &mut scratch.occ_l1pi,
-                &mut scratch.occ_ps,
-                &mut scratch.occ_l1ps,
+                &mut scratch.grp_n,
+                &mut scratch.grp_pos,
             ),
-            (IntSlice::I64(p), false) => compact_binary_no_ties::<_, _, false>(
+            (IntSlice::I64(p), false) => scan_binary_no_ties_f64::<_, _, false>(
                 counts,
                 p,
                 |v| v as usize,
                 spec,
                 ll_slice,
-                &mut scratch.occ_n,
-                &mut scratch.occ_pos,
-                &mut scratch.occ_x,
-                &mut scratch.occ_pi,
-                &mut scratch.occ_l1pi,
-                &mut scratch.occ_ps,
-                &mut scratch.occ_l1ps,
+                &mut scratch.grp_n,
+                &mut scratch.grp_pos,
             ),
-            (IntSlice::I32(p), true) => compact_binary_no_ties::<_, _, true>(
+            (IntSlice::I32(p), true) => scan_binary_no_ties_f64::<_, _, true>(
                 counts,
                 p,
                 |v| v as usize,
                 spec,
                 ll_slice,
-                &mut scratch.occ_n,
-                &mut scratch.occ_pos,
-                &mut scratch.occ_x,
-                &mut scratch.occ_pi,
-                &mut scratch.occ_l1pi,
-                &mut scratch.occ_ps,
-                &mut scratch.occ_l1ps,
+                &mut scratch.grp_n,
+                &mut scratch.grp_pos,
             ),
-            (IntSlice::I32(p), false) => compact_binary_no_ties::<_, _, false>(
+            (IntSlice::I32(p), false) => scan_binary_no_ties_f64::<_, _, false>(
                 counts,
                 p,
                 |v| v as usize,
                 spec,
                 ll_slice,
-                &mut scratch.occ_n,
-                &mut scratch.occ_pos,
-                &mut scratch.occ_x,
-                &mut scratch.occ_pi,
-                &mut scratch.occ_l1pi,
-                &mut scratch.occ_ps,
-                &mut scratch.occ_l1ps,
+                &mut scratch.grp_n,
+                &mut scratch.grp_pos,
             ),
         }
     } else {
-        let mut total = 0.0_f64;
-        let mut n_pos = 0.0_f64;
-        let mut expected = 0.0_f64;
-        let mut squared = 0.0_f64;
-        let mut ll_sum = 0.0_f64;
-        let mut occ = 0usize;
-        let mut tp = 0.0_f64;
+        let mut st = BinaryScanState::default();
         let mut flagged = 0.0_f64;
-        let mut ap_sum = 0.0_f64;
-        let mut above = 0.0_f64;
-        let mut sum_above = 0.0_f64;
-
         for g in (0..g_len).rev() {
             let r0 = spec.starts.get_usize(g);
             let r1 = if g + 1 < g_len {
@@ -4849,125 +7282,72 @@ fn binary_metrics_core<C: CountVal>(
                 pg += p;
                 ng += w - p;
                 let diff = ri - yi;
-                squared += w * diff * diff;
+                st.squared += w * diff * diff;
                 if has_ll {
-                    ll_sum += w * ll_slice[idx];
+                    st.ll_sum += w * ll_slice[idx];
                 }
             }
             let tot_g = pg + ng;
+            scratch.grp_n[g] = tot_g;
+            scratch.grp_pos[g] = pg;
             if tot_g == 0.0 {
                 continue;
             }
             let rg = spec.risk_g[g];
-            let xg = spec.x_g[g];
-            total += tot_g;
-            n_pos += pg;
-            expected += tot_g * rg;
-
-            tp += pg;
+            st.total += tot_g;
+            st.n_pos += pg;
+            st.expected += tot_g * rg;
+            st.tp += pg;
             flagged += tot_g;
             if pg > 0.0 && flagged > 0.0 {
-                ap_sum += pg * (tp / flagged);
+                st.ap_sum += pg * (st.tp / flagged);
             }
-            sum_above += pg * (above + 0.5 * ng);
-            above += ng;
-
-            scratch.occ_n[occ] = tot_g;
-            scratch.occ_pos[occ] = pg;
-            scratch.occ_x[occ] = xg;
-            scratch.occ_pi[occ] = spec.p_i_g[g];
-            scratch.occ_l1pi[occ] = spec.l1p_i_g[g];
-            scratch.occ_ps[occ] = spec.p_s_g[g];
-            scratch.occ_l1ps[occ] = spec.l1p_s_g[g];
-            occ += 1;
+            st.sum_above += pg * (st.above + 0.5 * ng);
+            st.above += ng;
+            st.occ += 1;
         }
-        (occ, total, n_pos, expected, squared, ap_sum, sum_above, ll_sum)
+        st
     };
 
-    if total <= 0.0 {
-        codes.fill(1);
-        return (values, codes);
-    }
-    if has_ll {
-        values[8] = ll_sum / total;
-    }
-    let n_neg = total - n_pos;
-    let one_class = if n_pos <= 0.0 {
-        2_u8
-    } else if n_neg <= 0.0 {
-        3_u8
-    } else {
-        0_u8
-    };
-    let constant = occupied < 2;
-
-    if one_class != 0 {
-        codes[0] = one_class;
-    } else if constant {
-        codes[0] = 4;
-    } else {
-        values[0] = (1.0 - sum_above / (n_pos * n_neg)).clamp(0.0, 1.0);
-    }
-
-    if n_pos <= 0.0 {
-        codes[1] = 2;
-    } else {
-        values[1] = ap_sum / n_pos;
-    }
-
-    let observed = n_pos / total;
-    let brier = squared / total;
-    values[2] = brier;
-    let reference = observed * (1.0 - observed);
-    if reference > 0.0 {
-        values[3] = 1.0 - brier / reference;
-    } else {
-        codes[3] = 7;
-    }
-    values[4] = observed - expected / total;
-    if expected > 0.0 {
-        values[7] = n_pos / expected;
-    } else {
-        codes[7] = 6;
-    }
-
-    if one_class != 0 {
-        codes[5] = 8;
-        codes[6] = 8;
-        return (values, codes);
-    }
-    if spec.extreme > 0 {
-        let ec = if spec.extreme == n { 10 } else { 9 };
-        codes[5] = ec;
-        codes[6] = ec;
+    let (need_i, need_s) =
+        fill_binary_base_metrics(&st, has_ll, n, spec.extreme, &mut values, &mut codes);
+    if !need_i {
         return (values, codes);
     }
 
-    let occ_n_s = &scratch.occ_n[..occupied];
-    let occ_pos_s = &scratch.occ_pos[..occupied];
-    let occ_x_s = &scratch.occ_x[..occupied];
+    let grp_n_s = &scratch.grp_n[..g_len];
+    let grp_pos_s = &scratch.grp_pos[..g_len];
+    let x_g_s = &spec.x_g[..g_len];
 
     let ((ll_i, grad_i, hess_i), (ll_s, g0_s, g1_s, h00_s, h01_s, h11_s)) =
         binary_step0_moments_simd(
-            occ_n_s,
-            occ_pos_s,
-            occ_x_s,
-            &scratch.occ_pi[..occupied],
-            &scratch.occ_l1pi[..occupied],
-            &scratch.occ_ps[..occupied],
-            &scratch.occ_l1ps[..occupied],
+            grp_n_s,
+            grp_pos_s,
+            x_g_s,
+            &spec.p_i_g[..g_len],
+            &spec.l1p_i_g[..g_len],
+            &spec.p_s_g[..g_len],
+            &spec.l1p_s_g[..g_len],
             spec.start_intercept,
             spec.start_slope_a,
             spec.start_slope_b,
         );
 
-    // Reverse scan inserted occupied groups in descending risk/logit order.
-    let x_max = occ_x_s[0];
-    let x_min = occ_x_s[occupied - 1];
+    // grp_n_s / x_g_s are in ascending risk/logit order.
+    let x_min = grp_n_s
+        .iter()
+        .position(|&ni| ni > 0.0)
+        .map_or(f64::INFINITY, |idx| x_g_s[idx]);
+    let x_max = grp_n_s
+        .iter()
+        .rposition(|&ni| ni > 0.0)
+        .map_or(f64::NEG_INFINITY, |idx| x_g_s[idx]);
 
-    match fit_binary_intercept_compact(
-        scratch,
-        occupied,
+    match fit_binary_intercept_direct(
+        grp_n_s,
+        grp_pos_s,
+        spec,
+        g_len,
         spec.start_intercept,
         x_min,
         x_max,
@@ -4976,35 +7356,33 @@ fn binary_metrics_core<C: CountVal>(
         Some(a) => values[5] = a,
         None => codes[5] = 11,
     }
-    if constant {
-        codes[6] = 5;
-    } else {
-        // Since occ_x_s is non-increasing, the first/last positive & negative entries
-        // directly yield max/min logit in O(1) expected scans instead of per-row branches.
-        let max_x_pos = occ_pos_s
+    if need_s {
+        let min_x_pos = grp_pos_s
             .iter()
             .position(|&p| p > 0.0)
-            .map_or(f64::NEG_INFINITY, |idx| occ_x_s[idx]);
-        let min_x_pos = occ_pos_s
+            .map_or(f64::INFINITY, |idx| x_g_s[idx]);
+        let max_x_pos = grp_pos_s
             .iter()
             .rposition(|&p| p > 0.0)
-            .map_or(f64::INFINITY, |idx| occ_x_s[idx]);
-        let max_x_neg = occ_n_s
+            .map_or(f64::NEG_INFINITY, |idx| x_g_s[idx]);
+        let min_x_neg = grp_n_s
             .iter()
-            .zip(occ_pos_s.iter())
+            .zip(grp_pos_s.iter())
             .position(|(&ni, &pi)| ni > pi)
-            .map_or(f64::NEG_INFINITY, |idx| occ_x_s[idx]);
-        let min_x_neg = occ_n_s
+            .map_or(f64::INFINITY, |idx| x_g_s[idx]);
+        let max_x_neg = grp_n_s
             .iter()
-            .zip(occ_pos_s.iter())
+            .zip(grp_pos_s.iter())
             .rposition(|(&ni, &pi)| ni > pi)
-            .map_or(f64::INFINITY, |idx| occ_x_s[idx]);
+            .map_or(f64::NEG_INFINITY, |idx| x_g_s[idx]);
         if max_x_neg <= min_x_pos || max_x_pos <= min_x_neg {
             codes[6] = 12;
         } else {
-            match fit_binary_slope_compact(
-                scratch,
-                occupied,
+            match fit_binary_slope_direct(
+                grp_n_s,
+                grp_pos_s,
+                spec,
+                g_len,
                 (spec.start_slope_a, spec.start_slope_b),
                 x_min,
                 x_max,
@@ -5016,6 +7394,471 @@ fn binary_metrics_core<C: CountVal>(
         }
     }
     (values, codes)
+}
+
+/// L2-tiled 4-replicate evaluator for `no_ties` + `y ∈ {0, 1}` + interleaved `counts4: &[u32]`:
+/// streams `counts4` with 1 random gather per 4 replicates (4× fewer cache/TLB misses) and
+/// streams read-only `spec` arrays ONCE per 4 replicates in `BINARY_BLOCK` chunks during both
+/// the fused 4-wide reverse scan/Step-0 pass and synchronized Newton iterations.
+///
+/// Caller guarantees every `spec.person[g]` is `< counts4.len()` and `1 <= tlen <= 4`
+/// (with lanes `tlen..4` zeroed in `counts4`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn binary_metrics_tiled_packed4(
+    counts4: &[u32],
+    tlen: usize,
+    spec: &BinaryView<'_>,
+    packed_bufs: &mut [Vec<u8>; 4],
+    fallback_scratch: &mut BinaryScratch,
+    out_tile: &mut [f64],
+) {
+    const B_TILE: usize = 4;
+    let n = spec.risk.len();
+    if n == 0 {
+        for t in 0..tlen {
+            out_tile[t * 9..(t + 1) * 9].fill(f64::NAN);
+        }
+        return;
+    }
+    for buf in packed_bufs.iter_mut() {
+        ensure_len(buf, n);
+    }
+
+    let has_ll = spec.logloss.is_some();
+    let same_risk = spec.risk_g.as_ptr() == spec.risk.as_ptr();
+    let ll_slice: &[f64] = spec.logloss.as_deref().unwrap_or(&[]);
+    let mut scans = [BinaryScanState::default(); B_TILE];
+    let mut step0s: [Step0Moments; B_TILE] =
+        [((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)); B_TILE];
+
+    // Pass 1: fused 4-replicate L2-blocked reverse scan + L1-hot Step-0 SIMD.
+    let mut hi = n;
+    while hi > 0 {
+        let lo = hi.saturating_sub(BINARY_BLOCK);
+        match (&spec.person, has_ll, same_risk) {
+            (IntSlice::I64(p), true, true) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, true, true>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I64(p), true, false) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, true, false>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I64(p), false, true) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, false, true>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I64(p), false, false) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, false, false>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I32(p), true, true) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, true, true>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I32(p), true, false) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, true, false>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I32(p), false, true) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, false, true>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+            (IntSlice::I32(p), false, false) => unsafe {
+                scan_binary_no_ties_packed4_block::<_, false, false>(
+                    counts4,
+                    p,
+                    |v| v as usize,
+                    spec,
+                    ll_slice,
+                    lo,
+                    hi,
+                    packed_bufs,
+                    &mut scans,
+                );
+            },
+        }
+        if spec.extreme == 0 {
+            let x_b = &spec.x_g[lo..hi];
+            let pi_b = &spec.p_i_g[lo..hi];
+            let l1i_b = &spec.l1p_i_g[lo..hi];
+            let ps_b = &spec.p_s_g[lo..hi];
+            let l1s_b = &spec.l1p_s_g[lo..hi];
+            for t in 0..tlen {
+                if (scans[t].max_w & 0x80) == 0 {
+                    let m = binary_step0_moments_packed_simd(
+                        &packed_bufs[t][lo..hi],
+                        x_b,
+                        pi_b,
+                        l1i_b,
+                        ps_b,
+                        l1s_b,
+                        spec.start_intercept,
+                        spec.start_slope_a,
+                        spec.start_slope_b,
+                    );
+                    add_step0(&mut step0s[t], m);
+                }
+            }
+        }
+        hi = lo;
+    }
+
+    let mut values_all = [[f64::NAN; 9]; B_TILE];
+    let mut codes_all = [[0_u8; 9]; B_TILE];
+    let mut x_min = [0.0_f64; B_TILE];
+    let mut x_max = [0.0_f64; B_TILE];
+
+    // Per-replicate Newton state for synchronized fast-path rounds
+    let mut i_active = [false; B_TILE];
+    let mut i_fallback = [false; B_TILE];
+    let mut i_iters = [0usize; B_TILE];
+    let mut i_a = [spec.start_intercept; B_TILE];
+    let mut i_st = [(0.0_f64, 0.0_f64, 0.0_f64); B_TILE];
+
+    let mut s_active = [false; B_TILE];
+    let mut s_fallback = [false; B_TILE];
+    let mut s_iters = [0usize; B_TILE];
+    let mut s_a = [spec.start_slope_a; B_TILE];
+    let mut s_b = [spec.start_slope_b; B_TILE];
+    let mut s_st = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); B_TILE];
+
+    for t in 0..tlen {
+        if (scans[t].max_w & 0x80) != 0 {
+            let sh = (8 * t) as u32;
+            let lane_c: Vec<u8> = counts4.iter().map(|&w| (w >> sh) as u8).collect();
+            let (vals, _) = binary_metrics_core(&lane_c, spec, fallback_scratch);
+            values_all[t] = vals;
+            continue;
+        }
+        let (need_i, need_s) = fill_binary_base_metrics(
+            &scans[t],
+            has_ll,
+            n,
+            spec.extreme,
+            &mut values_all[t],
+            &mut codes_all[t],
+        );
+        if !need_i {
+            continue;
+        }
+        let (xmin, xmax, separated) = packed_endpoints_and_sep(&packed_bufs[t][..n], &spec.x_g[..n]);
+        x_min[t] = xmin;
+        x_max[t] = xmax;
+        i_active[t] = true;
+        i_st[t] = step0s[t].0;
+        if need_s {
+            if separated {
+                codes_all[t][6] = 12;
+            } else {
+                s_active[t] = true;
+                s_st[t] = step0s[t].1;
+            }
+        }
+    }
+
+    // Synchronized L2-tiled Newton rounds (handles >99.9% of bootstrap replicates in 2 passes).
+    const MAX_TILED_ROUNDS: usize = 4;
+    for _round in 0..MAX_TILED_ROUNDS {
+        let mut i_eval = [false; B_TILE];
+        let mut i_is_small = [false; B_TILE];
+        let mut i_step = [0.0_f64; B_TILE];
+        let mut i_cand = [0.0_f64; B_TILE];
+        let mut i_k = [0.0_f64; B_TILE];
+        let mut i_km1 = [0.0_f64; B_TILE];
+
+        let mut s_eval = [false; B_TILE];
+        let mut s_is_small = [false; B_TILE];
+        let mut s_da_step = [0.0_f64; B_TILE];
+        let mut s_db_step = [0.0_f64; B_TILE];
+        let mut s_cand_a = [0.0_f64; B_TILE];
+        let mut s_cand_b = [0.0_f64; B_TILE];
+        let mut s_da0 = [0.0_f64; B_TILE];
+        let mut s_db0 = [0.0_f64; B_TILE];
+
+        let mut any_eval = false;
+        for t in 0..tlen {
+            if i_active[t] {
+                let (_ll, grad, hess) = i_st[t];
+                if not_gt(hess, 0.0) {
+                    i_active[t] = false;
+                    codes_all[t][5] = 11;
+                } else {
+                    let step = grad / hess;
+                    if step.abs() < ACCEPT_STEP * (1.0 + i_a[t].abs()) {
+                        values_all[t][5] = i_a[t] + step;
+                        i_active[t] = false;
+                    } else {
+                        let cand = i_a[t] + step;
+                        let delta = cand - spec.start_intercept;
+                        let eta0_min = spec.start_intercept + x_min[t];
+                        let eta0_max = spec.start_intercept + x_max[t];
+                        if delta.abs() <= 2.0 && eta0_min >= -600.0 && eta0_max <= 600.0 {
+                            let km1 = delta.exp_m1();
+                            i_eval[t] = true;
+                            i_is_small[t] = km1.abs() <= 0.02;
+                            i_step[t] = step;
+                            i_cand[t] = cand;
+                            i_k[t] = delta.exp();
+                            i_km1[t] = km1;
+                            any_eval = true;
+                        } else {
+                            i_active[t] = false;
+                            i_fallback[t] = true;
+                        }
+                    }
+                }
+            }
+            if s_active[t] {
+                let (_ll, g0, g1, h00, h01, h11) = s_st[t];
+                let det = h00 * h11 - h01 * h01;
+                if not_gt(det, 1e-300) {
+                    s_active[t] = false;
+                    codes_all[t][6] = 13;
+                } else {
+                    let da = (h11 * g0 - h01 * g1) / det;
+                    let db = (h00 * g1 - h01 * g0) / det;
+                    if da.abs() + db.abs() < ACCEPT_STEP * (1.0 + s_a[t].abs() + s_b[t].abs()) {
+                        values_all[t][6] = s_b[t] + db;
+                        s_active[t] = false;
+                    } else {
+                        let ca = s_a[t] + da;
+                        let cb = s_b[t] + db;
+                        let da0 = ca - spec.start_slope_a;
+                        let db0 = cb - spec.start_slope_b;
+                        let eta0_0 = spec.start_slope_a + spec.start_slope_b * x_min[t];
+                        let eta0_1 = spec.start_slope_a + spec.start_slope_b * x_max[t];
+                        let eta0_min = eta0_0.min(eta0_1);
+                        let eta0_max = eta0_0.max(eta0_1);
+                        let max_abs_z = (da0 + db0 * x_min[t])
+                            .abs()
+                            .max((da0 + db0 * x_max[t]).abs());
+                        if max_abs_z <= 2.0 && eta0_min >= -600.0 && eta0_max <= 600.0 {
+                            s_eval[t] = true;
+                            s_is_small[t] = max_abs_z <= 0.019;
+                            s_da_step[t] = da;
+                            s_db_step[t] = db;
+                            s_cand_a[t] = ca;
+                            s_cand_b[t] = cb;
+                            s_da0[t] = da0;
+                            s_db0[t] = db0;
+                            any_eval = true;
+                        } else {
+                            s_active[t] = false;
+                            s_fallback[t] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_eval {
+            break;
+        }
+
+        let mut i_acc = [(0.0_f64, 0.0_f64, 0.0_f64); B_TILE];
+        let mut s_acc = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); B_TILE];
+        let mut lo = 0usize;
+        while lo < n {
+            let hi = (lo + BINARY_BLOCK).min(n);
+            let x_b = &spec.x_g[lo..hi];
+            let pi_b = &spec.p_i_g[lo..hi];
+            let l1i_b = &spec.l1p_i_g[lo..hi];
+            let ps_b = &spec.p_s_g[lo..hi];
+            let l1s_b = &spec.l1p_s_g[lo..hi];
+            for t in 0..tlen {
+                if i_eval[t] {
+                    let r = if i_is_small[t] {
+                        binary_intercept_small_packed_simd(
+                            &packed_bufs[t][lo..hi],
+                            x_b,
+                            pi_b,
+                            l1i_b,
+                            i_cand[t],
+                            i_k[t],
+                            i_km1[t],
+                        )
+                    } else {
+                        binary_intercept_mid_packed_simd(
+                            &packed_bufs[t][lo..hi],
+                            x_b,
+                            pi_b,
+                            l1i_b,
+                            i_cand[t],
+                            i_k[t],
+                            i_km1[t],
+                        )
+                    };
+                    i_acc[t].0 += r.0;
+                    i_acc[t].1 += r.1;
+                    i_acc[t].2 += r.2;
+                }
+                if s_eval[t] {
+                    let r = if s_is_small[t] {
+                        binary_slope_small_packed_simd(
+                            &packed_bufs[t][lo..hi],
+                            x_b,
+                            ps_b,
+                            l1s_b,
+                            s_cand_a[t],
+                            s_cand_b[t],
+                            s_da0[t],
+                            s_db0[t],
+                        )
+                    } else {
+                        binary_slope_mid_packed_simd(
+                            &packed_bufs[t][lo..hi],
+                            x_b,
+                            ps_b,
+                            l1s_b,
+                            s_cand_a[t],
+                            s_cand_b[t],
+                            s_da0[t],
+                            s_db0[t],
+                        )
+                    };
+                    s_acc[t].0 += r.0;
+                    s_acc[t].1 += r.1;
+                    s_acc[t].2 += r.2;
+                    s_acc[t].3 += r.3;
+                    s_acc[t].4 += r.4;
+                    s_acc[t].5 += r.5;
+                }
+            }
+            lo = hi;
+        }
+
+        for t in 0..tlen {
+            if i_eval[t] {
+                let ll_old = i_st[t].0;
+                if i_acc[t].0 >= ll_old - 1e-12 * ll_old.abs() {
+                    i_a[t] += i_step[t];
+                    i_st[t] = i_acc[t];
+                    i_iters[t] += 1;
+                    if not_lt(i_a[t].abs(), MAX_COEFFICIENT) {
+                        i_active[t] = false;
+                        codes_all[t][5] = 11;
+                    }
+                } else {
+                    i_active[t] = false;
+                    i_fallback[t] = true;
+                }
+            }
+            if s_eval[t] {
+                let ll_old = s_st[t].0;
+                if s_acc[t].0 >= ll_old - 1e-12 * ll_old.abs() {
+                    s_a[t] += s_da_step[t];
+                    s_b[t] += s_db_step[t];
+                    s_st[t] = s_acc[t];
+                    s_iters[t] += 1;
+                    if !(s_a[t].abs() < MAX_COEFFICIENT && s_b[t].abs() < MAX_COEFFICIENT) {
+                        s_active[t] = false;
+                        codes_all[t][6] = 13;
+                    }
+                } else {
+                    s_active[t] = false;
+                    s_fallback[t] = true;
+                }
+            }
+        }
+    }
+
+    // Finish any replicate that needs extra iterations, Armijo halving, or mid/large-step evals.
+    for t in 0..tlen {
+        if i_active[t] || i_fallback[t] {
+            match fit_binary_intercept_packed_from(
+                &packed_bufs[t][..n],
+                spec,
+                spec.start_intercept,
+                x_min[t],
+                x_max[t],
+                i_a[t],
+                i_st[t],
+                MAX_ITERATIONS.saturating_sub(i_iters[t]),
+            ) {
+                Some(a) => values_all[t][5] = a,
+                None => codes_all[t][5] = 11,
+            }
+        }
+        if s_active[t] || s_fallback[t] {
+            match fit_binary_slope_packed_from(
+                &packed_bufs[t][..n],
+                spec,
+                (spec.start_slope_a, spec.start_slope_b),
+                x_min[t],
+                x_max[t],
+                (s_a[t], s_b[t]),
+                s_st[t],
+                MAX_ITERATIONS.saturating_sub(s_iters[t]),
+            ) {
+                Some(b) => values_all[t][6] = b,
+                None => codes_all[t][6] = 13,
+            }
+        }
+        out_tile[t * 9..(t + 1) * 9].copy_from_slice(&values_all[t]);
+    }
 }
 
 #[pyfunction]
@@ -5299,6 +8142,17 @@ pub(crate) fn binary_bootstrap_pcg64<'py>(
     }
     let group_views: Vec<BinaryView<'_>> = group_holders.iter().map(BinaryHolder::view).collect();
     let n_groups = group_views.len();
+    for gv in &group_views {
+        let ok = match &gv.person {
+            IntSlice::I64(p) => p.iter().all(|&v| v >= 0 && (v as usize) < n_persons),
+            IntSlice::I32(p) => p.iter().all(|&v| v >= 0 && (v as usize) < n_persons),
+        };
+        if !ok {
+            return Err(PyValueError::new_err(
+                "person index out of range for n_persons",
+            ));
+        }
+    }
 
     let smooth_holder = match smooth {
         Some((person, risk, y, starts, sup_lo, sup_hi)) => {
@@ -5325,41 +8179,85 @@ pub(crate) fn binary_bootstrap_pcg64<'py>(
             return (flat_g, flat_sm, flat_c);
         }
 
+        let any_tiled_group = group_views.iter().any(|gv| !gv.has_ties && gv.y_is_01);
         let n_tiles = n_boot.div_ceil(B_TILE);
         let run_parallel = n_boot >= 16 && n_persons.saturating_mul(n_boot) >= 200_000;
 
         let run_tile = |b_scratch: &mut BinaryScratch,
+                        packed_bufs: &mut [Vec<u8>; B_TILE],
                         s_scratch: &mut SmoothScratch,
-                        count_bufs: &mut [CountsBuf; B_TILE],
+                        tmp_buf: &mut CountsBuf,
+                        counts4: &mut Vec<u32>,
                         tile_idx: usize| {
             let b0 = tile_idx * B_TILE;
             let b1 = (b0 + B_TILE).min(n_boot);
             let tlen = b1 - b0;
-            for (t, buf) in count_bufs.iter_mut().enumerate().take(tlen) {
-                let b = b0 + t;
-                let mut rng = Pcg64::from_state_inc(s_hi[b], s_lo[b], i_hi[b], i_lo[b]);
-                buf.fill_bootstrap(&mut rng, n_persons);
-            }
             let mut tile_g = vec![f64::NAN; n_groups * tlen * 9];
             let mut tile_sm = vec![f64::NAN; tlen * 3];
             let mut tile_c = vec![f64::NAN; tlen * n_grid];
 
-            // Group-outer, replicate-inner: keep subgroup arrays hot in L2/L3 across the tile.
-            for (g, gv) in group_views.iter().enumerate() {
-                for (t, buf) in count_bufs.iter().enumerate().take(tlen) {
-                    let (vals, _) = match buf {
-                        CountsBuf::U8(c) => binary_metrics_core(c, gv, b_scratch),
-                        CountsBuf::U16(c) => binary_metrics_core(c, gv, b_scratch),
-                        CountsBuf::U32(c) => binary_metrics_core(c, gv, b_scratch),
-                    };
-                    let dst = (g * tlen + t) * 9;
-                    tile_g[dst..dst + 9].copy_from_slice(&vals);
-                }
+            let use_counts4 = any_tiled_group && tlen >= 2;
+            if use_counts4 {
+                ensure_len(counts4, n_persons);
             }
-            if let Some(sv) = smooth_view.as_ref() {
-                for (t, buf) in count_bufs.iter().enumerate().take(tlen) {
+            let mut all_u8 = use_counts4;
+            let mut tiled_done = [false; B_TILE];
+
+            // Draw one L2-hot `tmp_buf` at a time: pack into interleaved `counts4` for fast
+            // groups and immediately run smooth/non-tiled groups while `tmp_buf` is L2-hot.
+            for t in 0..tlen {
+                let b = b0 + t;
+                let mut rng = Pcg64::from_state_inc(s_hi[b], s_lo[b], i_hi[b], i_lo[b]);
+                tmp_buf.fill_bootstrap(&mut rng, n_persons);
+                if all_u8 {
+                    if let CountsBuf::U8(c) = tmp_buf {
+                        if t == 0 {
+                            for (dst, &v) in counts4.iter_mut().zip(c.iter()) {
+                                *dst = u32::from(v);
+                            }
+                        } else {
+                            let sh = (8 * t) as u32;
+                            for (dst, &v) in counts4.iter_mut().zip(c.iter()) {
+                                *dst |= u32::from(v) << sh;
+                            }
+                        }
+                    } else {
+                        // Extremely rare (>255 count in u8): fall back for tiled groups.
+                        all_u8 = false;
+                        // Backfill earlier lanes `0..t` of tiled groups from `counts4`.
+                        for (prev, done) in tiled_done.iter_mut().enumerate().take(t) {
+                            let sh = (8 * prev) as u32;
+                            let lane_c: Vec<u8> =
+                                counts4.iter().map(|&w| (w >> sh) as u8).collect();
+                            for (g, gv) in group_views.iter().enumerate() {
+                                if !gv.has_ties && gv.y_is_01 {
+                                    let (vals, _) = binary_metrics_core(&lane_c, gv, b_scratch);
+                                    let dst = (g * tlen + prev) * 9;
+                                    tile_g[dst..dst + 9].copy_from_slice(&vals);
+                                }
+                            }
+                            *done = true;
+                        }
+                    }
+                }
+                for (g, gv) in group_views.iter().enumerate() {
+                    let is_fast = !gv.has_ties && gv.y_is_01;
+                    if !is_fast || !all_u8 {
+                        let (vals, _) = match tmp_buf {
+                            CountsBuf::U8(c) => binary_metrics_core(c, gv, b_scratch),
+                            CountsBuf::U16(c) => binary_metrics_core(c, gv, b_scratch),
+                            CountsBuf::U32(c) => binary_metrics_core(c, gv, b_scratch),
+                        };
+                        let dst = (g * tlen + t) * 9;
+                        tile_g[dst..dst + 9].copy_from_slice(&vals);
+                    }
+                }
+                if !all_u8 {
+                    tiled_done[t] = true;
+                }
+                if let Some(sv) = smooth_view.as_ref() {
                     let c_dst = &mut tile_c[t * n_grid..(t + 1) * n_grid];
-                    let (sm_m, _) = match buf {
+                    let (sm_m, _) = match tmp_buf {
                         CountsBuf::U8(c) => {
                             smoothed_calibration_core(c, None, sv, &grid_s, s_scratch, c_dst)
                         }
@@ -5373,21 +8271,45 @@ pub(crate) fn binary_bootstrap_pcg64<'py>(
                     tile_sm[t * 3..(t + 1) * 3].copy_from_slice(&sm_m);
                 }
             }
+
+            if all_u8 {
+                // Group-outer, fused 4-replicate scan + L2-tiled Newton across `counts4`.
+                for (g, gv) in group_views.iter().enumerate() {
+                    if !gv.has_ties && gv.y_is_01 {
+                        let g_dst = &mut tile_g[g * tlen * 9..(g + 1) * tlen * 9];
+                        // SAFETY: all `gv.person` indices were validated `< n_persons == counts4.len()` above.
+                        unsafe {
+                            binary_metrics_tiled_packed4(
+                                &counts4[..n_persons],
+                                tlen,
+                                gv,
+                                packed_bufs,
+                                b_scratch,
+                                g_dst,
+                            );
+                        }
+                    }
+                }
+            } else {
+                debug_assert!(tiled_done[..tlen].iter().all(|&d| d));
+            }
             (b0, tlen, tile_g, tile_sm, tile_c)
         };
 
         let max_g = group_views
             .iter()
-            .map(|gv| gv.starts.len())
+            .map(|gv| if gv.has_ties { gv.starts.len() } else { gv.risk.len() })
             .max()
             .unwrap_or(0);
+        let any_fallback_f64 = group_views.iter().any(|gv| gv.has_ties || !gv.y_is_01);
         let smooth_n = smooth_view.as_ref().map_or(0, |sv| sv.starts.len());
+        let scratch_per_row = if any_fallback_f64 { 16 } else { B_TILE };
         let est_bytes = max_g
-            .saturating_mul(56)
+            .saturating_mul(scratch_per_row)
             .saturating_add(smooth_n.saturating_mul(80))
-            .saturating_add(n_persons.saturating_mul(B_TILE));
+            .saturating_add(n_persons.saturating_mul(B_TILE + 1));
         let n_workers = if run_parallel {
-            bootstrap_worker_count(n_tiles, est_bytes, 32)
+            bootstrap_worker_count(n_tiles, est_bytes, 48)
         } else {
             1
         };
@@ -5398,16 +8320,25 @@ pub(crate) fn binary_bootstrap_pcg64<'py>(
                 .into_par_iter()
                 .map(|_| {
                     let mut bs = BinaryScratch::default();
+                    let mut packed =
+                        std::array::from_fn::<Vec<u8>, B_TILE, _>(|_| Vec::new());
                     let mut ss = SmoothScratch::default();
-                    let mut bufs =
-                        std::array::from_fn::<CountsBuf, B_TILE, _>(|_| CountsBuf::default());
+                    let mut tmp_buf = CountsBuf::default();
+                    let mut counts4 = Vec::new();
                     let mut local_out = Vec::with_capacity(n_tiles.div_ceil(n_workers) + 1);
                     loop {
                         let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
                         if tile_idx >= n_tiles {
                             break;
                         }
-                        local_out.push(run_tile(&mut bs, &mut ss, &mut bufs, tile_idx));
+                        local_out.push(run_tile(
+                            &mut bs,
+                            &mut packed,
+                            &mut ss,
+                            &mut tmp_buf,
+                            &mut counts4,
+                            tile_idx,
+                        ));
                     }
                     local_out
                 })
@@ -5415,10 +8346,21 @@ pub(crate) fn binary_bootstrap_pcg64<'py>(
             worker_batches.into_iter().flatten().collect()
         } else {
             let mut bs = BinaryScratch::default();
+            let mut packed = std::array::from_fn::<Vec<u8>, B_TILE, _>(|_| Vec::new());
             let mut ss = SmoothScratch::default();
-            let mut bufs = std::array::from_fn::<CountsBuf, B_TILE, _>(|_| CountsBuf::default());
+            let mut tmp_buf = CountsBuf::default();
+            let mut counts4 = Vec::new();
             (0..n_tiles)
-                .map(|tile_idx| run_tile(&mut bs, &mut ss, &mut bufs, tile_idx))
+                .map(|tile_idx| {
+                    run_tile(
+                        &mut bs,
+                        &mut packed,
+                        &mut ss,
+                        &mut tmp_buf,
+                        &mut counts4,
+                        tile_idx,
+                    )
+                })
                 .collect()
         };
 
@@ -11243,6 +14185,253 @@ mod tests {
             assert_close(pi[i], rp1, 1e-13, 1e-13, "step0.pi");
             assert_close(ls[i], rl2, 1e-13, 1e-13, "step0.ls");
             assert_close(ps[i], rp2, 1e-13, 1e-13, "step0.ps");
+        }
+    }
+
+    #[test]
+    fn packed_binary_simd_and_tiled_match_reference() {
+        let _ = detect_simd_tier();
+        // Test non-multiple-of-8 length > BINARY_BLOCK to exercise multi-block L2 tiling + tails
+        let n = 4_115usize;
+        let mut risk = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut x_g = Vec::with_capacity(n);
+        let mut p_i_g = Vec::with_capacity(n);
+        let mut l1p_i_g = Vec::with_capacity(n);
+        let mut p_s_g = Vec::with_capacity(n);
+        let mut l1p_s_g = Vec::with_capacity(n);
+        let mut logloss = Vec::with_capacity(n);
+        let person: Vec<i32> = (0..n as i32).collect();
+
+        let start_i = -0.15_f64;
+        let start_sa = 0.08_f64;
+        let start_sb = 0.94_f64;
+        for i in 0..n {
+            let x = -4.5 + 8.5 * (i as f64) / ((n - 1) as f64);
+            let (_, r) = log1pexp_and_sigmoid(x);
+            let yi = if ((i * 2654435761) >> 24) as f64 / 256.0 < r {
+                1.0
+            } else {
+                0.0
+            };
+            let (li, pi) = log1pexp_and_sigmoid(start_i + x);
+            let (ls, ps) = log1pexp_and_sigmoid(start_sa + start_sb * x);
+            risk.push(r);
+            y.push(yi);
+            x_g.push(x);
+            l1p_i_g.push(li);
+            p_i_g.push(pi);
+            l1p_s_g.push(ls);
+            p_s_g.push(ps);
+            logloss.push(-(yi * r.ln() + (1.0 - yi) * (1.0 - r).ln()));
+        }
+
+        // 1. Direct packed SIMD kernel parity vs f64 reference across counts 0..=127 & y in {0, 1}
+        let mut packed_wy = Vec::with_capacity(n);
+        let mut grp_n = Vec::with_capacity(n);
+        let mut grp_pos = Vec::with_capacity(n);
+        for (i, &yi) in y.iter().enumerate() {
+            let cnt: u8 = if i == 17 { 127 } else { (i % 5) as u8 };
+            let y_bit = u8::from(yi != 0.0) << 7;
+            packed_wy.push(cnt | y_bit);
+            let wf = f64::from(cnt);
+            grp_n.push(wf);
+            grp_pos.push(wf * yi);
+        }
+        let ref_s0 = binary_step0_moments_impl::<false>(
+            &grp_n, &grp_pos, &x_g, &p_i_g, &l1p_i_g, &p_s_g, &l1p_s_g, start_i, start_sa, start_sb,
+        );
+        let simd_s0 = binary_step0_moments_packed_simd(
+            &packed_wy, &x_g, &p_i_g, &l1p_i_g, &p_s_g, &l1p_s_g, start_i, start_sa, start_sb,
+        );
+        let scalar_s0 = binary_step0_moments_packed_impl::<false>(
+            &packed_wy, &x_g, &p_i_g, &l1p_i_g, &p_s_g, &l1p_s_g, start_i, start_sa, start_sb,
+        );
+        for got in [simd_s0, scalar_s0] {
+            assert_close((got.0).0, (ref_s0.0).0, 1e-12, 1e-11, "s0.lli");
+            assert_close((got.0).1, (ref_s0.0).1, 1e-12, 1e-11, "s0.gi");
+            assert_close((got.0).2, (ref_s0.0).2, 1e-12, 1e-11, "s0.hi");
+            assert_close((got.1).0, (ref_s0.1).0, 1e-12, 1e-11, "s0.lls");
+            assert_close((got.1).1, (ref_s0.1).1, 1e-12, 1e-11, "s0.g0");
+            assert_close((got.1).2, (ref_s0.1).2, 1e-12, 1e-11, "s0.g1");
+            assert_close((got.1).3, (ref_s0.1).3, 1e-12, 1e-11, "s0.h00");
+            assert_close((got.1).4, (ref_s0.1).4, 1e-12, 1e-11, "s0.h01");
+            assert_close((got.1).5, (ref_s0.1).5, 1e-12, 1e-11, "s0.h11");
+        }
+
+        let delta = 0.011_f64;
+        let k = delta.exp();
+        let km1 = delta.exp_m1();
+        let ref_i = binary_intercept_small_impl::<false>(
+            &grp_n,
+            &grp_pos,
+            &x_g,
+            &p_i_g,
+            &l1p_i_g,
+            start_i + delta,
+            k,
+            km1,
+        );
+        let simd_i = binary_intercept_small_packed_simd(
+            &packed_wy,
+            &x_g,
+            &p_i_g,
+            &l1p_i_g,
+            start_i + delta,
+            k,
+            km1,
+        );
+        assert_close(simd_i.0, ref_i.0, 1e-12, 1e-11, "int.ll");
+        assert_close(simd_i.1, ref_i.1, 1e-12, 1e-11, "int.g");
+        assert_close(simd_i.2, ref_i.2, 1e-12, 1e-11, "int.h");
+
+        let da = 0.004_f64;
+        let db = -0.002_f64;
+        let ref_sl = binary_slope_small_impl::<false>(
+            &grp_n,
+            &grp_pos,
+            &x_g,
+            &p_s_g,
+            &l1p_s_g,
+            start_sa + da,
+            start_sb + db,
+            da,
+            db,
+        );
+        let simd_sl = binary_slope_small_packed_simd(
+            &packed_wy,
+            &x_g,
+            &p_s_g,
+            &l1p_s_g,
+            start_sa + da,
+            start_sb + db,
+            da,
+            db,
+        );
+        assert_close(simd_sl.0, ref_sl.0, 1e-12, 1e-11, "sl.ll");
+        assert_close(simd_sl.1, ref_sl.1, 1e-12, 1e-11, "sl.g0");
+        assert_close(simd_sl.2, ref_sl.2, 1e-12, 1e-11, "sl.g1");
+        assert_close(simd_sl.3, ref_sl.3, 1e-12, 1e-11, "sl.h00");
+        assert_close(simd_sl.4, ref_sl.4, 1e-12, 1e-11, "sl.h01");
+        assert_close(simd_sl.5, ref_sl.5, 1e-12, 1e-11, "sl.h11");
+
+        // Mid-step packed SIMD parity (exercises both |u| <= 0.02 and |u| > 0.02 fast_ln_pd lanes)
+        let delta_m = 0.25_f64;
+        let k_m = delta_m.exp();
+        let km1_m = delta_m.exp_m1();
+        let ref_im = binary_intercept_mid_packed_impl::<false>(
+            &packed_wy,
+            &x_g,
+            &p_i_g,
+            &l1p_i_g,
+            start_i + delta_m,
+            k_m,
+            km1_m,
+        );
+        let simd_im = binary_intercept_mid_packed_simd(
+            &packed_wy,
+            &x_g,
+            &p_i_g,
+            &l1p_i_g,
+            start_i + delta_m,
+            k_m,
+            km1_m,
+        );
+        assert_close(simd_im.0, ref_im.0, 1e-12, 1e-11, "int_mid.ll");
+        assert_close(simd_im.1, ref_im.1, 1e-12, 1e-11, "int_mid.g");
+        assert_close(simd_im.2, ref_im.2, 1e-12, 1e-11, "int_mid.h");
+
+        let da_m = 0.12_f64;
+        let db_m = -0.08_f64;
+        let ref_slm = binary_slope_mid_impl::<false>(
+            &grp_n,
+            &grp_pos,
+            &x_g,
+            &p_s_g,
+            &l1p_s_g,
+            start_sa + da_m,
+            start_sb + db_m,
+            da_m,
+            db_m,
+        );
+        let simd_slm = binary_slope_mid_packed_simd(
+            &packed_wy,
+            &x_g,
+            &p_s_g,
+            &l1p_s_g,
+            start_sa + da_m,
+            start_sb + db_m,
+            da_m,
+            db_m,
+        );
+        assert_close(simd_slm.0, ref_slm.0, 1e-12, 1e-11, "sl_mid.ll");
+        assert_close(simd_slm.1, ref_slm.1, 1e-12, 1e-11, "sl_mid.g0");
+        assert_close(simd_slm.2, ref_slm.2, 1e-12, 1e-11, "sl_mid.g1");
+        assert_close(simd_slm.3, ref_slm.3, 1e-12, 1e-11, "sl_mid.h00");
+        assert_close(simd_slm.4, ref_slm.4, 1e-12, 1e-11, "sl_mid.h01");
+        assert_close(simd_slm.5, ref_slm.5, 1e-12, 1e-11, "sl_mid.h11");
+
+        // 2. End-to-end 4-replicate interleaved tiled vs f64 core (including count=200 overflow & all-zero)
+        let view = BinaryView {
+            person: IntSlice::I32(Cow::Borrowed(&person)),
+            risk: Cow::Borrowed(&risk),
+            y: Cow::Borrowed(&y),
+            risk_g: Cow::Borrowed(&risk),
+            x_g: Cow::Borrowed(&x_g),
+            starts: IntSlice::I32(Cow::Borrowed(&[])),
+            l1p_i_g: Cow::Borrowed(&l1p_i_g),
+            p_i_g: Cow::Borrowed(&p_i_g),
+            l1p_s_g: Cow::Borrowed(&l1p_s_g),
+            p_s_g: Cow::Borrowed(&p_s_g),
+            logloss: Some(Cow::Borrowed(&logloss)),
+            has_ties: false,
+            y_is_01: true,
+            extreme: 0,
+            start_intercept: start_i,
+            start_slope_a: start_sa,
+            start_slope_b: start_sb,
+        };
+        let c0: Vec<u8> = (0..n).map(|i| ((i * 3) % 4) as u8).collect();
+        let c1: Vec<u8> = (0..n).map(|i| ((i * 7 + 1) % 3) as u8).collect();
+        let mut c2 = c0.clone();
+        c2[123] = 200; // forces count > 127 overflow fallback inside tiled path!
+        let c3: Vec<u8> = vec![0_u8; n]; // empty bootstrap sample edge case
+        let slices: [&[u8]; 4] = [&c0, &c1, &c2, &c3];
+        let counts4: Vec<u32> = (0..n)
+            .map(|i| {
+                u32::from(c0[i])
+                    | (u32::from(c1[i]) << 8)
+                    | (u32::from(c2[i]) << 16)
+                    | (u32::from(c3[i]) << 24)
+            })
+            .collect();
+        let mut packed_bufs: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut fb_scratch = BinaryScratch::default();
+        let mut tiled_out = vec![f64::NAN; 4 * 9];
+        unsafe {
+            binary_metrics_tiled_packed4(
+                &counts4,
+                4,
+                &view,
+                &mut packed_bufs,
+                &mut fb_scratch,
+                &mut tiled_out,
+            );
+        }
+        for t in 0..4 {
+            let f64_c: Vec<f64> = slices[t].iter().map(|&v| f64::from(v)).collect();
+            let (ref_v, _) = binary_metrics_core(&f64_c, &view, &mut fb_scratch);
+            let (u8_v, _) = binary_metrics_core(slices[t], &view, &mut fb_scratch);
+            for m in 0..9 {
+                let tv = tiled_out[t * 9 + m];
+                if ref_v[m].is_nan() {
+                    assert!(tv.is_nan(), "expected NaN at t={t} m={m}, got {tv}");
+                    assert!(u8_v[m].is_nan(), "expected NaN at t={t} m={m}, got {}", u8_v[m]);
+                } else {
+                    assert_close(tv, ref_v[m], 1e-11, 1e-11, "tiled vs f64");
+                    assert_close(u8_v[m], ref_v[m], 1e-11, 1e-11, "u8 vs f64");
+                }
+            }
         }
     }
 }

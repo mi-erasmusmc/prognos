@@ -79,7 +79,8 @@ fn cpu_has_avx2_fma() -> bool {
 #[cfg(all(target_arch = "x86_64", has_avx512))]
 #[inline]
 fn cpu_has_avx512() -> bool {
-    std::arch::is_x86_feature_detected!("avx512f")
+    cpu_has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("avx512f")
         && std::arch::is_x86_feature_detected!("avx512dq")
         && std::arch::is_x86_feature_detected!("avx512bw")
         && std::arch::is_x86_feature_detected!("avx512vl")

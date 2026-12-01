@@ -2872,3 +2872,101 @@ def test_expand_concept_bucket_and_expander_parity(monkeypatch: pytest.MonkeyPat
             np.array([0, 5], dtype=np.int64),
             np.array([200], dtype=np.int64),
         )
+
+
+def test_binary_tiled_packed_bootstrap_and_partition_fast_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-block tiled binary bootstrap matches Python across SIMD tiers and edge cases."""
+    from prognos._evaluation import evaluate
+    from prognos._model import Predictions
+    from prognos._split import Partition
+
+    rng = np.random.default_rng(202612)
+    n = 4_200  # > BINARY_BLOCK (4096) to exercise multi-block L2 tiling + tails
+    lp = rng.normal(-1.4, 1.1, size=n)
+    risk = 1.0 / (1.0 + np.exp(-lp))
+    y = rng.random(n) < risk
+    rows = np.arange(n, dtype=np.int64)
+    persons = np.arange(n, dtype=np.int64)
+    sex = pa.array(np.where(rows % 2 == 0, "female", "male")).dictionary_encode()
+    age = pa.array(rng.integers(30, 80, size=n, dtype=np.int16), pa.int16())
+
+    preds = Predictions._create(
+        pa.table(
+            {
+                "row_id": pa.array(rows, pa.int64()),
+                "person_id": pa.array(persons, pa.int64()),
+                "index_date": pa.array(np.full(n, 18262, dtype=np.int32), pa.date32()),
+                "outcome": pa.array(y, pa.bool_()),
+                "days_at_risk": pa.array(np.full(n, 365, dtype=np.int32), pa.int32()),
+                "risk": pa.array(risk, pa.float64()),
+                "sex": sex,
+                "age": age,
+            }
+        ),
+        outcome_type="binary",
+        horizons=(365,),
+        label="test",
+    )
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            nat_ev, py_ev = _both(
+                mp,
+                lambda: evaluate(
+                    preds,
+                    bootstrap_samples=32,
+                    subgroups=("sex", "age_group"),
+                    detail="full",
+                    seed=17,
+                ),
+            )
+        for col in ("metric", "subgroup", "horizon", "reason"):
+            assert nat_ev.metrics[col].to_pylist() == py_ev.metrics[col].to_pylist()
+        for col in ("value", "lower", "upper"):
+            assert np.allclose(
+                _float_col(nat_ev.metrics, col),
+                _float_col(py_ev.metrics, col),
+                rtol=1e-9,
+                atol=1e-9,
+                equal_nan=True,
+            )
+        assert nat_ev.calibration_curve is not None and py_ev.calibration_curve is not None
+        for col in ("observed_risk", "lower", "upper"):
+            assert np.allclose(
+                _float_col(nat_ev.calibration_curve, col),
+                _float_col(py_ev.calibration_curve, col),
+                rtol=1e-9,
+                atol=1e-9,
+                equal_nan=True,
+            )
+
+    # Partition._create fast path: dictionary-encoded with unused entry, unsorted, clash checks
+    dict_parts = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 2, 0], type=pa.int8()),
+        pa.array(["fold_0", "fold_1", "test", "bogus_unused"], type=pa.string()),
+    )
+    part_ok = Partition.from_arrow(
+        pa.table(
+            {
+                "row_id": pa.array([0, 1, 2, 3], pa.int64()),
+                "person_id": pa.array([10, 20, 30, 40], pa.int64()),
+                "part": dict_parts,
+            }
+        )
+    )
+    assert part_ok.n_folds == 2
+    assert part_ok.to_arrow().column("part").to_pylist() == ["fold_0", "fold_1", "test", "fold_0"]
+
+    with pytest.raises(DataError, match="more than one part"):
+        Partition.from_arrow(
+            pa.table(
+                {
+                    "row_id": pa.array([0, 1, 2], pa.int64()),
+                    "person_id": pa.array([10, 10, 20], pa.int64()),
+                    "part": pa.array(["fold_0", "test", "fold_0"], pa.string()),
+                }
+            )
+        )
