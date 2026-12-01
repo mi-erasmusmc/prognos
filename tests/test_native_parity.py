@@ -2308,3 +2308,139 @@ def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch)
             native.csr_matvec_f64(bad_ip, bad_ix, bad_dt, np.ones(4, dtype=np.float64), 0.0, None)
         with pytest.raises(ValueError, match="out of bounds"):
             native.csr_rmatvec_f64(bad_ip, bad_ix, bad_dt, np.ones(1, dtype=np.float64), 4)
+
+
+def test_survival_fast_precomp_ties_and_no_grid_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fast precomp survival paths (tied risks, no IBS grid, metrics_only, and
+    parallel PCG64 bootstrap) match pure-Python across SIMD tiers."""
+    from prognos._evaluation import evaluate
+    from prognos._model import Predictions
+
+    rng = np.random.default_rng(2026)
+    n_rows = 320
+    persons = np.concatenate([np.arange(220), np.repeat(np.arange(220, 270), 2)]).astype(np.int64)
+    # Quantized linear predictor produces abundant risk ties (has_ties=True).
+    lp_base = np.round(rng.normal(scale=0.8, size=270) * 4.0) / 4.0
+    lp = np.concatenate([lp_base[:220], np.repeat(lp_base[220:270], 2)])
+    t_event = rng.exponential(900.0 / np.exp(lp))
+    t_censor = rng.uniform(40.0, 420.0, n_rows)
+    day = np.minimum(np.maximum(1, np.ceil(np.minimum(t_event, t_censor))).astype(np.int64), 365)
+    event = (t_event <= t_censor) & (day <= 365)
+    sex = np.where(np.arange(n_rows) % 2 == 0, "female", "male")
+    horizons = (180, 365)
+    grid = (60, 180, 365)
+
+    base_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(n_rows), pa.int64()),
+        "person_id": pa.array(persons, pa.int64()),
+        "index_date": pa.array(np.zeros(n_rows, dtype="datetime64[D]"), pa.date32()),
+        "outcome": pa.array(event),
+        "days_at_risk": pa.array(day, pa.int32()),
+        "age": pa.array(rng.integers(30, 80, n_rows), pa.int16()),
+        "sex": pa.array(sex).dictionary_encode(),
+    }
+    for h in horizons:
+        base_cols[f"risk_{h}"] = pa.array(-np.expm1(-(h / 900.0) * np.exp(lp)))
+
+    grid_cols = dict(base_cols)
+    for g in grid:
+        grid_cols[f"risk_grid_{g}"] = pa.array(-np.expm1(-(g / 900.0) * np.exp(lp)))
+
+    preds_tied = Predictions._create(
+        pa.table(grid_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+        grid=grid,
+    )
+    preds_no_grid = Predictions._create(
+        pa.table(base_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+    )
+
+    for preds, detail in (
+        (preds_tied, "full"),
+        (preds_tied, "metrics_only"),
+        (preds_no_grid, "full"),
+    ):
+        for tier_env in ("auto", "avx2", "scalar"):
+            with monkeypatch.context() as mp:
+                mp.setenv("PROGNOS_SIMD", tier_env)
+                nat_ev, py_ev = _both(
+                    mp,
+                    lambda p=preds, d=detail: evaluate(
+                        p, bootstrap_samples=24, seed=13, subgroups=("sex",), detail=d
+                    ),
+                )
+            for col in ("metric", "subgroup", "horizon", "reason"):
+                assert nat_ev.metrics[col].to_pylist() == py_ev.metrics[col].to_pylist()
+            for col in ("value", "lower", "upper"):
+                assert np.allclose(
+                    _float_col(nat_ev.metrics, col),
+                    _float_col(py_ev.metrics, col),
+                    rtol=1e-10,
+                    atol=1e-10,
+                    equal_nan=True,
+                )
+            if detail == "full":
+                for col in ("observed_risk", "lower", "upper"):
+                    assert np.allclose(
+                        _float_col(nat_ev.calibration_curve, col),
+                        _float_col(py_ev.calibration_curve, col),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        equal_nan=True,
+                    )
+
+    # Parallel multi-worker PCG64 survival path (n_persons * n_boot >= 50_000): SIMD vs scalar.
+    n_par = 2_000
+    lp_p = rng.normal(scale=0.8, size=n_par)
+    t_ev_p = rng.exponential(1200.0 / np.exp(lp_p))
+    t_cn_p = rng.uniform(50.0, 420.0, n_par)
+    day_p = np.minimum(np.maximum(1, np.ceil(np.minimum(t_ev_p, t_cn_p))).astype(np.int64), 365)
+    ev_p = (t_ev_p <= t_cn_p) & (day_p <= 365)
+    par_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(n_par), pa.int64()),
+        "person_id": pa.array(np.arange(n_par), pa.int64()),
+        "index_date": pa.array(np.zeros(n_par, dtype="datetime64[D]"), pa.date32()),
+        "outcome": pa.array(ev_p),
+        "days_at_risk": pa.array(day_p, pa.int32()),
+        "age": pa.array(rng.integers(30, 80, n_par), pa.int16()),
+        "sex": pa.array(np.where(np.arange(n_par) % 2 == 0, "female", "male")).dictionary_encode(),
+    }
+    for h in horizons:
+        par_cols[f"risk_{h}"] = pa.array(-np.expm1(-(h / 1200.0) * np.exp(lp_p)))
+    for g in grid:
+        par_cols[f"risk_grid_{g}"] = pa.array(-np.expm1(-(g / 1200.0) * np.exp(lp_p)))
+    preds_par = Predictions._create(
+        pa.table(par_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+        grid=grid,
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("PROGNOS_SIMD", "auto")
+        ev_auto = evaluate(preds_par, bootstrap_samples=32, seed=21, subgroups=("sex",))
+        mp.setenv("PROGNOS_SIMD", "scalar")
+        ev_scalar = evaluate(preds_par, bootstrap_samples=32, seed=21, subgroups=("sex",))
+    for col in ("value", "lower", "upper"):
+        assert np.allclose(
+            _float_col(ev_auto.metrics, col),
+            _float_col(ev_scalar.metrics, col),
+            rtol=1e-11,
+            atol=1e-11,
+            equal_nan=True,
+        )
+    for col in ("observed_risk", "lower", "upper"):
+        assert np.allclose(
+            _float_col(ev_auto.calibration_curve, col),
+            _float_col(ev_scalar.calibration_curve, col),
+            rtol=1e-11,
+            atol=1e-11,
+            equal_nan=True,
+        )

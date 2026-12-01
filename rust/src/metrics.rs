@@ -502,6 +502,43 @@ mod avx2 {
             return;
         }
 
+        if m == 4 {
+            let p0 = b_rows[0].as_ptr();
+            let p1 = b_rows[1].as_ptr();
+            let p2 = b_rows[2].as_ptr();
+            let p3 = b_rows[3].as_ptr();
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            let mut acc2 = _mm256_setzero_pd();
+            let mut acc3 = _mm256_setzero_pd();
+            let mut i = 0usize;
+            while i < full4 {
+                let va = _mm256_loadu_pd(pa.add(i));
+                let r0 = (p0.add(i) as *const i32).read_unaligned();
+                let r1 = (p1.add(i) as *const i32).read_unaligned();
+                let r2 = (p2.add(i) as *const i32).read_unaligned();
+                let r3 = (p3.add(i) as *const i32).read_unaligned();
+                acc0 = _mm256_fmadd_pd(va, _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(r0))), acc0);
+                acc1 = _mm256_fmadd_pd(va, _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(r1))), acc1);
+                acc2 = _mm256_fmadd_pd(va, _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(r2))), acc2);
+                acc3 = _mm256_fmadd_pd(va, _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(r3))), acc3);
+                i += 4;
+            }
+            out[0] = hsum256(acc0);
+            out[1] = hsum256(acc1);
+            out[2] = hsum256(acc2);
+            out[3] = hsum256(acc3);
+            while i < n {
+                let av = *pa.add(i);
+                out[0] = fmadd::<true>(av, f64::from(*p0.add(i)), out[0]);
+                out[1] = fmadd::<true>(av, f64::from(*p1.add(i)), out[1]);
+                out[2] = fmadd::<true>(av, f64::from(*p2.add(i)), out[2]);
+                out[3] = fmadd::<true>(av, f64::from(*p3.add(i)), out[3]);
+                i += 1;
+            }
+            return;
+        }
+
         let mut accs = [_mm256_setzero_pd(); 8];
         let mut ptrs = [std::ptr::null::<u8>(); 8];
         for k in 0..m {
@@ -1256,6 +1293,351 @@ mod avx2 {
         }
         (vn_sum, vn_x, vn_x2)
     }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hmin256(v: __m256d) -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let lo = _mm256_castpd256_pd128(v);
+        let m2 = _mm_min_pd(lo, hi);
+        let hi64 = _mm_unpackhi_pd(m2, m2);
+        _mm_cvtsd_f64(_mm_min_sd(m2, hi64))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hmax256(v: __m256d) -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let lo = _mm256_castpd256_pd128(v);
+        let m2 = _mm_max_pd(lo, hi);
+        let hi64 = _mm_unpackhi_pd(m2, m2);
+        _mm_cvtsd_f64(_mm_max_sd(m2, hi64))
+    }
+
+    /// 4-wide `exp(x)` accurate to ~1.5 ULP for `x in [-708.0, 708.0]`.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn fast_exp_pd(x: __m256d) -> __m256d {
+        const INV_LN2: f64 = std::f64::consts::LOG2_E;
+        const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+        const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+        let k_pd = _mm256_round_pd(
+            _mm256_mul_pd(x, _mm256_set1_pd(INV_LN2)),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let r = _mm256_fnmadd_pd(
+            k_pd,
+            _mm256_set1_pd(LN2_LO),
+            _mm256_fnmadd_pd(k_pd, _mm256_set1_pd(LN2_HI), x),
+        );
+        let em1 = fast_expm1_half_pd(r);
+        let k_i64 = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(k_pd));
+        let scale = _mm256_castsi256_pd(_mm256_slli_epi64(
+            _mm256_add_epi64(k_i64, _mm256_set1_epi64x(1023)),
+            52,
+        ));
+        _mm256_fmadd_pd(scale, em1, scale)
+    }
+
+    /// 4-wide `expm1(x)` accurate to ~4 ULP for `x in [0.0, 150.0]` with zero cancellation near 0.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn fast_expm1_pos_pd(x: __m256d) -> __m256d {
+        const INV_LN2: f64 = std::f64::consts::LOG2_E;
+        const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+        const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+        let k_pd = _mm256_round_pd(
+            _mm256_mul_pd(x, _mm256_set1_pd(INV_LN2)),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let r = _mm256_fnmadd_pd(
+            k_pd,
+            _mm256_set1_pd(LN2_LO),
+            _mm256_fnmadd_pd(k_pd, _mm256_set1_pd(LN2_HI), x),
+        );
+        let em1 = fast_expm1_half_pd(r);
+        let k_i64 = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(k_pd));
+        let scale = _mm256_castsi256_pd(_mm256_slli_epi64(
+            _mm256_add_epi64(k_i64, _mm256_set1_epi64x(1023)),
+            52,
+        ));
+        _mm256_fmadd_pd(scale, em1, _mm256_sub_pd(scale, _mm256_set1_pd(1.0)))
+    }
+
+    /// 4-wide `ln(y)` accurate to ~2 ULP for all positive normal `f64` values `y`.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn fast_ln_pd(y: __m256d) -> __m256d {
+        const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+        const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+        let bits = _mm256_castpd_si256(y);
+        let raw_e_plus = _mm256_srli_epi64(bits, 52);
+        let e0 = _mm256_sub_pd(
+            _mm256_castsi256_pd(_mm256_or_si256(
+                raw_e_plus,
+                _mm256_set1_epi64x(0x4330_0000_0000_0000_u64 as i64),
+            )),
+            _mm256_set1_pd(4_503_599_627_371_519.0),
+        );
+        let m0 = _mm256_castsi256_pd(_mm256_or_si256(
+            _mm256_and_si256(bits, _mm256_set1_epi64x(0x000f_ffff_ffff_ffff_u64 as i64)),
+            _mm256_set1_epi64x(0x3ff0_0000_0000_0000_u64 as i64),
+        ));
+        let gt = _mm256_cmp_pd::<_CMP_GE_OQ>(m0, _mm256_set1_pd(std::f64::consts::SQRT_2));
+        let m = _mm256_blendv_pd(m0, _mm256_mul_pd(m0, _mm256_set1_pd(0.5)), gt);
+        let e = _mm256_blendv_pd(e0, _mm256_add_pd(e0, _mm256_set1_pd(1.0)), gt);
+        let vone = _mm256_set1_pd(1.0);
+        let t = _mm256_div_pd(_mm256_sub_pd(m, vone), _mm256_add_pd(m, vone));
+        let s = _mm256_mul_pd(t, t);
+        let p = _mm256_fmadd_pd(s, _mm256_set1_pd(2.0 / 17.0), _mm256_set1_pd(2.0 / 15.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0 / 13.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0 / 11.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0 / 9.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0 / 7.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0 / 5.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0 / 3.0));
+        let p = _mm256_fmadd_pd(s, p, _mm256_set1_pd(2.0));
+        let ln_m = _mm256_mul_pd(t, p);
+        _mm256_fmadd_pd(
+            e,
+            _mm256_set1_pd(LN2_HI),
+            _mm256_fmadd_pd(e, _mm256_set1_pd(LN2_LO), ln_m),
+        )
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn cloglog_cases_avx2<const SLOPE: bool>(
+        xc: &[f64],
+        wc: &[f64],
+        a: f64,
+        b: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = xc.len().min(wc.len());
+        let px = xc.as_ptr();
+        let pw = wc.as_ptr();
+        let va = _mm256_set1_pd(a);
+        let vb = _mm256_set1_pd(b);
+        let vmin_eta = _mm256_set1_pd(-700.0);
+        let vmax_eta = _mm256_set1_pd(5.0);
+        let vone = _mm256_set1_pd(1.0);
+        let vsmall_mu = _mm256_set1_pd(1e-2);
+        let vinf = _mm256_set1_pd(f64::INFINITY);
+        let vabs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64));
+
+        let mut ll_a = _mm256_setzero_pd();
+        let mut g0_a = _mm256_setzero_pd();
+        let mut g1_a = _mm256_setzero_pd();
+        let mut h00_a = _mm256_setzero_pd();
+        let mut h01_a = _mm256_setzero_pd();
+        let mut h11_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let xi = _mm256_loadu_pd(px.add(i));
+            let w = _mm256_loadu_pd(pw.add(i));
+            let raw_eta = if SLOPE {
+                _mm256_fmadd_pd(vb, xi, va)
+            } else {
+                _mm256_add_pd(va, xi)
+            };
+            let eta = _mm256_min_pd(_mm256_max_pd(raw_eta, vmin_eta), vmax_eta);
+            let mu = fast_exp_pd(eta);
+            let em1 = fast_expm1_pos_pd(mu);
+            let ln_em1 = fast_ln_pd(em1);
+            ll_a = _mm256_fmadd_pd(w, _mm256_sub_pd(ln_em1, mu), ll_a);
+
+            let rc = _mm256_mul_pd(w, _mm256_div_pd(mu, em1));
+            g0_a = _mm256_add_pd(g0_a, rc);
+            if SLOPE {
+                g1_a = _mm256_fmadd_pd(rc, xi, g1_a);
+            }
+
+            let poly_b = _mm256_fmadd_pd(mu, _mm256_set1_pd(1.0 / 30.0), _mm256_set1_pd(0.125));
+            let poly_b = _mm256_fmadd_pd(mu, poly_b, _mm256_set1_pd(1.0 / 3.0));
+            let poly_b = _mm256_fmadd_pd(mu, poly_b, _mm256_set1_pd(0.5));
+            let br_small = _mm256_mul_pd(_mm256_mul_pd(mu, mu), poly_b);
+            let br_large = _mm256_fmsub_pd(mu, _mm256_add_pd(em1, vone), em1);
+            let is_small = _mm256_cmp_pd::<_CMP_LT_OQ>(mu, vsmall_mu);
+            let bracket = _mm256_blendv_pd(br_large, br_small, is_small);
+            let info_raw = _mm256_div_pd(_mm256_mul_pd(mu, bracket), _mm256_mul_pd(em1, em1));
+            let finite = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(info_raw, vabs_mask), vinf);
+            let info = _mm256_and_pd(info_raw, finite);
+            let vc = _mm256_mul_pd(w, info);
+            h00_a = _mm256_add_pd(h00_a, vc);
+            if SLOPE {
+                let vx = _mm256_mul_pd(vc, xi);
+                h01_a = _mm256_add_pd(h01_a, vx);
+                h11_a = _mm256_fmadd_pd(vx, xi, h11_a);
+            }
+            i += 4;
+        }
+        let mut ll = hsum256(ll_a);
+        let mut g0 = hsum256(g0_a);
+        let mut g1 = if SLOPE { hsum256(g1_a) } else { 0.0 };
+        let mut h00 = hsum256(h00_a);
+        let mut h01 = if SLOPE { hsum256(h01_a) } else { 0.0 };
+        let mut h11 = if SLOPE { hsum256(h11_a) } else { 0.0 };
+        while i < n {
+            let w = *pw.add(i);
+            let xi = *px.add(i);
+            let eta = (if SLOPE { a + b * xi } else { a + xi }).clamp(-700.0, 5.0);
+            let mu = eta.exp();
+            let em1 = mu.exp_m1();
+            let rc = w * (mu / em1);
+            let vc = w * super::case_info(mu, em1);
+            ll += w * (em1.ln() - mu);
+            g0 += rc;
+            h00 += vc;
+            if SLOPE {
+                let vx = vc * xi;
+                g1 += rc * xi;
+                h01 += vx;
+                h11 += vx * xi;
+            }
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn cloglog_controls_u8_avx2(
+        xn: &[f64],
+        wn_u8: &[u8],
+        mu_n0_s: &[f64],
+        da: f64,
+        db: f64,
+    ) -> (f64, f64, f64) {
+        let n = xn.len().min(wn_u8.len()).min(mu_n0_s.len());
+        let px = xn.as_ptr();
+        let pw = wn_u8.as_ptr();
+        let pmu = mu_n0_s.as_ptr();
+
+        let vda = _mm256_set1_pd(da);
+        let vdb = _mm256_set1_pd(db);
+        let vone = _mm256_set1_pd(1.0);
+        let mut s0_a = _mm256_setzero_pd();
+        let mut s1_a = _mm256_setzero_pd();
+        let mut s2_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw_w = (pw.add(i) as *const i32).read_unaligned();
+            if raw_w != 0 {
+                let vw = _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(raw_w)));
+                let xi = _mm256_loadu_pd(px.add(i));
+                let em = _mm256_add_pd(vone, fast_expm1_2_pd(_mm256_fmadd_pd(vdb, xi, vda)));
+                let vn = _mm256_mul_pd(_mm256_mul_pd(vw, _mm256_loadu_pd(pmu.add(i))), em);
+                let vx = _mm256_mul_pd(vn, xi);
+                s0_a = _mm256_add_pd(s0_a, vn);
+                s1_a = _mm256_add_pd(s1_a, vx);
+                s2_a = _mm256_fmadd_pd(vx, xi, s2_a);
+            }
+            i += 4;
+        }
+        let mut vn_sum = hsum256(s0_a);
+        let mut vn_x = hsum256(s1_a);
+        let mut vn_x2 = hsum256(s2_a);
+        while i < n {
+            let wb = *pw.add(i);
+            if wb != 0 {
+                let xi = *px.add(i);
+                let vn = f64::from(wb)
+                    * *pmu.add(i)
+                    * (1.0 + fast_expm1_2_t::<true>(fmadd::<true>(db, xi, da)));
+                let vx = vn * xi;
+                vn_sum += vn;
+                vn_x += vx;
+                vn_x2 = fmadd::<true>(vx, xi, vn_x2);
+            }
+            i += 1;
+        }
+        (vn_sum, vn_x, vn_x2)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scan_controls_step0_u8_avx2(
+        ctrl_w_u8: &[u8],
+        nx: &[f64],
+        r_in2: &[f64],
+        r_sn3: &[f64],
+        ctrl_r2: &[f64],
+    ) -> (f64, f64, f64, f64, f64, f64, f64) {
+        let n = ctrl_w_u8
+            .len()
+            .min(nx.len())
+            .min(r_in2.len())
+            .min(r_sn3.len())
+            .min(ctrl_r2.len());
+        let pw = ctrl_w_u8.as_ptr();
+        let px = nx.as_ptr();
+        let pin = r_in2.as_ptr();
+        let psn = r_sn3.as_ptr();
+        let pr2 = ctrl_r2.as_ptr();
+
+        let vzero = _mm256_setzero_pd();
+        let vpinf = _mm256_set1_pd(f64::INFINITY);
+        let vninf = _mm256_set1_pd(f64::NEG_INFINITY);
+
+        let mut brier_a = _mm256_setzero_pd();
+        let mut i0_a = _mm256_setzero_pd();
+        let mut s0_a = _mm256_setzero_pd();
+        let mut s1_a = _mm256_setzero_pd();
+        let mut s2_a = _mm256_setzero_pd();
+        let mut min_v = vpinf;
+        let mut max_v = vninf;
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let raw_w = (pw.add(i) as *const i32).read_unaligned();
+            if raw_w != 0 {
+                let vw = _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(raw_w)));
+                let nz = _mm256_cmp_pd::<_CMP_GT_OQ>(vw, vzero);
+                let xi = _mm256_loadu_pd(px.add(i));
+                min_v = _mm256_min_pd(min_v, _mm256_blendv_pd(vpinf, xi, nz));
+                max_v = _mm256_max_pd(max_v, _mm256_blendv_pd(vninf, xi, nz));
+                brier_a = _mm256_fmadd_pd(vw, _mm256_loadu_pd(pr2.add(i)), brier_a);
+                i0_a = _mm256_fmadd_pd(vw, _mm256_loadu_pd(pin.add(i)), i0_a);
+                let wm = _mm256_mul_pd(vw, _mm256_loadu_pd(psn.add(i)));
+                let wmx = _mm256_mul_pd(wm, xi);
+                s0_a = _mm256_add_pd(s0_a, wm);
+                s1_a = _mm256_add_pd(s1_a, wmx);
+                s2_a = _mm256_fmadd_pd(wmx, xi, s2_a);
+            }
+            i += 4;
+        }
+        let mut brier = hsum256(brier_a);
+        let mut i0 = hsum256(i0_a);
+        let mut s0 = hsum256(s0_a);
+        let mut s1 = hsum256(s1_a);
+        let mut s2 = hsum256(s2_a);
+        let mut min_x = hmin256(min_v);
+        let mut max_x = hmax256(max_v);
+        while i < n {
+            let wb = *pw.add(i);
+            if wb != 0 {
+                let wj = f64::from(wb);
+                let xj = *px.add(i);
+                if xj < min_x {
+                    min_x = xj;
+                }
+                if xj > max_x {
+                    max_x = xj;
+                }
+                brier = fmadd::<true>(wj, *pr2.add(i), brier);
+                i0 = fmadd::<true>(wj, *pin.add(i), i0);
+                let wm = wj * *psn.add(i);
+                let wmx = wm * xj;
+                s0 += wm;
+                s1 += wmx;
+                s2 = fmadd::<true>(wmx, xj, s2);
+            }
+            i += 1;
+        }
+        (brier, i0, s0, s1, s2, min_x, max_x)
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", has_avx512))]
@@ -1431,6 +1813,43 @@ mod avx512 {
                 out[5] = fmadd::<true>(av, f64::from(*p5.add(i)), out[5]);
                 out[6] = fmadd::<true>(av, f64::from(*p6.add(i)), out[6]);
                 out[7] = fmadd::<true>(av, f64::from(*p7.add(i)), out[7]);
+                i += 1;
+            }
+            return;
+        }
+
+        if m == 4 {
+            let p0 = b_rows[0].as_ptr();
+            let p1 = b_rows[1].as_ptr();
+            let p2 = b_rows[2].as_ptr();
+            let p3 = b_rows[3].as_ptr();
+            let mut acc0 = _mm512_setzero_pd();
+            let mut acc1 = _mm512_setzero_pd();
+            let mut acc2 = _mm512_setzero_pd();
+            let mut acc3 = _mm512_setzero_pd();
+            let mut i = 0usize;
+            while i < full8 {
+                let va = _mm512_loadu_pd(pa.add(i));
+                let r0 = (p0.add(i) as *const i64).read_unaligned();
+                let r1 = (p1.add(i) as *const i64).read_unaligned();
+                let r2 = (p2.add(i) as *const i64).read_unaligned();
+                let r3 = (p3.add(i) as *const i64).read_unaligned();
+                acc0 = _mm512_fmadd_pd(va, _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(r0))), acc0);
+                acc1 = _mm512_fmadd_pd(va, _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(r1))), acc1);
+                acc2 = _mm512_fmadd_pd(va, _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(r2))), acc2);
+                acc3 = _mm512_fmadd_pd(va, _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(r3))), acc3);
+                i += 8;
+            }
+            out[0] = _mm512_reduce_add_pd(acc0);
+            out[1] = _mm512_reduce_add_pd(acc1);
+            out[2] = _mm512_reduce_add_pd(acc2);
+            out[3] = _mm512_reduce_add_pd(acc3);
+            while i < n {
+                let av = *pa.add(i);
+                out[0] = fmadd::<true>(av, f64::from(*p0.add(i)), out[0]);
+                out[1] = fmadd::<true>(av, f64::from(*p1.add(i)), out[1]);
+                out[2] = fmadd::<true>(av, f64::from(*p2.add(i)), out[2]);
+                out[3] = fmadd::<true>(av, f64::from(*p3.add(i)), out[3]);
                 i += 1;
             }
             return;
@@ -2187,6 +2606,337 @@ mod avx512 {
             i += 1;
         }
         (vn_sum, vn_x, vn_x2)
+    }
+
+    /// 8-wide `exp(x)` accurate to ~1.5 ULP for `x in [-708.0, 708.0]`.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    #[inline]
+    unsafe fn fast_exp_pd(x: __m512d) -> __m512d {
+        const INV_LN2: f64 = std::f64::consts::LOG2_E;
+        const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+        const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+        let k_pd = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_pd(x, _mm512_set1_pd(INV_LN2)),
+        );
+        let r = _mm512_fnmadd_pd(
+            k_pd,
+            _mm512_set1_pd(LN2_LO),
+            _mm512_fnmadd_pd(k_pd, _mm512_set1_pd(LN2_HI), x),
+        );
+        let em1 = fast_expm1_half_pd(r);
+        let k_i64 = _mm512_cvtpd_epi64(k_pd);
+        let scale = _mm512_castsi512_pd(_mm512_slli_epi64(
+            _mm512_add_epi64(k_i64, _mm512_set1_epi64(1023)),
+            52,
+        ));
+        _mm512_fmadd_pd(scale, em1, scale)
+    }
+
+    /// 8-wide `expm1(x)` accurate to ~4 ULP for `x in [0.0, 150.0]` with zero cancellation near 0.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    #[inline]
+    unsafe fn fast_expm1_pos_pd(x: __m512d) -> __m512d {
+        const INV_LN2: f64 = std::f64::consts::LOG2_E;
+        const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+        const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+        let k_pd = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_pd(x, _mm512_set1_pd(INV_LN2)),
+        );
+        let r = _mm512_fnmadd_pd(
+            k_pd,
+            _mm512_set1_pd(LN2_LO),
+            _mm512_fnmadd_pd(k_pd, _mm512_set1_pd(LN2_HI), x),
+        );
+        let em1 = fast_expm1_half_pd(r);
+        let k_i64 = _mm512_cvtpd_epi64(k_pd);
+        let scale = _mm512_castsi512_pd(_mm512_slli_epi64(
+            _mm512_add_epi64(k_i64, _mm512_set1_epi64(1023)),
+            52,
+        ));
+        _mm512_fmadd_pd(scale, em1, _mm512_sub_pd(scale, _mm512_set1_pd(1.0)))
+    }
+
+    /// 8-wide `ln(y)` accurate to ~2 ULP for all positive normal `f64` values `y`.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    #[inline]
+    unsafe fn fast_ln_pd(y: __m512d) -> __m512d {
+        const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+        const LN2_LO: f64 = 5.497_923_018_708_371e-14;
+        let bits = _mm512_castpd_si512(y);
+        let e0 = _mm512_cvtepi64_pd(_mm512_sub_epi64(
+            _mm512_srli_epi64(bits, 52),
+            _mm512_set1_epi64(1023),
+        ));
+        let m0 = _mm512_castsi512_pd(_mm512_or_si512(
+            _mm512_and_si512(bits, _mm512_set1_epi64(0x000f_ffff_ffff_ffff_u64 as i64)),
+            _mm512_set1_epi64(0x3ff0_0000_0000_0000_u64 as i64),
+        ));
+        let gt = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(m0, _mm512_set1_pd(std::f64::consts::SQRT_2));
+        let m = _mm512_mask_mul_pd(m0, gt, m0, _mm512_set1_pd(0.5));
+        let e = _mm512_mask_add_pd(e0, gt, e0, _mm512_set1_pd(1.0));
+        let vone = _mm512_set1_pd(1.0);
+        let t = _mm512_div_pd(_mm512_sub_pd(m, vone), _mm512_add_pd(m, vone));
+        let s = _mm512_mul_pd(t, t);
+        let p = _mm512_fmadd_pd(s, _mm512_set1_pd(2.0 / 17.0), _mm512_set1_pd(2.0 / 15.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0 / 13.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0 / 11.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0 / 9.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0 / 7.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0 / 5.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0 / 3.0));
+        let p = _mm512_fmadd_pd(s, p, _mm512_set1_pd(2.0));
+        let ln_m = _mm512_mul_pd(t, p);
+        _mm512_fmadd_pd(
+            e,
+            _mm512_set1_pd(LN2_HI),
+            _mm512_fmadd_pd(e, _mm512_set1_pd(LN2_LO), ln_m),
+        )
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    pub(super) unsafe fn cloglog_cases_avx512<const SLOPE: bool>(
+        xc: &[f64],
+        wc: &[f64],
+        a: f64,
+        b: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = xc.len().min(wc.len());
+        let px = xc.as_ptr();
+        let pw = wc.as_ptr();
+        let va = _mm512_set1_pd(a);
+        let vb = _mm512_set1_pd(b);
+        let vmin_eta = _mm512_set1_pd(-700.0);
+        let vmax_eta = _mm512_set1_pd(5.0);
+        let vone = _mm512_set1_pd(1.0);
+        let vsmall_mu = _mm512_set1_pd(1e-2);
+        let vinf = _mm512_set1_pd(f64::INFINITY);
+        let vabs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+
+        let mut ll_a = _mm512_setzero_pd();
+        let mut g0_a = _mm512_setzero_pd();
+        let mut g1_a = _mm512_setzero_pd();
+        let mut h00_a = _mm512_setzero_pd();
+        let mut h01_a = _mm512_setzero_pd();
+        let mut h11_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let xi = _mm512_loadu_pd(px.add(i));
+            let w = _mm512_loadu_pd(pw.add(i));
+            let raw_eta = if SLOPE {
+                _mm512_fmadd_pd(vb, xi, va)
+            } else {
+                _mm512_add_pd(va, xi)
+            };
+            let eta = _mm512_min_pd(_mm512_max_pd(raw_eta, vmin_eta), vmax_eta);
+            let mu = fast_exp_pd(eta);
+            let em1 = fast_expm1_pos_pd(mu);
+            let ln_em1 = fast_ln_pd(em1);
+            ll_a = _mm512_fmadd_pd(w, _mm512_sub_pd(ln_em1, mu), ll_a);
+
+            let rc = _mm512_mul_pd(w, _mm512_div_pd(mu, em1));
+            g0_a = _mm512_add_pd(g0_a, rc);
+            if SLOPE {
+                g1_a = _mm512_fmadd_pd(rc, xi, g1_a);
+            }
+
+            let poly_b = _mm512_fmadd_pd(mu, _mm512_set1_pd(1.0 / 30.0), _mm512_set1_pd(0.125));
+            let poly_b = _mm512_fmadd_pd(mu, poly_b, _mm512_set1_pd(1.0 / 3.0));
+            let poly_b = _mm512_fmadd_pd(mu, poly_b, _mm512_set1_pd(0.5));
+            let br_small = _mm512_mul_pd(_mm512_mul_pd(mu, mu), poly_b);
+            let br_large = _mm512_fmsub_pd(mu, _mm512_add_pd(em1, vone), em1);
+            let is_small = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(mu, vsmall_mu);
+            let bracket = _mm512_mask_blend_pd(is_small, br_large, br_small);
+            let info_raw = _mm512_div_pd(_mm512_mul_pd(mu, bracket), _mm512_mul_pd(em1, em1));
+            let abs_info = _mm512_castsi512_pd(_mm512_and_si512(
+                _mm512_castpd_si512(info_raw),
+                vabs_mask,
+            ));
+            let finite = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(abs_info, vinf);
+            let info = _mm512_maskz_mov_pd(finite, info_raw);
+            let vc = _mm512_mul_pd(w, info);
+            h00_a = _mm512_add_pd(h00_a, vc);
+            if SLOPE {
+                let vx = _mm512_mul_pd(vc, xi);
+                h01_a = _mm512_add_pd(h01_a, vx);
+                h11_a = _mm512_fmadd_pd(vx, xi, h11_a);
+            }
+            i += 8;
+        }
+        let mut ll = _mm512_reduce_add_pd(ll_a);
+        let mut g0 = _mm512_reduce_add_pd(g0_a);
+        let mut g1 = if SLOPE {
+            _mm512_reduce_add_pd(g1_a)
+        } else {
+            0.0
+        };
+        let mut h00 = _mm512_reduce_add_pd(h00_a);
+        let mut h01 = if SLOPE {
+            _mm512_reduce_add_pd(h01_a)
+        } else {
+            0.0
+        };
+        let mut h11 = if SLOPE {
+            _mm512_reduce_add_pd(h11_a)
+        } else {
+            0.0
+        };
+        while i < n {
+            let w = *pw.add(i);
+            let xi = *px.add(i);
+            let eta = (if SLOPE { a + b * xi } else { a + xi }).clamp(-700.0, 5.0);
+            let mu = eta.exp();
+            let em1 = mu.exp_m1();
+            let rc = w * (mu / em1);
+            let vc = w * super::case_info(mu, em1);
+            ll += w * (em1.ln() - mu);
+            g0 += rc;
+            h00 += vc;
+            if SLOPE {
+                let vx = vc * xi;
+                g1 += rc * xi;
+                h01 += vx;
+                h11 += vx * xi;
+            }
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    pub(super) unsafe fn cloglog_controls_u8_avx512(
+        xn: &[f64],
+        wn_u8: &[u8],
+        mu_n0_s: &[f64],
+        da: f64,
+        db: f64,
+    ) -> (f64, f64, f64) {
+        let n = xn.len().min(wn_u8.len()).min(mu_n0_s.len());
+        let px = xn.as_ptr();
+        let pw = wn_u8.as_ptr();
+        let pmu = mu_n0_s.as_ptr();
+
+        let vda = _mm512_set1_pd(da);
+        let vdb = _mm512_set1_pd(db);
+        let vone = _mm512_set1_pd(1.0);
+        let mut s0_a = _mm512_setzero_pd();
+        let mut s1_a = _mm512_setzero_pd();
+        let mut s2_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw_w = (pw.add(i) as *const i64).read_unaligned();
+            let vw = _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(raw_w)));
+            let xi = _mm512_loadu_pd(px.add(i));
+            let em = _mm512_add_pd(vone, fast_expm1_2_pd(_mm512_fmadd_pd(vdb, xi, vda)));
+            let vn = _mm512_mul_pd(_mm512_mul_pd(vw, _mm512_loadu_pd(pmu.add(i))), em);
+            let vx = _mm512_mul_pd(vn, xi);
+            s0_a = _mm512_add_pd(s0_a, vn);
+            s1_a = _mm512_add_pd(s1_a, vx);
+            s2_a = _mm512_fmadd_pd(vx, xi, s2_a);
+            i += 8;
+        }
+        let mut vn_sum = _mm512_reduce_add_pd(s0_a);
+        let mut vn_x = _mm512_reduce_add_pd(s1_a);
+        let mut vn_x2 = _mm512_reduce_add_pd(s2_a);
+        while i < n {
+            let wb = *pw.add(i);
+            if wb != 0 {
+                let xi = *px.add(i);
+                let vn = f64::from(wb)
+                    * *pmu.add(i)
+                    * (1.0 + fast_expm1_2_t::<true>(fmadd::<true>(db, xi, da)));
+                let vx = vn * xi;
+                vn_sum += vn;
+                vn_x += vx;
+                vn_x2 = fmadd::<true>(vx, xi, vn_x2);
+            }
+            i += 1;
+        }
+        (vn_sum, vn_x, vn_x2)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    pub(super) unsafe fn scan_controls_step0_u8_avx512(
+        ctrl_w_u8: &[u8],
+        nx: &[f64],
+        r_in2: &[f64],
+        r_sn3: &[f64],
+        ctrl_r2: &[f64],
+    ) -> (f64, f64, f64, f64, f64, f64, f64) {
+        let n = ctrl_w_u8
+            .len()
+            .min(nx.len())
+            .min(r_in2.len())
+            .min(r_sn3.len())
+            .min(ctrl_r2.len());
+        let pw = ctrl_w_u8.as_ptr();
+        let px = nx.as_ptr();
+        let pin = r_in2.as_ptr();
+        let psn = r_sn3.as_ptr();
+        let pr2 = ctrl_r2.as_ptr();
+
+        let vzero = _mm512_setzero_pd();
+        let vpinf = _mm512_set1_pd(f64::INFINITY);
+        let vninf = _mm512_set1_pd(f64::NEG_INFINITY);
+
+        let mut brier_a = _mm512_setzero_pd();
+        let mut i0_a = _mm512_setzero_pd();
+        let mut s0_a = _mm512_setzero_pd();
+        let mut s1_a = _mm512_setzero_pd();
+        let mut s2_a = _mm512_setzero_pd();
+        let mut min_v = vpinf;
+        let mut max_v = vninf;
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let raw_w = (pw.add(i) as *const i64).read_unaligned();
+            let vw = _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(raw_w)));
+            let nz = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(vw, vzero);
+            let xi = _mm512_loadu_pd(px.add(i));
+            min_v = _mm512_mask_min_pd(min_v, nz, min_v, xi);
+            max_v = _mm512_mask_max_pd(max_v, nz, max_v, xi);
+            brier_a = _mm512_fmadd_pd(vw, _mm512_loadu_pd(pr2.add(i)), brier_a);
+            i0_a = _mm512_fmadd_pd(vw, _mm512_loadu_pd(pin.add(i)), i0_a);
+            let wm = _mm512_mul_pd(vw, _mm512_loadu_pd(psn.add(i)));
+            let wmx = _mm512_mul_pd(wm, xi);
+            s0_a = _mm512_add_pd(s0_a, wm);
+            s1_a = _mm512_add_pd(s1_a, wmx);
+            s2_a = _mm512_fmadd_pd(wmx, xi, s2_a);
+            i += 8;
+        }
+        let mut brier = _mm512_reduce_add_pd(brier_a);
+        let mut i0 = _mm512_reduce_add_pd(i0_a);
+        let mut s0 = _mm512_reduce_add_pd(s0_a);
+        let mut s1 = _mm512_reduce_add_pd(s1_a);
+        let mut s2 = _mm512_reduce_add_pd(s2_a);
+        let mut min_x = _mm512_reduce_min_pd(min_v);
+        let mut max_x = _mm512_reduce_max_pd(max_v);
+        while i < n {
+            let wb = *pw.add(i);
+            if wb != 0 {
+                let wj = f64::from(wb);
+                let xj = *px.add(i);
+                if xj < min_x {
+                    min_x = xj;
+                }
+                if xj > max_x {
+                    max_x = xj;
+                }
+                brier = fmadd::<true>(wj, *pr2.add(i), brier);
+                i0 = fmadd::<true>(wj, *pin.add(i), i0);
+                let wm = wj * *psn.add(i);
+                let wmx = wm * xj;
+                s0 += wm;
+                s1 += wmx;
+                s2 = fmadd::<true>(wmx, xj, s2);
+            }
+            i += 1;
+        }
+        (brier, i0, s0, s1, s2, min_x, max_x)
     }
 }
 
@@ -4635,6 +5385,19 @@ fn smoothed_calibration_core<C: CountVal>(
     scratch: &mut SmoothScratch,
     out_curve: &mut [f64],
 ) -> ([f64; 3], u8) {
+    smoothed_calibration_inner(counts, weights, None, spec, curve_grid, scratch, out_curve)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn smoothed_calibration_inner<C: CountVal>(
+    counts: &[C],
+    weights: Option<&[f64]>,
+    day_weights: Option<(&[u32], &[f64])>,
+    spec: &SmoothView<'_>,
+    curve_grid: &[f64],
+    scratch: &mut SmoothScratch,
+    out_curve: &mut [f64],
+) -> ([f64; 3], u8) {
     let metrics = [f64::NAN; 3];
     out_curve.fill(f64::NAN);
     let n_rows = spec.risk.len();
@@ -4650,84 +5413,115 @@ fn smoothed_calibration_core<C: CountVal>(
 
     const EMPTY_F64: &[f64] = &[];
     const EMPTY_I32: &[i32] = &[];
-    match (weights, spec.order.as_ref(), &spec.person) {
-        (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I64(pers)) => {
-            accumulate_smooth_bins::<C, i64, i64, true>(
-                counts,
-                pers,
-                |v| v as usize,
-                ws,
-                ord,
-                |v| v as usize,
-                spec,
-                n_grid,
-                scratch,
-            );
+    if let Some((day_tags, inv_c)) = day_weights {
+        match &spec.person {
+            IntSlice::I64(pers) => {
+                accumulate_smooth_bins::<C, i64, u32, true>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    inv_c,
+                    day_tags,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
+            IntSlice::I32(pers) => {
+                accumulate_smooth_bins::<C, i32, u32, true>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    inv_c,
+                    day_tags,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
         }
-        (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I32(pers)) => {
-            accumulate_smooth_bins::<C, i32, i32, true>(
-                counts,
-                pers,
-                |v| v as usize,
-                ws,
-                ord,
-                |v| v as usize,
-                spec,
-                n_grid,
-                scratch,
-            );
-        }
-        (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I32(pers)) => {
-            accumulate_smooth_bins::<C, i32, i64, true>(
-                counts,
-                pers,
-                |v| v as usize,
-                ws,
-                ord,
-                |v| v as usize,
-                spec,
-                n_grid,
-                scratch,
-            );
-        }
-        (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I64(pers)) => {
-            accumulate_smooth_bins::<C, i64, i32, true>(
-                counts,
-                pers,
-                |v| v as usize,
-                ws,
-                ord,
-                |v| v as usize,
-                spec,
-                n_grid,
-                scratch,
-            );
-        }
-        (_, _, IntSlice::I64(pers)) => {
-            accumulate_smooth_bins::<C, i64, i32, false>(
-                counts,
-                pers,
-                |v| v as usize,
-                EMPTY_F64,
-                EMPTY_I32,
-                |v| v as usize,
-                spec,
-                n_grid,
-                scratch,
-            );
-        }
-        (_, _, IntSlice::I32(pers)) => {
-            accumulate_smooth_bins::<C, i32, i32, false>(
-                counts,
-                pers,
-                |v| v as usize,
-                EMPTY_F64,
-                EMPTY_I32,
-                |v| v as usize,
-                spec,
-                n_grid,
-                scratch,
-            );
+    } else {
+        match (weights, spec.order.as_ref(), &spec.person) {
+            (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I64(pers)) => {
+                accumulate_smooth_bins::<C, i64, i64, true>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    ws,
+                    ord,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
+            (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I32(pers)) => {
+                accumulate_smooth_bins::<C, i32, i32, true>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    ws,
+                    ord,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
+            (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I32(pers)) => {
+                accumulate_smooth_bins::<C, i32, i64, true>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    ws,
+                    ord,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
+            (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I64(pers)) => {
+                accumulate_smooth_bins::<C, i64, i32, true>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    ws,
+                    ord,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
+            (_, _, IntSlice::I64(pers)) => {
+                accumulate_smooth_bins::<C, i64, i32, false>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    EMPTY_F64,
+                    EMPTY_I32,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
+            (_, _, IntSlice::I32(pers)) => {
+                accumulate_smooth_bins::<C, i32, i32, false>(
+                    counts,
+                    pers,
+                    |v| v as usize,
+                    EMPTY_F64,
+                    EMPTY_I32,
+                    |v| v as usize,
+                    spec,
+                    n_grid,
+                    scratch,
+                );
+            }
         }
     }
 
@@ -4847,11 +5641,227 @@ fn case_info(mu: f64, em1: f64) -> f64 {
     }
 }
 
+#[inline(always)]
+fn fast_min_f64(a: f64, b: f64) -> f64 {
+    if b < a {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline(always)]
+fn fast_max_f64(a: f64, b: f64) -> f64 {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn dot_f64_u8_simd(a: &[f64], b: &[u8]) -> f64 {
+    let mut out = [0.0_f64; 1];
+    let rows = [b];
+    dot_batch8_f64_u8_simd(a, &rows, &mut out);
+    out[0]
+}
+
+fn cloglog_cases_scalar<const SLOPE: bool>(
+    xc: &[f64],
+    wc: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let n = xc.len().min(wc.len());
+    let mut ll = 0.0_f64;
+    let mut g0 = 0.0_f64;
+    let mut g1 = 0.0_f64;
+    let mut h00 = 0.0_f64;
+    let mut h01 = 0.0_f64;
+    let mut h11 = 0.0_f64;
+    for i in 0..n {
+        let w = wc[i];
+        let xi = xc[i];
+        let eta = (if SLOPE { a + b * xi } else { a + xi }).clamp(-700.0, 5.0);
+        let mu = eta.exp();
+        let em1 = mu.exp_m1();
+        let rc = w * (mu / em1);
+        let vc = w * case_info(mu, em1);
+        ll += w * (em1.ln() - mu);
+        g0 += rc;
+        h00 += vc;
+        if SLOPE {
+            let vx = vc * xi;
+            g1 += rc * xi;
+            h01 += vx;
+            h11 += vx * xi;
+        }
+    }
+    (ll, g0, g1, h00, h01, h11)
+}
+
+#[inline]
+fn cloglog_cases_simd<const SLOPE: bool>(
+    xc: &[f64],
+    wc: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe { avx512::cloglog_cases_avx512::<SLOPE>(xc, wc, a, b) },
+            SimdTier::Avx2Fma => unsafe { avx2::cloglog_cases_avx2::<SLOPE>(xc, wc, a, b) },
+            SimdTier::Scalar => cloglog_cases_scalar::<SLOPE>(xc, wc, a, b),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        cloglog_cases_scalar::<SLOPE>(xc, wc, a, b)
+    }
+}
+
+#[inline(always)]
+fn cloglog_controls_u8_impl<const FMA: bool>(
+    xn: &[f64],
+    wn_u8: &[u8],
+    mu_n0_s: &[f64],
+    da: f64,
+    db: f64,
+) -> (f64, f64, f64) {
+    let n = xn.len().min(wn_u8.len()).min(mu_n0_s.len());
+    let mut vn_sum = 0.0_f64;
+    let mut vn_x = 0.0_f64;
+    let mut vn_x2 = 0.0_f64;
+    for i in 0..n {
+        let wb = wn_u8[i];
+        if wb != 0 {
+            let xi = xn[i];
+            let vn = f64::from(wb)
+                * mu_n0_s[i]
+                * (1.0 + fast_expm1_2_t::<FMA>(fmadd::<FMA>(db, xi, da)));
+            let vx = vn * xi;
+            vn_sum += vn;
+            vn_x += vx;
+            vn_x2 = fmadd::<FMA>(vx, xi, vn_x2);
+        }
+    }
+    (vn_sum, vn_x, vn_x2)
+}
+
+#[inline]
+fn cloglog_controls_u8_simd(
+    xn: &[f64],
+    wn_u8: &[u8],
+    mu_n0_s: &[f64],
+    da: f64,
+    db: f64,
+) -> (f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::cloglog_controls_u8_avx512(xn, wn_u8, mu_n0_s, da, db)
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::cloglog_controls_u8_avx2(xn, wn_u8, mu_n0_s, da, db)
+            },
+            SimdTier::Scalar => cloglog_controls_u8_impl::<false>(xn, wn_u8, mu_n0_s, da, db),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        cloglog_controls_u8_impl::<true>(xn, wn_u8, mu_n0_s, da, db)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        cloglog_controls_u8_impl::<false>(xn, wn_u8, mu_n0_s, da, db)
+    }
+}
+
+#[inline(always)]
+fn scan_controls_step0_u8_impl<const FMA: bool>(
+    ctrl_w_u8: &[u8],
+    nx: &[f64],
+    r_in2: &[f64],
+    r_sn3: &[f64],
+    ctrl_r2: &[f64],
+) -> (f64, f64, f64, f64, f64, f64, f64) {
+    let n = ctrl_w_u8
+        .len()
+        .min(nx.len())
+        .min(r_in2.len())
+        .min(r_sn3.len())
+        .min(ctrl_r2.len());
+    let mut brier = 0.0_f64;
+    let mut i0 = 0.0_f64;
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for i in 0..n {
+        let wb = ctrl_w_u8[i];
+        if wb != 0 {
+            let wj = f64::from(wb);
+            let xj = nx[i];
+            min_x = fast_min_f64(min_x, xj);
+            max_x = fast_max_f64(max_x, xj);
+            brier = fmadd::<FMA>(wj, ctrl_r2[i], brier);
+            i0 = fmadd::<FMA>(wj, r_in2[i], i0);
+            let wm = wj * r_sn3[i];
+            let wmx = wm * xj;
+            s0 += wm;
+            s1 += wmx;
+            s2 = fmadd::<FMA>(wmx, xj, s2);
+        }
+    }
+    (brier, i0, s0, s1, s2, min_x, max_x)
+}
+
+#[inline]
+fn scan_controls_step0_u8_simd(
+    ctrl_w_u8: &[u8],
+    nx: &[f64],
+    r_in2: &[f64],
+    r_sn3: &[f64],
+    ctrl_r2: &[f64],
+) -> (f64, f64, f64, f64, f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::scan_controls_step0_u8_avx512(ctrl_w_u8, nx, r_in2, r_sn3, ctrl_r2)
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::scan_controls_step0_u8_avx2(ctrl_w_u8, nx, r_in2, r_sn3, ctrl_r2)
+            },
+            SimdTier::Scalar => {
+                scan_controls_step0_u8_impl::<false>(ctrl_w_u8, nx, r_in2, r_sn3, ctrl_r2)
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        scan_controls_step0_u8_impl::<true>(ctrl_w_u8, nx, r_in2, r_sn3, ctrl_r2)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        scan_controls_step0_u8_impl::<false>(ctrl_w_u8, nx, r_in2, r_sn3, ctrl_r2)
+    }
+}
+
 struct CloglogCompact<'a> {
     xc: &'a [f64],
     wc: &'a [f64],
     xn: &'a [f64],
     wn: &'a [f64],
+    wn_u8: Option<&'a [u8]>,
+    inv_c_h: f64,
     mu_n0_s: &'a [f64],
     vn_i0: f64,
     start_i: f64,
@@ -4863,19 +5873,12 @@ struct CloglogCompact<'a> {
 }
 
 fn cloglog_intercept_state(d: &CloglogCompact<'_>, a: f64) -> (f64, f64, f64) {
-    let mut ll = 0.0_f64;
-    let mut g = 0.0_f64;
-    let mut h = 0.0_f64;
-    for i in 0..d.xc.len() {
-        let w = d.wc[i];
-        let eta = (a + d.xc[i]).clamp(-700.0, 5.0);
-        let mu = eta.exp();
-        let em1 = mu.exp_m1();
-        ll += w * (em1.ln() - mu);
-        g += w * (mu / em1);
-        h += w * case_info(mu, em1);
-    }
-    let vn_sum = if d.wn.is_empty() {
+    let (ll, g, _, h, _, _) = cloglog_cases_simd::<false>(d.xc, d.wc, a, 1.0);
+    let has_controls = match d.wn_u8 {
+        Some(wu8) => !wu8.is_empty() && d.inv_c_h > 0.0,
+        None => !d.wn.is_empty(),
+    };
+    let vn_sum = if !has_controls {
         0.0
     } else if d.use_cached_rows
         && (a - d.start_i).abs() <= 200.0
@@ -4885,6 +5888,15 @@ fn cloglog_intercept_state(d: &CloglogCompact<'_>, a: f64) -> (f64, f64, f64) {
         && a + d.max_xn <= 100.0
     {
         d.vn_i0 * (a - d.start_i).exp()
+    } else if let Some(wu8) = d.wn_u8 {
+        let mut s = 0.0_f64;
+        for (&wb, &xi) in wu8.iter().zip(d.xn.iter()) {
+            if wb != 0 {
+                let eta = (a + xi).clamp(-700.0, 100.0);
+                s += f64::from(wb) * eta.exp();
+            }
+        }
+        s * d.inv_c_h
     } else {
         let mut s = 0.0_f64;
         for i in 0..d.xn.len() {
@@ -5007,32 +6019,15 @@ fn cloglog_slope_state(
     a: f64,
     b: f64,
 ) -> (f64, f64, f64, f64, f64, f64) {
-    let mut ll = 0.0_f64;
-    let mut g0 = 0.0_f64;
-    let mut g1 = 0.0_f64;
-    let mut h00 = 0.0_f64;
-    let mut h01 = 0.0_f64;
-    let mut h11 = 0.0_f64;
-    for i in 0..d.xc.len() {
-        let w = d.wc[i];
-        let xi = d.xc[i];
-        let eta = (a + b * xi).clamp(-700.0, 5.0);
-        let mu = eta.exp();
-        let em1 = mu.exp_m1();
-        let rc = w * (mu / em1);
-        let vc = w * case_info(mu, em1);
-        let vx = vc * xi;
-        ll += w * (em1.ln() - mu);
-        g0 += rc;
-        g1 += rc * xi;
-        h00 += vc;
-        h01 += vx;
-        h11 += vx * xi;
-    }
+    let (ll, g0, g1, h00, h01, h11) = cloglog_cases_simd::<true>(d.xc, d.wc, a, b);
     let mut vn_sum = 0.0_f64;
     let mut vn_x = 0.0_f64;
     let mut vn_x2 = 0.0_f64;
-    if !d.wn.is_empty() {
+    let has_controls = match d.wn_u8 {
+        Some(wu8) => !wu8.is_empty() && d.inv_c_h > 0.0,
+        None => !d.wn.is_empty(),
+    };
+    if has_controls {
         let da = a - d.start_sa;
         let db = b - d.start_sb;
         let eta0_0 = d.start_sa + d.start_sb * d.min_xn;
@@ -5051,7 +6046,31 @@ fn cloglog_slope_state(
             && eta_min >= -700.0
             && eta_max <= 100.0
         {
-            (vn_sum, vn_x, vn_x2) = cloglog_controls_simd(d.xn, d.wn, d.mu_n0_s, da, db);
+            if let Some(wu8) = d.wn_u8 {
+                let (s0, s1, s2) = cloglog_controls_u8_simd(d.xn, wu8, d.mu_n0_s, da, db);
+                vn_sum = s0 * d.inv_c_h;
+                vn_x = s1 * d.inv_c_h;
+                vn_x2 = s2 * d.inv_c_h;
+            } else {
+                (vn_sum, vn_x, vn_x2) = cloglog_controls_simd(d.xn, d.wn, d.mu_n0_s, da, db);
+            }
+        } else if let Some(wu8) = d.wn_u8 {
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            for (&wb, &xi) in wu8.iter().zip(d.xn.iter()) {
+                if wb != 0 {
+                    let eta = (a + b * xi).clamp(-700.0, 100.0);
+                    let vn = f64::from(wb) * eta.exp();
+                    let vx = vn * xi;
+                    s0 += vn;
+                    s1 += vx;
+                    s2 += vx * xi;
+                }
+            }
+            vn_sum = s0 * d.inv_c_h;
+            vn_x = s1 * d.inv_c_h;
+            vn_x2 = s2 * d.inv_c_h;
         } else {
             for i in 0..d.xn.len() {
                 let xi = d.xn[i];
@@ -5123,6 +6142,8 @@ fn fit_cloglog_slope(
 struct SurvivalScratch {
     w: Vec<f64>,
     w_u8: Vec<u8>,
+    ev_cnt_u32: Vec<u32>,
+    tot_cnt_u32: Vec<u32>,
     events_cnt: Vec<f64>,
     total_cnt: Vec<f64>,
     at_risk: Vec<f64>,
@@ -5130,12 +6151,16 @@ struct SurvivalScratch {
     censoring: Vec<f64>,
     inv_censoring: Vec<f64>,
     inv_censoring_sq: Vec<f64>,
+    inv_c_p1: Vec<f64>,
     inverse: Vec<f64>,
     lower: Vec<f64>,
+    lower_2x_u32: Vec<u32>,
     cumulative: Vec<f64>,
     cum_u32: Vec<u32>,
     by_key: Vec<f64>,
     later_key: Vec<f64>,
+    by_key_u32: Vec<u32>,
+    later_key_u32: Vec<u32>,
     u_events: Vec<f64>,
     scores: Vec<f64>,
     factor: Vec<f64>,
@@ -5146,9 +6171,158 @@ struct SurvivalScratch {
     wn_nz: Vec<f64>,
     xn_nz: Vec<f64>,
     mu_n0_nz: Vec<f64>,
+    ctrl_w_u8: Vec<u8>,
     k_weights: Vec<f64>,
     dummy_curve: Vec<f64>,
     smooth: SmoothScratch,
+}
+
+/// Read-only per-horizon compact tables built once per bootstrap call and shared across all
+/// Rayon workers, eliminating per-worker `f64[N]` scratch buffers (`inverse`, `factor`,
+/// `weight`, `auc_signed`, `k_weights`, and control compaction arrays).
+struct HArrPrecomp {
+    case_day: Vec<u32>,
+    case_omr2: Vec<f64>,
+    ctrl_r2: Vec<f64>,
+    /// Packed non-censored rows in `hv.order` order: `(row as u64) | (tag << 32)` where
+    /// `tag == 0` for controls and `tag == day[row] + 1` for cases.
+    auc_packed: Vec<u64>,
+    /// Non-empty tie-group end offsets inside `auc_packed` (populated only when `has_ties`).
+    auc_group_ends: Vec<u32>,
+    /// Per-row day tag in `smooth_view.order` order (`day[r]` for cases, `h` for controls) for
+    /// direct L1-cached `inv_censoring[tag]` lookup inside `smoothed_calibration_inner`.
+    smooth_day_tag: Vec<u32>,
+}
+
+fn build_horizon_precomps(sv: &SurvivalView<'_>) -> Vec<Option<HArrPrecomp>> {
+    let n = sv.day.len();
+    let n_h = sv.horizons.len();
+    if n >= u32::MAX as usize || sv.size >= (u32::MAX as usize - 1) {
+        return (0..n_h).map(|_| None).collect();
+    }
+    let mut out = Vec::with_capacity(n_h);
+    for k in 0..n_h {
+        let hv = &sv.h_arr_views[k];
+        let (h_i, has_ties, _, _, _, _) = sv.h_scalars[k];
+        let h = h_i as usize;
+        if h >= sv.size {
+            out.push(None);
+            continue;
+        }
+        // Validate binary mutually-exclusive case/control indicators while packing `auc_packed`.
+        let mut valid_bin = true;
+        let mut auc_packed = Vec::with_capacity(hv.known_rows.len());
+        let mut auc_group_ends = Vec::new();
+        if !has_ties {
+            for i in 0..n {
+                let r = hv.order.get_usize(i);
+                let c = hv.case[r];
+                let ctrl = hv.control[r];
+                if c == 1.0 && ctrl == 0.0 {
+                    let d = sv.day[r];
+                    if d < 0 || (d as usize) >= sv.size {
+                        valid_bin = false;
+                        break;
+                    }
+                    auc_packed.push((r as u64) | (((d as u64) + 1) << 32));
+                } else if ctrl == 1.0 && c == 0.0 {
+                    auc_packed.push(r as u64);
+                } else if c != 0.0 || ctrl != 0.0 {
+                    valid_bin = false;
+                    break;
+                }
+            }
+        } else {
+            let g_len = hv.starts.len();
+            auc_group_ends.reserve(g_len);
+            for g in 0..g_len {
+                let s0 = hv.starts.get_usize(g);
+                let s1 = if g + 1 < g_len {
+                    hv.starts.get_usize(g + 1)
+                } else {
+                    n
+                };
+                let before = auc_packed.len();
+                for i in s0..s1 {
+                    let r = hv.order.get_usize(i);
+                    let c = hv.case[r];
+                    let ctrl = hv.control[r];
+                    if c == 1.0 && ctrl == 0.0 {
+                        let d = sv.day[r];
+                        if d < 0 || (d as usize) >= sv.size {
+                            valid_bin = false;
+                            break;
+                        }
+                        auc_packed.push((r as u64) | (((d as u64) + 1) << 32));
+                    } else if ctrl == 1.0 && c == 0.0 {
+                        auc_packed.push(r as u64);
+                    } else if c != 0.0 || ctrl != 0.0 {
+                        valid_bin = false;
+                        break;
+                    }
+                }
+                if !valid_bin {
+                    break;
+                }
+                if auc_packed.len() > before {
+                    auc_group_ends.push(auc_packed.len() as u32);
+                }
+            }
+        }
+        if !valid_bin {
+            out.push(None);
+            continue;
+        }
+
+        let n_c_rows = hv.case_rows.len();
+        let mut case_day = Vec::with_capacity(n_c_rows);
+        let mut case_omr2 = Vec::with_capacity(n_c_rows);
+        for j in 0..n_c_rows {
+            let r = hv.case_rows.get_usize(j);
+            case_day.push(sv.day[r] as u32);
+            let omr = 1.0 - hv.risk[r];
+            case_omr2.push(omr * omr);
+        }
+
+        let n_n_rows = hv.control_rows.len();
+        let mut ctrl_r2 = Vec::with_capacity(n_n_rows);
+        for j in 0..n_n_rows {
+            let r = hv.control_rows.get_usize(j);
+            let rv = hv.risk[r];
+            ctrl_r2.push(rv * rv);
+        }
+
+        let mut smooth_day_tag = Vec::new();
+        if sv.smoothed {
+            if let Some(svs) = &sv.smooth_views {
+                if let Some(sm) = svs.get(k) {
+                    if let Some(sm_ord) = &sm.order {
+                        let m = sm.risk.len();
+                        smooth_day_tag.reserve(m);
+                        for i in 0..m {
+                            let k_idx = sm_ord.get_usize(i);
+                            let r = hv.known_rows.get_usize(k_idx);
+                            if hv.case[r] == 1.0 {
+                                smooth_day_tag.push(sv.day[r] as u32);
+                            } else {
+                                smooth_day_tag.push(h as u32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push(Some(HArrPrecomp {
+            case_day,
+            case_omr2,
+            ctrl_r2,
+            auc_packed,
+            auc_group_ends,
+            smooth_day_tag,
+        }));
+    }
+    out
 }
 
 struct LevelHolder<'a> {
@@ -5489,10 +6663,12 @@ impl<'a> SurvivalHolder<'a> {
 
 #[derive(Default)]
 struct IbsCapture {
-    valid: bool,
+    ibs_valid: bool,
+    has_w: bool,
     is_u8: bool,
     total: f64,
     c_grid: Vec<f64>,
+    f_km: Vec<f64>,
     u_events: Vec<f64>,
     w_u8: Vec<u8>,
     w_f64: Vec<f64>,
@@ -5502,6 +6678,7 @@ struct IbsCapture {
 fn survival_metrics_core<C: CountVal>(
     counts: &[C],
     sv: &SurvivalView<'_>,
+    precomps: &[Option<HArrPrecomp>],
     curve_grid: &[f64],
     scratch: &mut SurvivalScratch,
     out_values: &mut [f64],
@@ -5520,44 +6697,53 @@ fn survival_metrics_core<C: CountVal>(
         c.fill(f64::NAN);
     }
     if let Some(cap) = ibs_defer.as_deref_mut() {
-        cap.valid = false;
+        cap.ibs_valid = false;
+        cap.has_w = false;
+        cap.f_km.clear();
+        cap.f_km.resize(n_h, f64::NAN);
     }
     let mut missing_day = 0_i64;
 
     let n = sv.day.len();
-    ensure_len(&mut scratch.w, n);
     let mut total = 0.0_f64;
+    let mut fast_u8 = false;
+    let mut w_f64_ready = false;
+    let mut inverse_ready = false;
+
     if C::IS_U8 {
         if scratch.w_u8.len() < n {
             scratch.w_u8.resize(n, 0);
         }
-        let w_out = &mut scratch.w[..n];
         let wu8_out = &mut scratch.w_u8[..n];
+        let mut total_u64 = 0_u64;
         match &sv.person {
             IntSlice::I64(p) => {
-                for ((&pid, dst), u8_dst) in
-                    p[..n].iter().zip(w_out.iter_mut()).zip(wu8_out.iter_mut())
-                {
-                    let c = counts[pid as usize];
-                    let wi = c.as_f64();
-                    *dst = wi;
-                    *u8_dst = c.as_u8();
-                    total += wi;
+                for (&pid, u8_dst) in p[..n].iter().zip(wu8_out.iter_mut()) {
+                    let b = counts[pid as usize].as_u8();
+                    *u8_dst = b;
+                    total_u64 += u64::from(b);
                 }
             }
             IntSlice::I32(p) => {
-                for ((&pid, dst), u8_dst) in
-                    p[..n].iter().zip(w_out.iter_mut()).zip(wu8_out.iter_mut())
-                {
-                    let c = counts[pid as usize];
-                    let wi = c.as_f64();
-                    *dst = wi;
-                    *u8_dst = c.as_u8();
-                    total += wi;
+                for (&pid, u8_dst) in p[..n].iter().zip(wu8_out.iter_mut()) {
+                    let b = counts[pid as usize].as_u8();
+                    *u8_dst = b;
+                    total_u64 += u64::from(b);
                 }
             }
+        }
+        total = total_u64 as f64;
+        if total_u64 <= (u32::MAX / 2) as u64 {
+            fast_u8 = true;
+        } else {
+            ensure_len(&mut scratch.w, n);
+            for (dst, &b) in scratch.w[..n].iter_mut().zip(scratch.w_u8[..n].iter()) {
+                *dst = f64::from(b);
+            }
+            w_f64_ready = true;
         }
     } else {
+        ensure_len(&mut scratch.w, n);
         let w_out = &mut scratch.w[..n];
         match &sv.person {
             IntSlice::I64(p) => {
@@ -5575,6 +6761,7 @@ fn survival_metrics_core<C: CountVal>(
                 }
             }
         }
+        w_f64_ready = true;
     }
     if not_gt(total, 0.0) {
         out_codes.fill(1);
@@ -5582,10 +6769,32 @@ fn survival_metrics_core<C: CountVal>(
     }
 
     ensure_len(&mut scratch.events_cnt, sv.size);
-    scratch.events_cnt[..sv.size].fill(0.0);
     ensure_len(&mut scratch.total_cnt, sv.size);
-    scratch.total_cnt[..sv.size].fill(0.0);
-    {
+    if fast_u8 {
+        if scratch.ev_cnt_u32.len() < sv.size {
+            scratch.ev_cnt_u32.resize(sv.size, 0);
+        }
+        scratch.ev_cnt_u32[..sv.size].fill(0);
+        if scratch.tot_cnt_u32.len() < sv.size {
+            scratch.tot_cnt_u32.resize(sv.size, 0);
+        }
+        scratch.tot_cnt_u32[..sv.size].fill(0);
+        let wu8 = &scratch.w_u8[..n];
+        let ev_u32 = &mut scratch.ev_cnt_u32[..sv.size];
+        for (&ed, &ei) in sv.event_day.iter().zip(sv.event_idx.iter()) {
+            ev_u32[ed as usize] += u32::from(wu8[ei as usize]);
+        }
+        let tot_u32 = &mut scratch.tot_cnt_u32[..sv.size];
+        for (&d, &wb) in sv.day[..n].iter().zip(wu8.iter()) {
+            tot_u32[d as usize] += u32::from(wb);
+        }
+        for d in 0..sv.size {
+            scratch.events_cnt[d] = f64::from(ev_u32[d]);
+            scratch.total_cnt[d] = f64::from(tot_u32[d]);
+        }
+    } else {
+        scratch.events_cnt[..sv.size].fill(0.0);
+        scratch.total_cnt[..sv.size].fill(0.0);
         let w_s = &scratch.w[..n];
         let ev_cnt = &mut scratch.events_cnt[..sv.size];
         for (&ed, &ei) in sv.event_day.iter().zip(sv.event_idx.iter()) {
@@ -5606,6 +6815,8 @@ fn survival_metrics_core<C: CountVal>(
     ensure_len(&mut scratch.censoring, sv.size);
     ensure_len(&mut scratch.inv_censoring, sv.size);
     ensure_len(&mut scratch.inv_censoring_sq, sv.size);
+    ensure_len(&mut scratch.inv_c_p1, sv.size + 1);
+    scratch.inv_c_p1[0] = 0.0;
     scratch.censoring[0] = 1.0;
     let mut surv_p = 1.0_f64;
     let mut cen_p = 1.0_f64;
@@ -5616,13 +6827,10 @@ fn survival_metrics_core<C: CountVal>(
         surv_p *= 1.0 - haz;
         scratch.survival[d] = surv_p;
         let c = scratch.censoring[d];
-        if c > 0.0 {
-            scratch.inv_censoring[d] = 1.0 / c;
-            scratch.inv_censoring_sq[d] = 1.0 / (c * c);
-        } else {
-            scratch.inv_censoring[d] = 0.0;
-            scratch.inv_censoring_sq[d] = 0.0;
-        }
+        let inv_c = if c > 0.0 { 1.0 / c } else { 0.0 };
+        scratch.inv_censoring[d] = inv_c;
+        scratch.inv_c_p1[d + 1] = inv_c;
+        scratch.inv_censoring_sq[d] = if c > 0.0 { 1.0 / (c * c) } else { 0.0 };
         if d + 1 < sv.size {
             let free = ar - ev;
             let chaz = if free > 0.0 {
@@ -5635,268 +6843,387 @@ fn survival_metrics_core<C: CountVal>(
         }
     }
 
-    // Table lookup over `sv.size` (~1k days) avoids `n` (~100k) scalar `divsd` per replicate.
-    ensure_len(&mut scratch.inverse, n);
-    {
-        let inv_c = &scratch.inv_censoring[..sv.size];
-        let inv_out = &mut scratch.inverse[..n];
-        for (&d, dst) in sv.day[..n].iter().zip(inv_out.iter_mut()) {
-            *dst = inv_c[d as usize];
+    // Concordance: early-exit check whether all sampled rows share one finite `last_risk`.
+    let mut has_first_r = false;
+    let mut first_r = 0.0_f64;
+    let mut all_same_r = true;
+    if fast_u8 {
+        for (&wb, &r) in scratch.w_u8[..n].iter().zip(sv.last_risk[..n].iter()) {
+            if wb != 0 && !r.is_nan() {
+                if !has_first_r {
+                    first_r = r;
+                    has_first_r = true;
+                } else if r != first_r {
+                    all_same_r = false;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (&wi, &r) in scratch.w[..n].iter().zip(sv.last_risk[..n].iter()) {
+            if wi > 0.0 && !r.is_nan() {
+                if !has_first_r {
+                    first_r = r;
+                    has_first_r = true;
+                } else if r != first_r {
+                    all_same_r = false;
+                    break;
+                }
+            }
         }
     }
+    let same_last_risk = has_first_r && all_same_r;
 
-    // Concordance
-    let mut min_r = f64::INFINITY;
-    let mut max_r = f64::NEG_INFINITY;
-    for (&wi, &r) in scratch.w[..n].iter().zip(sv.last_risk[..n].iter()) {
-        if wi > 0.0 {
-            if r < min_r {
-                min_r = r;
-            }
-            if r > max_r {
-                max_r = r;
-            }
-        }
-    }
     let ne = sv.conc_events.len();
-    let mut we_sum = 0.0_f64;
-    {
+    let we_positive = if fast_u8 {
+        let wu8 = &scratch.w_u8[..n];
+        sv.conc_events.iter().any(|&ei| wu8[ei as usize] != 0)
+    } else {
         let w_s = &scratch.w[..n];
+        let mut we_sum = 0.0_f64;
         for &ei in sv.conc_events.iter() {
             we_sum += w_s[ei as usize];
         }
-    }
+        we_sum > 0.0
+    };
     let mut c_why = 0_u8;
-    if min_r == max_r {
+    if same_last_risk {
         c_why = 14;
-    } else if not_gt(we_sum, 0.0) {
+    } else if !we_positive {
         c_why = 15;
+    } else if fast_u8 {
+        if scratch.lower_2x_u32.len() < ne {
+            scratch.lower_2x_u32.resize(ne, 0);
+        }
+        scratch.lower_2x_u32[..ne].fill(0);
+        let lower_2x = &mut scratch.lower_2x_u32[..ne];
+        if scratch.cum_u32.len() < sv.max_later + 1 {
+            scratch.cum_u32.resize(sv.max_later + 1, 0);
+        }
+        scratch.cum_u32[0] = 0;
+        let w_u8 = &scratch.w_u8[..n];
+        let cum = &mut scratch.cum_u32[..sv.max_later + 1];
+        for lv in &sv.level_views {
+            let ml = lv.later.len();
+            let mut r_cum = 0_u32;
+            match &lv.later {
+                IntSlice::I32(lat) => {
+                    for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
+                        r_cum += u32::from(w_u8[row as usize]);
+                        *dst = r_cum;
+                    }
+                }
+                IntSlice::I64(lat) => {
+                    for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
+                        r_cum += u32::from(w_u8[row as usize]);
+                        *dst = r_cum;
+                    }
+                }
+            }
+            let na = lv.t_st.len();
+            match (&lv.t_st, &lv.t_en, &lv.b_st, &lv.active) {
+                (
+                    IntSlice::I32(t_st),
+                    Some(IntSlice::I32(t_en)),
+                    Some(IntSlice::I32(b_st)),
+                    Some(IntSlice::I32(act)),
+                ) => {
+                    for (((&ts, &te), &bs), &a) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(b_st[..na].iter())
+                        .zip(act[..na].iter())
+                    {
+                        let cb = cum[bs as usize];
+                        lower_2x[a as usize] += (cum[ts as usize] - cb) + (cum[te as usize] - cb);
+                    }
+                }
+                (
+                    IntSlice::I32(t_st),
+                    None,
+                    Some(IntSlice::I32(b_st)),
+                    Some(IntSlice::I32(act)),
+                ) => {
+                    for ((&ts, &bs), &a) in t_st[..na]
+                        .iter()
+                        .zip(b_st[..na].iter())
+                        .zip(act[..na].iter())
+                    {
+                        lower_2x[a as usize] += (cum[ts as usize] - cum[bs as usize]) << 1;
+                    }
+                }
+                (
+                    IntSlice::I32(t_st),
+                    Some(IntSlice::I32(t_en)),
+                    None,
+                    Some(IntSlice::I32(act)),
+                ) => {
+                    for ((&ts, &te), &a) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(act[..na].iter())
+                    {
+                        lower_2x[a as usize] += cum[ts as usize] + cum[te as usize];
+                    }
+                }
+                (IntSlice::I32(t_st), None, None, Some(IntSlice::I32(act))) => {
+                    for (&ts, &a) in t_st[..na].iter().zip(act[..na].iter()) {
+                        lower_2x[a as usize] += cum[ts as usize] << 1;
+                    }
+                }
+                (
+                    IntSlice::I32(t_st),
+                    Some(IntSlice::I32(t_en)),
+                    Some(IntSlice::I32(b_st)),
+                    None,
+                ) => {
+                    for (((&ts, &te), &bs), dst) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(b_st[..na].iter())
+                        .zip(lower_2x[..na].iter_mut())
+                    {
+                        let cb = cum[bs as usize];
+                        *dst += (cum[ts as usize] - cb) + (cum[te as usize] - cb);
+                    }
+                }
+                (IntSlice::I32(t_st), None, Some(IntSlice::I32(b_st)), None) => {
+                    for ((&ts, &bs), dst) in t_st[..na]
+                        .iter()
+                        .zip(b_st[..na].iter())
+                        .zip(lower_2x[..na].iter_mut())
+                    {
+                        *dst += (cum[ts as usize] - cum[bs as usize]) << 1;
+                    }
+                }
+                (IntSlice::I32(t_st), Some(IntSlice::I32(t_en)), None, None) => {
+                    for ((&ts, &te), dst) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(lower_2x[..na].iter_mut())
+                    {
+                        *dst += cum[ts as usize] + cum[te as usize];
+                    }
+                }
+                (IntSlice::I32(t_st), None, None, None) => {
+                    for (&ts, dst) in t_st[..na].iter().zip(lower_2x[..na].iter_mut()) {
+                        *dst += cum[ts as usize] << 1;
+                    }
+                }
+                _ => {
+                    for j in 0..na {
+                        let ts = cum[lv.t_st.get_usize(j)];
+                        let mut val2 = match &lv.t_en {
+                            Some(t_en) => ts + cum[t_en.get_usize(j)],
+                            None => ts << 1,
+                        };
+                        if let Some(b_st) = &lv.b_st {
+                            val2 -= cum[b_st.get_usize(j)] << 1;
+                        }
+                        let dst = match &lv.active {
+                            Some(act) => act.get_usize(j),
+                            None => j,
+                        };
+                        lower_2x[dst] += val2;
+                    }
+                }
+            }
+        }
+        if scratch.by_key_u32.len() < sv.conc_n_keys {
+            scratch.by_key_u32.resize(sv.conc_n_keys, 0);
+        }
+        scratch.by_key_u32[..sv.conc_n_keys].fill(0);
+        {
+            let bk = &mut scratch.by_key_u32[..sv.conc_n_keys];
+            match &sv.conc_key {
+                IntSlice::I32(keys) => {
+                    for (&key, &wb) in keys[..n].iter().zip(w_u8.iter()) {
+                        bk[key as usize] += u32::from(wb);
+                    }
+                }
+                IntSlice::I64(keys) => {
+                    for (&key, &wb) in keys[..n].iter().zip(w_u8.iter()) {
+                        bk[key as usize] += u32::from(wb);
+                    }
+                }
+            }
+        }
+        if scratch.later_key_u32.len() < sv.conc_n_keys {
+            scratch.later_key_u32.resize(sv.conc_n_keys, 0);
+        }
+        let mut r_lat = 0_u32;
+        for k in (0..sv.conc_n_keys).rev() {
+            scratch.later_key_u32[k] = r_lat;
+            r_lat += scratch.by_key_u32[k];
+        }
+        let mut num_h2 = 0_u64;
+        let mut den_h = 0_u64;
+        let mut num_u2 = 0.0_f64;
+        let mut den_u = 0.0_f64;
+        let inv_c2 = &scratch.inv_censoring_sq[..sv.size];
+        let lower_s = &scratch.lower_2x_u32[..ne];
+        let later_s = &scratch.later_key_u32[..sv.conc_n_keys];
+        let day_s = &sv.day[..n];
+        macro_rules! finish_conc_u8 {
+            ($ek:expr) => {
+                for (((&ei_i64, &ek), &lo2), _) in sv.conc_events[..ne]
+                    .iter()
+                    .zip($ek[..ne].iter())
+                    .zip(lower_s.iter())
+                    .zip(0..ne)
+                {
+                    let ei = ei_i64 as usize;
+                    let wb = u64::from(w_u8[ei]);
+                    if wb != 0 {
+                        let lat = u64::from(later_s[ek as usize]);
+                        let lo_u = u64::from(lo2);
+                        num_h2 += wb * lo_u;
+                        den_h += wb * lat;
+                        let v = (wb as f64) * inv_c2[day_s[ei] as usize];
+                        num_u2 += v * (lo_u as f64);
+                        den_u += v * (lat as f64);
+                    }
+                }
+            };
+        }
+        match &sv.conc_event_key {
+            IntSlice::I32(ek) => finish_conc_u8!(ek),
+            IntSlice::I64(ek) => finish_conc_u8!(ek),
+        }
+        if den_h == 0 {
+            c_why = 16;
+        } else {
+            out_values[0] = (0.5 * (num_h2 as f64)) / (den_h as f64);
+            out_values[1] = (0.5 * num_u2) / den_u;
+        }
     } else {
         ensure_len(&mut scratch.lower, ne);
         scratch.lower[..ne].fill(0.0);
         let lower = &mut scratch.lower[..ne];
-        if C::IS_U8 && total <= f64::from(u32::MAX) {
-            if scratch.cum_u32.len() < sv.max_later + 1 {
-                scratch.cum_u32.resize(sv.max_later + 1, 0);
-            }
-            scratch.cum_u32[0] = 0;
-            let w_u8 = &scratch.w_u8[..n];
-            let cum = &mut scratch.cum_u32[..sv.max_later + 1];
-            for lv in &sv.level_views {
-                let ml = lv.later.len();
-                let mut r_cum = 0_u32;
-                match &lv.later {
-                    IntSlice::I32(lat) => {
-                        for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
-                            r_cum += u32::from(w_u8[row as usize]);
-                            *dst = r_cum;
-                        }
-                    }
-                    IntSlice::I64(lat) => {
-                        for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
-                            r_cum += u32::from(w_u8[row as usize]);
-                            *dst = r_cum;
-                        }
+        ensure_len(&mut scratch.cumulative, sv.max_later + 1);
+        scratch.cumulative[0] = 0.0;
+        let w_s = &scratch.w[..n];
+        let cum = &mut scratch.cumulative[..sv.max_later + 1];
+        for lv in &sv.level_views {
+            let ml = lv.later.len();
+            let mut r_cum = 0.0_f64;
+            match &lv.later {
+                IntSlice::I32(lat) => {
+                    for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
+                        r_cum += w_s[row as usize];
+                        *dst = r_cum;
                     }
                 }
-                let na = lv.t_st.len();
-                match (&lv.t_st, &lv.t_en, &lv.b_st, &lv.active) {
-                    (
-                        IntSlice::I32(t_st),
-                        Some(IntSlice::I32(t_en)),
-                        Some(IntSlice::I32(b_st)),
-                        Some(IntSlice::I32(act)),
-                    ) => {
-                        for j in 0..na {
-                            let val = 0.5
-                                * (f64::from(cum[t_st[j] as usize])
-                                    + f64::from(cum[t_en[j] as usize]))
-                                - f64::from(cum[b_st[j] as usize]);
-                            lower[act[j] as usize] += val;
-                        }
-                    }
-                    (
-                        IntSlice::I32(t_st),
-                        None,
-                        Some(IntSlice::I32(b_st)),
-                        Some(IntSlice::I32(act)),
-                    ) => {
-                        for j in 0..na {
-                            lower[act[j] as usize] += f64::from(
-                                cum[t_st[j] as usize] - cum[b_st[j] as usize],
-                            );
-                        }
-                    }
-                    (
-                        IntSlice::I32(t_st),
-                        Some(IntSlice::I32(t_en)),
-                        None,
-                        Some(IntSlice::I32(act)),
-                    ) => {
-                        for j in 0..na {
-                            lower[act[j] as usize] += 0.5
-                                * (f64::from(cum[t_st[j] as usize])
-                                    + f64::from(cum[t_en[j] as usize]));
-                        }
-                    }
-                    (IntSlice::I32(t_st), None, None, Some(IntSlice::I32(act))) => {
-                        for j in 0..na {
-                            lower[act[j] as usize] += f64::from(cum[t_st[j] as usize]);
-                        }
-                    }
-                    (
-                        IntSlice::I32(t_st),
-                        Some(IntSlice::I32(t_en)),
-                        Some(IntSlice::I32(b_st)),
-                        None,
-                    ) => {
-                        for j in 0..na {
-                            lower[j] += 0.5
-                                * (f64::from(cum[t_st[j] as usize])
-                                    + f64::from(cum[t_en[j] as usize]))
-                                - f64::from(cum[b_st[j] as usize]);
-                        }
-                    }
-                    (IntSlice::I32(t_st), None, Some(IntSlice::I32(b_st)), None) => {
-                        for j in 0..na {
-                            lower[j] +=
-                                f64::from(cum[t_st[j] as usize] - cum[b_st[j] as usize]);
-                        }
-                    }
-                    (IntSlice::I32(t_st), Some(IntSlice::I32(t_en)), None, None) => {
-                        for j in 0..na {
-                            lower[j] += 0.5
-                                * (f64::from(cum[t_st[j] as usize])
-                                    + f64::from(cum[t_en[j] as usize]));
-                        }
-                    }
-                    (IntSlice::I32(t_st), None, None, None) => {
-                        for j in 0..na {
-                            lower[j] += f64::from(cum[t_st[j] as usize]);
-                        }
-                    }
-                    _ => {
-                        for j in 0..na {
-                            let mut val = f64::from(cum[lv.t_st.get_usize(j)]);
-                            if let Some(t_en) = &lv.t_en {
-                                val = 0.5 * (val + f64::from(cum[t_en.get_usize(j)]));
-                            }
-                            if let Some(b_st) = &lv.b_st {
-                                val -= f64::from(cum[b_st.get_usize(j)]);
-                            }
-                            let dst = match &lv.active {
-                                Some(act) => act.get_usize(j),
-                                None => j,
-                            };
-                            lower[dst] += val;
-                        }
+                IntSlice::I64(lat) => {
+                    for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
+                        r_cum += w_s[row as usize];
+                        *dst = r_cum;
                     }
                 }
             }
-        } else {
-            ensure_len(&mut scratch.cumulative, sv.max_later + 1);
-            scratch.cumulative[0] = 0.0;
-            let w_s = &scratch.w[..n];
-            let cum = &mut scratch.cumulative[..sv.max_later + 1];
-            for lv in &sv.level_views {
-                let ml = lv.later.len();
-                let mut r_cum = 0.0_f64;
-                match &lv.later {
-                    IntSlice::I32(lat) => {
-                        for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
-                            r_cum += w_s[row as usize];
-                            *dst = r_cum;
-                        }
-                    }
-                    IntSlice::I64(lat) => {
-                        for (&row, dst) in lat[..ml].iter().zip(cum[1..=ml].iter_mut()) {
-                            r_cum += w_s[row as usize];
-                            *dst = r_cum;
-                        }
+            let na = lv.t_st.len();
+            match (&lv.t_st, &lv.t_en, &lv.b_st, &lv.active) {
+                (
+                    IntSlice::I32(t_st),
+                    Some(IntSlice::I32(t_en)),
+                    Some(IntSlice::I32(b_st)),
+                    Some(IntSlice::I32(act)),
+                ) => {
+                    for (((&ts, &te), &bs), &a) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(b_st[..na].iter())
+                        .zip(act[..na].iter())
+                    {
+                        lower[a as usize] +=
+                            0.5 * (cum[ts as usize] + cum[te as usize]) - cum[bs as usize];
                     }
                 }
-                let na = lv.t_st.len();
-                match (&lv.t_st, &lv.t_en, &lv.b_st, &lv.active) {
-                    (
-                        IntSlice::I32(t_st),
-                        Some(IntSlice::I32(t_en)),
-                        Some(IntSlice::I32(b_st)),
-                        Some(IntSlice::I32(act)),
-                    ) => {
-                        for j in 0..na {
-                            let val = 0.5 * (cum[t_st[j] as usize] + cum[t_en[j] as usize])
-                                - cum[b_st[j] as usize];
-                            lower[act[j] as usize] += val;
-                        }
+                (
+                    IntSlice::I32(t_st),
+                    None,
+                    Some(IntSlice::I32(b_st)),
+                    Some(IntSlice::I32(act)),
+                ) => {
+                    for ((&ts, &bs), &a) in t_st[..na]
+                        .iter()
+                        .zip(b_st[..na].iter())
+                        .zip(act[..na].iter())
+                    {
+                        lower[a as usize] += cum[ts as usize] - cum[bs as usize];
                     }
-                    (
-                        IntSlice::I32(t_st),
-                        None,
-                        Some(IntSlice::I32(b_st)),
-                        Some(IntSlice::I32(act)),
-                    ) => {
-                        for j in 0..na {
-                            lower[act[j] as usize] +=
-                                cum[t_st[j] as usize] - cum[b_st[j] as usize];
-                        }
+                }
+                (
+                    IntSlice::I32(t_st),
+                    Some(IntSlice::I32(t_en)),
+                    None,
+                    Some(IntSlice::I32(act)),
+                ) => {
+                    for ((&ts, &te), &a) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(act[..na].iter())
+                    {
+                        lower[a as usize] += 0.5 * (cum[ts as usize] + cum[te as usize]);
                     }
-                    (
-                        IntSlice::I32(t_st),
-                        Some(IntSlice::I32(t_en)),
-                        None,
-                        Some(IntSlice::I32(act)),
-                    ) => {
-                        for j in 0..na {
-                            lower[act[j] as usize] +=
-                                0.5 * (cum[t_st[j] as usize] + cum[t_en[j] as usize]);
-                        }
+                }
+                (IntSlice::I32(t_st), None, None, Some(IntSlice::I32(act))) => {
+                    for (&ts, &a) in t_st[..na].iter().zip(act[..na].iter()) {
+                        lower[a as usize] += cum[ts as usize];
                     }
-                    (IntSlice::I32(t_st), None, None, Some(IntSlice::I32(act))) => {
-                        for j in 0..na {
-                            lower[act[j] as usize] += cum[t_st[j] as usize];
-                        }
+                }
+                (
+                    IntSlice::I32(t_st),
+                    Some(IntSlice::I32(t_en)),
+                    Some(IntSlice::I32(b_st)),
+                    None,
+                ) => {
+                    for (((&ts, &te), &bs), dst) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(b_st[..na].iter())
+                        .zip(lower[..na].iter_mut())
+                    {
+                        *dst += 0.5 * (cum[ts as usize] + cum[te as usize]) - cum[bs as usize];
                     }
-                    (
-                        IntSlice::I32(t_st),
-                        Some(IntSlice::I32(t_en)),
-                        Some(IntSlice::I32(b_st)),
-                        None,
-                    ) => {
-                        for j in 0..na {
-                            lower[j] += 0.5 * (cum[t_st[j] as usize] + cum[t_en[j] as usize])
-                                - cum[b_st[j] as usize];
-                        }
+                }
+                (IntSlice::I32(t_st), None, Some(IntSlice::I32(b_st)), None) => {
+                    for ((&ts, &bs), dst) in t_st[..na]
+                        .iter()
+                        .zip(b_st[..na].iter())
+                        .zip(lower[..na].iter_mut())
+                    {
+                        *dst += cum[ts as usize] - cum[bs as usize];
                     }
-                    (IntSlice::I32(t_st), None, Some(IntSlice::I32(b_st)), None) => {
-                        for j in 0..na {
-                            lower[j] += cum[t_st[j] as usize] - cum[b_st[j] as usize];
-                        }
+                }
+                (IntSlice::I32(t_st), Some(IntSlice::I32(t_en)), None, None) => {
+                    for ((&ts, &te), dst) in t_st[..na]
+                        .iter()
+                        .zip(t_en[..na].iter())
+                        .zip(lower[..na].iter_mut())
+                    {
+                        *dst += 0.5 * (cum[ts as usize] + cum[te as usize]);
                     }
-                    (IntSlice::I32(t_st), Some(IntSlice::I32(t_en)), None, None) => {
-                        for j in 0..na {
-                            lower[j] += 0.5 * (cum[t_st[j] as usize] + cum[t_en[j] as usize]);
-                        }
+                }
+                (IntSlice::I32(t_st), None, None, None) => {
+                    for (&ts, dst) in t_st[..na].iter().zip(lower[..na].iter_mut()) {
+                        *dst += cum[ts as usize];
                     }
-                    (IntSlice::I32(t_st), None, None, None) => {
-                        for j in 0..na {
-                            lower[j] += cum[t_st[j] as usize];
+                }
+                _ => {
+                    for j in 0..na {
+                        let mut val = cum[lv.t_st.get_usize(j)];
+                        if let Some(t_en) = &lv.t_en {
+                            val = 0.5 * (val + cum[t_en.get_usize(j)]);
                         }
-                    }
-                    _ => {
-                        for j in 0..na {
-                            let mut val = cum[lv.t_st.get_usize(j)];
-                            if let Some(t_en) = &lv.t_en {
-                                val = 0.5 * (val + cum[t_en.get_usize(j)]);
-                            }
-                            if let Some(b_st) = &lv.b_st {
-                                val -= cum[b_st.get_usize(j)];
-                            }
-                            let dst = match &lv.active {
-                                Some(act) => act.get_usize(j),
-                                None => j,
-                            };
-                            lower[dst] += val;
+                        if let Some(b_st) = &lv.b_st {
+                            val -= cum[b_st.get_usize(j)];
                         }
+                        let dst = match &lv.active {
+                            Some(act) => act.get_usize(j),
+                            None => j,
+                        };
+                        lower[dst] += val;
                     }
                 }
             }
@@ -5955,18 +7282,8 @@ fn survival_metrics_core<C: CountVal>(
         out_codes[1] = c_why;
     }
 
-    // Integrated Brier
+    // Integrated Brier (reads L1-cached `inv_censoring[event_day]` directly — no `inverse[N]`!).
     let n_ev = sv.event_idx.len();
-    ensure_len(&mut scratch.u_events, n_ev);
-    {
-        let w_s = &scratch.w[..n];
-        let inv_s = &scratch.inverse[..n];
-        let u_out = &mut scratch.u_events[..n_ev];
-        for (&ei, dst) in sv.event_idx.iter().zip(u_out.iter_mut()) {
-            let e = ei as usize;
-            *dst = w_s[e] * inv_s[e];
-        }
-    }
     if sv.grid.is_empty() {
         out_codes[2] = 17;
     } else if sv.grid.len() < 2 {
@@ -5985,57 +7302,72 @@ fn survival_metrics_core<C: CountVal>(
         if let Some(ug) = unfollowed {
             out_codes[2] = 19;
             missing_day = ug;
-        } else if let Some(cap) = ibs_defer {
-            let ng = sv.grid.len();
-            cap.valid = true;
-            cap.is_u8 = C::IS_U8;
-            cap.total = total;
-            cap.c_grid.clear();
-            cap.c_grid.reserve(ng);
-            for &g_day in sv.grid {
-                cap.c_grid.push(scratch.censoring[g_day as usize]);
-            }
-            ensure_len(&mut cap.u_events, n_ev);
-            cap.u_events[..n_ev].copy_from_slice(&scratch.u_events[..n_ev]);
-            if C::IS_U8 {
-                if cap.w_u8.len() < n {
-                    cap.w_u8.resize(n, 0);
-                }
-                cap.w_u8[..n].copy_from_slice(&scratch.w_u8[..n]);
-            } else {
-                ensure_len(&mut cap.w_f64, n);
-                cap.w_f64[..n].copy_from_slice(&scratch.w[..n]);
-            }
         } else {
-            let ng = sv.grid.len();
-            scratch.scores.clear();
-            scratch.scores.reserve(ng);
-            let u_ev = &scratch.u_events[..n_ev];
-            let w_s = &scratch.w[..n];
-            for gi in 0..ng {
-                let row_gc = &sv.gc_slice[gi * sv.ne_grid..(gi + 1) * sv.ne_grid];
-                let sum_c = dot_f64_simd(row_gc, u_ev);
-                let row_gctrl = &sv.gctrl_slice[gi * n..(gi + 1) * n];
-                let sum_ctrl = dot_f64_simd(row_gctrl, w_s);
-                let c_g = scratch.censoring[sv.grid[gi] as usize];
-                scratch.scores.push((sum_c + sum_ctrl / c_g) / total);
+            ensure_len(&mut scratch.u_events, n_ev);
+            {
+                let inv_c = &scratch.inv_censoring[..sv.size];
+                let u_out = &mut scratch.u_events[..n_ev];
+                if fast_u8 {
+                    let wu8 = &scratch.w_u8[..n];
+                    for ((&ei, &ed), dst) in sv
+                        .event_idx
+                        .iter()
+                        .zip(sv.event_day.iter())
+                        .zip(u_out.iter_mut())
+                    {
+                        *dst = f64::from(wu8[ei as usize]) * inv_c[ed as usize];
+                    }
+                } else {
+                    let w_s = &scratch.w[..n];
+                    for ((&ei, &ed), dst) in sv
+                        .event_idx
+                        .iter()
+                        .zip(sv.event_day.iter())
+                        .zip(u_out.iter_mut())
+                    {
+                        *dst = w_s[ei as usize] * inv_c[ed as usize];
+                    }
+                }
             }
-            let mut area = 0.0_f64;
-            for gi in 0..(ng - 1) {
-                area += 0.5
-                    * (scratch.scores[gi + 1] + scratch.scores[gi])
-                    * ((sv.grid[gi + 1] - sv.grid[gi]) as f64);
+            if let Some(cap) = ibs_defer.as_deref_mut() {
+                let ng = sv.grid.len();
+                cap.ibs_valid = true;
+                cap.c_grid.clear();
+                cap.c_grid.reserve(ng);
+                for &g_day in sv.grid {
+                    cap.c_grid.push(scratch.censoring[g_day as usize]);
+                }
+                std::mem::swap(&mut scratch.u_events, &mut cap.u_events);
+            } else {
+                let ng = sv.grid.len();
+                scratch.scores.clear();
+                scratch.scores.reserve(ng);
+                let u_ev = &scratch.u_events[..n_ev];
+                for gi in 0..ng {
+                    let row_gc = &sv.gc_slice[gi * sv.ne_grid..(gi + 1) * sv.ne_grid];
+                    let sum_c = dot_f64_simd(row_gc, u_ev);
+                    let row_gctrl = &sv.gctrl_slice[gi * n..(gi + 1) * n];
+                    let sum_ctrl = if fast_u8 {
+                        dot_f64_u8_simd(row_gctrl, &scratch.w_u8[..n])
+                    } else {
+                        dot_f64_simd(row_gctrl, &scratch.w[..n])
+                    };
+                    let c_g = scratch.censoring[sv.grid[gi] as usize];
+                    scratch.scores.push((sum_c + sum_ctrl / c_g) / total);
+                }
+                let mut area = 0.0_f64;
+                for gi in 0..(ng - 1) {
+                    area += 0.5
+                        * (scratch.scores[gi + 1] + scratch.scores[gi])
+                        * ((sv.grid[gi + 1] - sv.grid[gi]) as f64);
+                }
+                out_values[2] = area / ((sv.grid[ng - 1] - sv.grid[0]) as f64);
             }
-            out_values[2] = area / ((sv.grid[ng - 1] - sv.grid[0]) as f64);
         }
     }
 
     // Per-horizon metrics
-    if sv.smoothed {
-        ensure_len(&mut scratch.factor, n);
-    }
-    ensure_len(&mut scratch.weight, n);
-    ensure_len(&mut scratch.auc_signed, n);
+    let defer_expected = ibs_defer.is_some();
     for k in 0..n_h {
         let (h_i, has_ties, extreme, start_i, start_sa, start_sb) = sv.h_scalars[k];
         let h = h_i as usize;
@@ -6055,6 +7387,423 @@ fn survival_metrics_core<C: CountVal>(
         }
         let hv = &sv.h_arr_views[k];
         let inv_c_h = scratch.inv_censoring[h];
+        let f_km = 1.0 - scratch.survival[h];
+        if let Some(cap) = ibs_defer.as_deref_mut() {
+            cap.f_km[k] = f_km;
+        }
+
+        if fast_u8 {
+            if let Some(pc) = precomps.get(k).and_then(|o| o.as_ref()) {
+                // Fast L2/L3-resident path: zero `factor`, `weight`, `auc_signed`, `inverse`,
+                // `k_weights`, or control compaction arrays.
+                let wu8 = &scratch.w_u8[..n];
+                let inv_c = &scratch.inv_censoring[..sv.size];
+                let inv_c_p1 = &scratch.inv_c_p1[..sv.size + 1];
+
+                // 1. Branchless packed horizon AUC (skips censored rows; L2 `w_u8` + L1 `inv_c_p1`).
+                let mut cases = 0.0_f64;
+                let mut below_u64 = 0_u64;
+                let mut auc_num = 0.0_f64;
+                let mut occupied = 0usize;
+                let packed = &pc.auc_packed;
+                let np = packed.len();
+                if !has_ties {
+                    for (i, &p) in packed.iter().enumerate() {
+                        #[cfg(target_arch = "x86_64")]
+                        if i + 24 < np {
+                            let pf_row = (packed[i + 24] as u32) as usize;
+                            if pf_row < n {
+                                unsafe {
+                                    std::arch::x86_64::_mm_prefetch(
+                                        wu8.as_ptr().add(pf_row) as *const i8,
+                                        std::arch::x86_64::_MM_HINT_T0,
+                                    );
+                                }
+                            }
+                        }
+                        let row = (p as u32) as usize;
+                        let tag = (p >> 32) as usize;
+                        let wb = u32::from(wu8[row]);
+                        let is_ctrl = u32::from(tag == 0);
+                        let ng = wb & is_ctrl.wrapping_neg();
+                        let pg = f64::from(wb) * inv_c_p1[tag];
+                        occupied += usize::from(ng != 0 || pg > 0.0);
+                        cases += pg;
+                        auc_num += pg * (below_u64 as f64);
+                        below_u64 += u64::from(ng);
+                    }
+                } else {
+                    let mut s0 = 0usize;
+                    for &end_u32 in &pc.auc_group_ends {
+                        let s1 = end_u32 as usize;
+                        let mut pg = 0.0_f64;
+                        let mut ng_u64 = 0_u64;
+                        for &p in &packed[s0..s1] {
+                            let row = (p as u32) as usize;
+                            let tag = (p >> 32) as usize;
+                            let wb = u32::from(wu8[row]);
+                            let is_ctrl = u32::from(tag == 0);
+                            ng_u64 += u64::from(wb & is_ctrl.wrapping_neg());
+                            pg += f64::from(wb) * inv_c_p1[tag];
+                        }
+                        occupied += usize::from(ng_u64 != 0 || pg > 0.0);
+                        cases += pg;
+                        auc_num += pg * ((below_u64 as f64) + 0.5 * (ng_u64 as f64));
+                        below_u64 += ng_u64;
+                        s0 = s1;
+                    }
+                }
+                let controls = below_u64 as f64;
+                let one_class = if not_gt(cases, 0.0) {
+                    2_u8
+                } else if not_gt(controls, 0.0) {
+                    3_u8
+                } else {
+                    0_u8
+                };
+                let constant = occupied < 2;
+                if one_class != 0 {
+                    out_codes[base] = one_class;
+                } else if constant {
+                    out_codes[base] = 4;
+                } else {
+                    out_values[base] = auc_num / (cases * controls);
+                }
+
+                // 2. Brier + cloglog calibration fused over case_rows and control_rows.
+                let n_c_rows = hv.case_rows.len();
+                let n_n_rows = hv.control_rows.len();
+                let brier_num = if one_class != 0 || extreme > 0 {
+                    if one_class != 0 {
+                        out_codes[base + 4] = 8;
+                        out_codes[base + 5] = 8;
+                    } else {
+                        let ec = if extreme == hv.known_rows.len() { 10 } else { 9 };
+                        out_codes[base + 4] = ec;
+                        out_codes[base + 5] = ec;
+                    }
+                    let mut bc = 0.0_f64;
+                    let c_day = &pc.case_day[..n_c_rows];
+                    let c_r2 = &pc.case_omr2[..n_c_rows];
+                    match &hv.case_rows {
+                        IntSlice::I32(rows) => {
+                            for ((&r_id, &d), &r2) in
+                                rows[..n_c_rows].iter().zip(c_day.iter()).zip(c_r2.iter())
+                            {
+                                let wb = wu8[r_id as usize];
+                                if wb != 0 {
+                                    bc += f64::from(wb) * inv_c[d as usize] * r2;
+                                }
+                            }
+                        }
+                        IntSlice::I64(rows) => {
+                            for ((&r_id, &d), &r2) in
+                                rows[..n_c_rows].iter().zip(c_day.iter()).zip(c_r2.iter())
+                            {
+                                let wb = wu8[r_id as usize];
+                                if wb != 0 {
+                                    bc += f64::from(wb) * inv_c[d as usize] * r2;
+                                }
+                            }
+                        }
+                    }
+                    let mut bn = 0.0_f64;
+                    if inv_c_h > 0.0 {
+                        let n_r2 = &pc.ctrl_r2[..n_n_rows];
+                        match &hv.control_rows {
+                            IntSlice::I32(rows) => {
+                                for (&r_id, &r2) in rows[..n_n_rows].iter().zip(n_r2.iter()) {
+                                    let wb = wu8[r_id as usize];
+                                    if wb != 0 {
+                                        bn += f64::from(wb) * r2;
+                                    }
+                                }
+                            }
+                            IntSlice::I64(rows) => {
+                                for (&r_id, &r2) in rows[..n_n_rows].iter().zip(n_r2.iter()) {
+                                    let wb = wu8[r_id as usize];
+                                    if wb != 0 {
+                                        bn += f64::from(wb) * r2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bc + inv_c_h * bn
+                } else {
+                    let use_cached_rows = hv.n_c == n_c_rows
+                        && hv.n_n == n_n_rows
+                        && hv.rows_ic.len() >= 3 * hv.n_c
+                        && hv.rows_in.len() >= 3 * hv.n_n
+                        && hv.rows_sc.len() >= 6 * hv.n_c
+                        && hv.rows_sn.len() >= 6 * hv.n_n;
+
+                    ensure_len(&mut scratch.wc_nz, n_c_rows + 1);
+                    ensure_len(&mut scratch.xc_nz, n_c_rows + 1);
+                    let mut c_cnt = 0usize;
+                    let mut min_xp = f64::INFINITY;
+                    let mut max_xp = f64::NEG_INFINITY;
+                    let mut fi = [0.0_f64; 3];
+                    let mut fs = [0.0_f64; 6];
+                    let mut brier_cases = 0.0_f64;
+                    let c_day = &pc.case_day[..n_c_rows];
+                    let c_r2 = &pc.case_omr2[..n_c_rows];
+
+                    if use_cached_rows {
+                        let n_c = hv.n_c;
+                        let ic0 = &hv.rows_ic[0..n_c];
+                        let ic1 = &hv.rows_ic[n_c..2 * n_c];
+                        let ic2 = &hv.rows_ic[2 * n_c..3 * n_c];
+                        let sc0 = &hv.rows_sc[0..n_c];
+                        let sc1 = &hv.rows_sc[n_c..2 * n_c];
+                        let sc2 = &hv.rows_sc[2 * n_c..3 * n_c];
+                        let sc3 = &hv.rows_sc[3 * n_c..4 * n_c];
+                        let sc4 = &hv.rows_sc[4 * n_c..5 * n_c];
+                        let sc5 = &hv.rows_sc[5 * n_c..6 * n_c];
+                        let cx = &hv.case_x[..n_c];
+                        let wc_out = &mut scratch.wc_nz[..=n_c];
+                        let xc_out = &mut scratch.xc_nz[..=n_c];
+                        macro_rules! scan_cases_u8_cached {
+                            ($rows:expr) => {
+                                for (j, &r_id) in $rows[..n_c].iter().enumerate() {
+                                    let wb = wu8[r_id as usize];
+                                    let wj = f64::from(wb) * inv_c[c_day[j] as usize];
+                                    let nz = wj != 0.0;
+                                    let xj = cx[j];
+                                    min_xp = fast_min_f64(min_xp, if nz { xj } else { f64::INFINITY });
+                                    max_xp = fast_max_f64(max_xp, if nz { xj } else { f64::NEG_INFINITY });
+                                    brier_cases += wj * c_r2[j];
+                                    fi[0] += ic0[j] * wj;
+                                    fi[1] += ic1[j] * wj;
+                                    fi[2] += ic2[j] * wj;
+                                    fs[0] += sc0[j] * wj;
+                                    fs[1] += sc1[j] * wj;
+                                    fs[2] += sc2[j] * wj;
+                                    fs[3] += sc3[j] * wj;
+                                    fs[4] += sc4[j] * wj;
+                                    fs[5] += sc5[j] * wj;
+                                    wc_out[c_cnt] = wj;
+                                    xc_out[c_cnt] = xj;
+                                    c_cnt += usize::from(nz);
+                                }
+                            };
+                        }
+                        match &hv.case_rows {
+                            IntSlice::I64(rows) => scan_cases_u8_cached!(rows),
+                            IntSlice::I32(rows) => scan_cases_u8_cached!(rows),
+                        }
+                    } else {
+                        let cx = &hv.case_x[..n_c_rows];
+                        let wc_out = &mut scratch.wc_nz[..=n_c_rows];
+                        let xc_out = &mut scratch.xc_nz[..=n_c_rows];
+                        for j in 0..n_c_rows {
+                            let r_id = hv.case_rows.get_usize(j);
+                            let wj = f64::from(wu8[r_id]) * inv_c[c_day[j] as usize];
+                            let nz = wj != 0.0;
+                            let xj = cx[j];
+                            min_xp = fast_min_f64(min_xp, if nz { xj } else { f64::INFINITY });
+                            max_xp = fast_max_f64(max_xp, if nz { xj } else { f64::NEG_INFINITY });
+                            brier_cases += wj * c_r2[j];
+                            wc_out[c_cnt] = wj;
+                            xc_out[c_cnt] = xj;
+                            c_cnt += usize::from(nz);
+                        }
+                    }
+
+                    // Gather compact 1-byte control weights (`n_n` bytes, L2-resident!) — zero f64
+                    // control compaction copies, shared L3 read-only `control_x` / `rows_sn`!
+                    let mut min_xn = f64::INFINITY;
+                    let mut max_xn = f64::NEG_INFINITY;
+                    let mut vn_i0 = 0.0_f64;
+                    let mut brier_ctrl = 0.0_f64;
+                    let ctrl_w_len = if inv_c_h > 0.0 {
+                        if scratch.ctrl_w_u8.len() < n_n_rows {
+                            scratch.ctrl_w_u8.resize(n_n_rows, 0);
+                        }
+                        let cw_out = &mut scratch.ctrl_w_u8[..n_n_rows];
+                        match &hv.control_rows {
+                            IntSlice::I32(rows) => {
+                                for (&r_id, dst) in rows[..n_n_rows].iter().zip(cw_out.iter_mut()) {
+                                    *dst = wu8[r_id as usize];
+                                }
+                            }
+                            IntSlice::I64(rows) => {
+                                for (&r_id, dst) in rows[..n_n_rows].iter().zip(cw_out.iter_mut()) {
+                                    *dst = wu8[r_id as usize];
+                                }
+                            }
+                        }
+                        if use_cached_rows {
+                            let n_n = hv.n_n;
+                            let (bc_raw, i0_raw, s0_raw, s1_raw, s2_raw, mnx, mxx) =
+                                scan_controls_step0_u8_simd(
+                                    &scratch.ctrl_w_u8[..n_n],
+                                    &hv.control_x[..n_n],
+                                    &hv.rows_in[2 * n_n..3 * n_n],
+                                    &hv.rows_sn[3 * n_n..4 * n_n],
+                                    &pc.ctrl_r2[..n_n],
+                                );
+                            brier_ctrl = bc_raw * inv_c_h;
+                            vn_i0 = i0_raw * inv_c_h;
+                            let vn_s0 = s0_raw * inv_c_h;
+                            let vn_s1 = s1_raw * inv_c_h;
+                            let vn_s2 = s2_raw * inv_c_h;
+                            min_xn = mnx;
+                            max_xn = mxx;
+                            fi[0] -= vn_i0;
+                            fi[1] -= vn_i0;
+                            fi[2] += vn_i0;
+                            fs[0] -= vn_s0;
+                            fs[1] -= vn_s0;
+                            fs[2] -= vn_s1;
+                            fs[3] += vn_s0;
+                            fs[4] += vn_s1;
+                            fs[5] += vn_s2;
+                        } else {
+                            let nx = &hv.control_x[..n_n_rows];
+                            let nr2 = &pc.ctrl_r2[..n_n_rows];
+                            let mut bc_raw = 0.0_f64;
+                            for ((&wb, &xj), &r2) in scratch.ctrl_w_u8[..n_n_rows]
+                                .iter()
+                                .zip(nx.iter())
+                                .zip(nr2.iter())
+                            {
+                                if wb != 0 {
+                                    min_xn = fast_min_f64(min_xn, xj);
+                                    max_xn = fast_max_f64(max_xn, xj);
+                                    bc_raw += f64::from(wb) * r2;
+                                }
+                            }
+                            brier_ctrl = bc_raw * inv_c_h;
+                        }
+                        n_n_rows
+                    } else {
+                        0
+                    };
+
+                    let mu_n0_slice = if use_cached_rows {
+                        &hv.rows_sn[3 * hv.n_n..4 * hv.n_n]
+                    } else {
+                        &[]
+                    };
+                    let compact = CloglogCompact {
+                        xc: &scratch.xc_nz[..c_cnt],
+                        wc: &scratch.wc_nz[..c_cnt],
+                        xn: &hv.control_x[..ctrl_w_len],
+                        wn: &[],
+                        wn_u8: Some(&scratch.ctrl_w_u8[..ctrl_w_len]),
+                        inv_c_h,
+                        mu_n0_s: mu_n0_slice,
+                        vn_i0,
+                        start_i,
+                        start_sa,
+                        start_sb,
+                        min_xn,
+                        max_xn,
+                        use_cached_rows,
+                    };
+
+                    if !use_cached_rows {
+                        let s_i = cloglog_intercept_state(&compact, start_i);
+                        fi = [s_i.0, s_i.1, s_i.2];
+                        let s_s = cloglog_slope_state(&compact, start_sa, start_sb);
+                        fs = [s_s.0, s_s.1, s_s.2, s_s.3, s_s.4, s_s.5];
+                    }
+
+                    match fit_cloglog_intercept(&compact, start_i, (fi[0], fi[1], fi[2])) {
+                        Some(a) => out_values[base + 4] = a,
+                        None => out_codes[base + 4] = 11,
+                    }
+                    if constant {
+                        out_codes[base + 5] = 5;
+                    } else if max_xn <= min_xp || max_xp <= min_xn {
+                        out_codes[base + 5] = 12;
+                    } else {
+                        match fit_cloglog_slope(
+                            &compact,
+                            (start_sa, start_sb),
+                            (fs[0], fs[1], fs[2], fs[3], fs[4], fs[5]),
+                        ) {
+                            Some(b) => out_values[base + 5] = b,
+                            None => out_codes[base + 5] = 13,
+                        }
+                    }
+                    brier_cases + brier_ctrl
+                };
+
+                let brier = brier_num / total;
+                out_values[base + 1] = brier;
+                let ref_b = f_km * (1.0 - f_km);
+                if ref_b > 0.0 {
+                    out_values[base + 2] = 1.0 - brier / ref_b;
+                } else {
+                    out_codes[base + 2] = 7;
+                }
+                if !defer_expected {
+                    let expected = dot_f64_u8_simd(&hv.risk[..n], &scratch.w_u8[..n]);
+                    out_values[base + 3] = f_km - expected / total;
+                    if expected > 0.0 {
+                        out_values[base + 6] = f_km * total / expected;
+                    } else {
+                        out_codes[base + 6] = 6;
+                    }
+                }
+
+                // 3. Smoothed calibration via direct L1-indexed `smooth_day_tag` (zero `k_weights`).
+                if sv.smoothed {
+                    if let Some(svs) = &sv.smooth_views {
+                        let curve_target: &mut [f64] = match out_curves.as_deref_mut() {
+                            Some(slice) => &mut slice[k * n_grid..(k + 1) * n_grid],
+                            None => {
+                                ensure_len(&mut scratch.dummy_curve, n_grid);
+                                &mut scratch.dummy_curve[..n_grid]
+                            }
+                        };
+                        let (sm_m, sm_st) = smoothed_calibration_inner(
+                            counts,
+                            None,
+                            Some((&pc.smooth_day_tag, &scratch.inv_censoring[..sv.size])),
+                            &svs[k],
+                            curve_grid,
+                            &mut scratch.smooth,
+                            curve_target,
+                        );
+                        let sb = smoothed_base + 3 * k;
+                        for j in 0..3 {
+                            out_values[sb + j] = sm_m[j];
+                            if sm_st != 0 {
+                                out_codes[sb + j] = sm_st;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // General fallback path (single-call `survival_metrics_weighted`, `u16`/`u32`/`f64`, or
+        // non-precomp cases): lazily materialize `w` and `inverse` if needed.
+        if !w_f64_ready {
+            ensure_len(&mut scratch.w, n);
+            for (dst, &b) in scratch.w[..n].iter_mut().zip(scratch.w_u8[..n].iter()) {
+                *dst = f64::from(b);
+            }
+            w_f64_ready = true;
+        }
+        if !inverse_ready {
+            ensure_len(&mut scratch.inverse, n);
+            let inv_c = &scratch.inv_censoring[..sv.size];
+            for (&d, dst) in sv.day[..n].iter().zip(scratch.inverse[..n].iter_mut()) {
+                *dst = inv_c[d as usize];
+            }
+            inverse_ready = true;
+        }
+        if sv.smoothed {
+            ensure_len(&mut scratch.factor, n);
+        }
+        ensure_len(&mut scratch.weight, n);
+        ensure_len(&mut scratch.auc_signed, n);
+
         let (brier_num, expected) = if sv.smoothed {
             horizon_brier_expected_simd::<true>(
                 &hv.case[..n],
@@ -6191,7 +7940,6 @@ fn survival_metrics_core<C: CountVal>(
         } else {
             out_values[base] = auc_num / (cases * controls);
         }
-        let f_km = 1.0 - scratch.survival[h];
         let brier = brier_num / total;
         out_values[base + 1] = brier;
         let ref_b = f_km * (1.0 - f_km);
@@ -6257,8 +8005,8 @@ fn survival_metrics_core<C: CountVal>(
                             let wj = wt_s[r_id as usize];
                             let nz = wj != 0.0;
                             let xj = cx[j];
-                            min_xp = min_xp.min(if nz { xj } else { f64::INFINITY });
-                            max_xp = max_xp.max(if nz { xj } else { f64::NEG_INFINITY });
+                            min_xp = fast_min_f64(min_xp, if nz { xj } else { f64::INFINITY });
+                            max_xp = fast_max_f64(max_xp, if nz { xj } else { f64::NEG_INFINITY });
                             fi[0] += ic0[j] * wj;
                             fi[1] += ic1[j] * wj;
                             fi[2] += ic2[j] * wj;
@@ -6287,8 +8035,8 @@ fn survival_metrics_core<C: CountVal>(
                     let wj = wt_s[hv.case_rows.get_usize(j)];
                     let nz = wj != 0.0;
                     let xj = cx[j];
-                    min_xp = min_xp.min(if nz { xj } else { f64::INFINITY });
-                    max_xp = max_xp.max(if nz { xj } else { f64::NEG_INFINITY });
+                    min_xp = fast_min_f64(min_xp, if nz { xj } else { f64::INFINITY });
+                    max_xp = fast_max_f64(max_xp, if nz { xj } else { f64::NEG_INFINITY });
                     wc_out[c_cnt] = wj;
                     xc_out[c_cnt] = xj;
                     c_cnt += usize::from(nz);
@@ -6322,8 +8070,8 @@ fn survival_metrics_core<C: CountVal>(
                             let nz = wj != 0.0;
                             let xj = nx[j];
                             let mu_s0 = r_sn3[j];
-                            min_xn = min_xn.min(if nz { xj } else { f64::INFINITY });
-                            max_xn = max_xn.max(if nz { xj } else { f64::NEG_INFINITY });
+                            min_xn = fast_min_f64(min_xn, if nz { xj } else { f64::INFINITY });
+                            max_xn = fast_max_f64(max_xn, if nz { xj } else { f64::NEG_INFINITY });
                             vn_i0 += wj * r_in2[j];
                             let wm = wj * mu_s0;
                             let wmx = wm * xj;
@@ -6359,8 +8107,8 @@ fn survival_metrics_core<C: CountVal>(
                     let wj = wt_s[hv.control_rows.get_usize(j)];
                     let nz = wj != 0.0;
                     let xj = nx[j];
-                    min_xn = min_xn.min(if nz { xj } else { f64::INFINITY });
-                    max_xn = max_xn.max(if nz { xj } else { f64::NEG_INFINITY });
+                    min_xn = fast_min_f64(min_xn, if nz { xj } else { f64::INFINITY });
+                    max_xn = fast_max_f64(max_xn, if nz { xj } else { f64::NEG_INFINITY });
                     wn_out[n_cnt] = wj;
                     xn_out[n_cnt] = xj;
                     n_cnt += usize::from(nz);
@@ -6372,6 +8120,8 @@ fn survival_metrics_core<C: CountVal>(
                 wc: &scratch.wc_nz[..c_cnt],
                 xn: &scratch.xn_nz[..n_cnt],
                 wn: &scratch.wn_nz[..n_cnt],
+                wn_u8: None,
+                inv_c_h: 1.0,
                 mu_n0_s: &scratch.mu_n0_nz[..n_cnt],
                 vn_i0,
                 start_i,
@@ -6455,6 +8205,18 @@ fn survival_metrics_core<C: CountVal>(
         }
     }
 
+    // Zero-copy swap of row weights into `IbsCapture` for tiled IBS & tiled horizon `expected`.
+    if let Some(cap) = ibs_defer {
+        cap.has_w = true;
+        cap.is_u8 = fast_u8;
+        cap.total = total;
+        if fast_u8 {
+            std::mem::swap(&mut scratch.w_u8, &mut cap.w_u8);
+        } else {
+            std::mem::swap(&mut scratch.w, &mut cap.w_f64);
+        }
+    }
+
     missing_day
 }
 
@@ -6531,6 +8293,7 @@ pub(crate) fn survival_metrics_weighted<'py>(
         let missing_day = survival_metrics_core(
             &counts_s,
             &sv,
+            &[],
             &curve_grid_s,
             &mut scratch,
             &mut values,
@@ -6618,7 +8381,7 @@ pub(crate) fn survival_bootstrap_batch<'py>(
                         None
                     };
                     survival_metrics_core(
-                        row, sv, grid, scratch, val_buf, code_buf, curve_opt, None,
+                        row, sv, &[], grid, scratch, val_buf, code_buf, curve_opt, None,
                     );
                     group_flats[g][b * nm..(b + 1) * nm].copy_from_slice(val_buf);
                 }
@@ -6698,8 +8461,9 @@ pub(crate) fn survival_bootstrap_batch<'py>(
     Ok((out_groups, PyArray3::from_owned_array(py, arr_curves)))
 }
 
-/// Finalize deferred Integrated Brier scores across up to 8 valid replicates in one tiled pass
-/// over `grid_case` and `grid_control` (reducing DRAM bandwidth by up to 8x).
+/// Finalize deferred Integrated Brier scores AND per-horizon `expected = dot(risk, w)` across up
+/// to 8 valid replicates in one tiled pass over `grid_case`, `grid_control`, and `hv.risk`
+/// (reducing read-only DRAM bandwidth by up to 8x).
 fn finalize_tiled_ibs(
     sv: &SurvivalView<'_>,
     caps: &mut [IbsCapture],
@@ -6707,27 +8471,25 @@ fn finalize_tiled_ibs(
     nm: usize,
     group_tile_out: &mut [f64],
 ) {
+    let n = sv.day.len();
     let ng = sv.grid.len();
-    if ng < 2 {
-        return;
-    }
-    let mut valid_idx = [0usize; 8];
-    let mut nv = 0usize;
+    let n_h = sv.horizons.len();
+
+    let mut w_idx = [0usize; 8];
+    let mut nw = 0usize;
     let mut all_u8 = true;
     for (t, cap) in caps[..tlen].iter().enumerate() {
-        if cap.valid {
-            valid_idx[nv] = t;
+        if cap.has_w {
+            w_idx[nw] = t;
             all_u8 &= cap.is_u8;
-            nv += 1;
+            nw += 1;
         }
     }
-    if nv == 0 {
+    if nw == 0 {
         return;
     }
-    let n = sv.day.len();
-    let n_ev = sv.event_idx.len();
     if !all_u8 {
-        for &t in &valid_idx[..nv] {
+        for &t in &w_idx[..nw] {
             let cap = &mut caps[t];
             if cap.is_u8 {
                 ensure_len(&mut cap.w_f64, n);
@@ -6738,55 +8500,110 @@ fn finalize_tiled_ibs(
         }
     }
 
-    let mut u_slices: [&[f64]; 8] = [&[]; 8];
-    let mut wu8_slices: [&[u8]; 8] = [&[]; 8];
-    let mut wf64_slices: [&[f64]; 8] = [&[]; 8];
-    for vi in 0..nv {
-        let cap = &caps[valid_idx[vi]];
-        u_slices[vi] = &cap.u_events[..n_ev];
-        if all_u8 {
-            wu8_slices[vi] = &cap.w_u8[..n];
-        } else {
-            wf64_slices[vi] = &cap.w_f64[..n];
-        }
-    }
-
-    let mut sum_c = [0.0_f64; 8];
-    let mut sum_ctrl = [0.0_f64; 8];
-    let mut prev_score = [0.0_f64; 8];
-    let mut areas = [0.0_f64; 8];
-
-    for gi in 0..ng {
-        let row_gc = &sv.gc_slice[gi * sv.ne_grid..(gi + 1) * sv.ne_grid];
-        dot_batch8_f64_f64_simd(row_gc, &u_slices[..nv], &mut sum_c[..nv]);
-        let row_gctrl = &sv.gctrl_slice[gi * n..(gi + 1) * n];
-        if all_u8 {
-            dot_batch8_f64_u8_simd(row_gctrl, &wu8_slices[..nv], &mut sum_ctrl[..nv]);
-        } else {
-            dot_batch8_f64_f64_simd(row_gctrl, &wf64_slices[..nv], &mut sum_ctrl[..nv]);
-        }
-        let dx = if gi > 0 {
-            (sv.grid[gi] - sv.grid[gi - 1]) as f64
-        } else {
-            0.0
-        };
-        for vi in 0..nv {
-            let cap = &caps[valid_idx[vi]];
-            let score = (sum_c[vi] + sum_ctrl[vi] / cap.c_grid[gi]) / cap.total;
-            if gi > 0 {
-                areas[vi] += 0.5 * (score + prev_score[vi]) * dx;
+    // Part A: Tiled Integrated Brier Score (for replicates where IBS grid was valid).
+    if ng >= 2 {
+        let mut valid_idx = [0usize; 8];
+        let mut nv = 0usize;
+        for &t in &w_idx[..nw] {
+            if caps[t].ibs_valid {
+                valid_idx[nv] = t;
+                nv += 1;
             }
-            prev_score[vi] = score;
+        }
+        if nv > 0 {
+            let n_ev = sv.event_idx.len();
+            let mut u_slices: [&[f64]; 8] = [&[]; 8];
+            let mut wu8_slices: [&[u8]; 8] = [&[]; 8];
+            let mut wf64_slices: [&[f64]; 8] = [&[]; 8];
+            for vi in 0..nv {
+                let cap = &caps[valid_idx[vi]];
+                u_slices[vi] = &cap.u_events[..n_ev];
+                if all_u8 {
+                    wu8_slices[vi] = &cap.w_u8[..n];
+                } else {
+                    wf64_slices[vi] = &cap.w_f64[..n];
+                }
+            }
+
+            let mut sum_c = [0.0_f64; 8];
+            let mut sum_ctrl = [0.0_f64; 8];
+            let mut prev_score = [0.0_f64; 8];
+            let mut areas = [0.0_f64; 8];
+
+            for gi in 0..ng {
+                let row_gc = &sv.gc_slice[gi * sv.ne_grid..(gi + 1) * sv.ne_grid];
+                dot_batch8_f64_f64_simd(row_gc, &u_slices[..nv], &mut sum_c[..nv]);
+                let row_gctrl = &sv.gctrl_slice[gi * n..(gi + 1) * n];
+                if all_u8 {
+                    dot_batch8_f64_u8_simd(row_gctrl, &wu8_slices[..nv], &mut sum_ctrl[..nv]);
+                } else {
+                    dot_batch8_f64_f64_simd(row_gctrl, &wf64_slices[..nv], &mut sum_ctrl[..nv]);
+                }
+                let dx = if gi > 0 {
+                    (sv.grid[gi] - sv.grid[gi - 1]) as f64
+                } else {
+                    0.0
+                };
+                for vi in 0..nv {
+                    let cap = &caps[valid_idx[vi]];
+                    let score = (sum_c[vi] + sum_ctrl[vi] / cap.c_grid[gi]) / cap.total;
+                    if gi > 0 {
+                        areas[vi] += 0.5 * (score + prev_score[vi]) * dx;
+                    }
+                    prev_score[vi] = score;
+                }
+            }
+            let span = (sv.grid[ng - 1] - sv.grid[0]) as f64;
+            for vi in 0..nv {
+                group_tile_out[valid_idx[vi] * nm + 2] = areas[vi] / span;
+            }
         }
     }
-    let span = (sv.grid[ng - 1] - sv.grid[0]) as f64;
-    for vi in 0..nv {
-        group_tile_out[valid_idx[vi] * nm + 2] = areas[vi] / span;
+
+    // Part B: Tiled per-horizon `expected = dot(hv.risk, w)` across all `nw` valid replicates.
+    if n_h > 0 {
+        let mut wu8_slices: [&[u8]; 8] = [&[]; 8];
+        let mut wf64_slices: [&[f64]; 8] = [&[]; 8];
+        for wi in 0..nw {
+            let cap = &caps[w_idx[wi]];
+            if all_u8 {
+                wu8_slices[wi] = &cap.w_u8[..n];
+            } else {
+                wf64_slices[wi] = &cap.w_f64[..n];
+            }
+        }
+        let mut exp_sums = [0.0_f64; 8];
+        for k in 0..n_h {
+            let any_valid = (0..nw).any(|wi| caps[w_idx[wi]].f_km[k].is_finite());
+            if !any_valid {
+                continue;
+            }
+            let risk = &sv.h_arr_views[k].risk[..n];
+            if all_u8 {
+                dot_batch8_f64_u8_simd(risk, &wu8_slices[..nw], &mut exp_sums[..nw]);
+            } else {
+                dot_batch8_f64_f64_simd(risk, &wf64_slices[..nw], &mut exp_sums[..nw]);
+            }
+            let base = 3 + k * 7;
+            for wi in 0..nw {
+                let t = w_idx[wi];
+                let cap = &caps[t];
+                let f_km = cap.f_km[k];
+                if f_km.is_finite() {
+                    let expected = exp_sums[wi];
+                    group_tile_out[t * nm + base + 3] = f_km - expected / cap.total;
+                    if expected > 0.0 {
+                        group_tile_out[t * nm + base + 6] = f_km * cap.total / expected;
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Full-core parallel Rayon survival bootstrap with exact bit-for-bit NumPy `PCG64` count drawing,
-/// group-outer L2/L3 cache tiling, and 8-replicate AVX2+FMA Integrated Brier batching.
+/// group-outer L2/L3 cache tiling, and 8-replicate AVX2+FMA / AVX-512 Integrated Brier & expected
+/// risk batching.
 #[pyfunction]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn survival_bootstrap_pcg64<'py>(
@@ -6839,8 +8656,20 @@ pub(crate) fn survival_bootstrap_pcg64<'py>(
             return (group_flats, flat_curves);
         }
 
-        // Use 8-way IBS tiling when threads <= 32 or B >= 2000; on 64c-96c servers at B=1000,
-        // 4-way tiles double task granularity (250 tiles) and halve per-worker IBS capture RAM.
+        // Build compact read-only per-horizon tables once (parallelized across groups when >= 2)
+        // so every worker stays L2/L3-resident without allocating `f64[N]` scratch arrays.
+        let group_precomps: Vec<Vec<Option<HArrPrecomp>>> = if n_boot >= 4 {
+            if views.len() >= 2 {
+                views.par_iter().map(build_horizon_precomps).collect()
+            } else {
+                views.iter().map(build_horizon_precomps).collect()
+            }
+        } else {
+            views.iter().map(|_| Vec::new()).collect()
+        };
+
+        // Use 8-way IBS/expected tiling when threads <= 32 or B >= 2000; on 64c-96c servers at
+        // B=1000, 4-way tiles double task granularity (250 tiles) and halve per-worker capture RAM.
         let b_tile = if n_boot >= 2_000 || rayon::current_num_threads() <= 32 {
             MAX_B_TILE
         } else {
@@ -6871,34 +8700,35 @@ pub(crate) fn survival_bootstrap_pcg64<'py>(
 
             for (g, sv) in views.iter().enumerate() {
                 let nm = metric_counts[g];
+                let pre = &group_precomps[g];
                 val_buf.resize(nm, f64::NAN);
                 code_buf.resize(nm, 0);
-                let use_tiled_ibs = sv.grid.len() >= 2 && tlen >= 2;
+                let use_tile_defer = tlen >= 2 && (sv.grid.len() >= 2 || !sv.horizons.is_empty());
                 for t in 0..tlen {
                     let curve_opt = if g == 0 && curve_stride > 0 {
                         Some(&mut tile_curves[t * curve_stride..(t + 1) * curve_stride])
                     } else {
                         None
                     };
-                    let ibs_opt = if use_tiled_ibs {
+                    let ibs_opt = if use_tile_defer {
                         Some(&mut ibs_caps[t])
                     } else {
                         None
                     };
                     match &count_bufs[t] {
                         CountsBuf::U8(c) => survival_metrics_core(
-                            c, sv, &grid_s, scratch, val_buf, code_buf, curve_opt, ibs_opt,
+                            c, sv, pre, &grid_s, scratch, val_buf, code_buf, curve_opt, ibs_opt,
                         ),
                         CountsBuf::U16(c) => survival_metrics_core(
-                            c, sv, &grid_s, scratch, val_buf, code_buf, curve_opt, ibs_opt,
+                            c, sv, pre, &grid_s, scratch, val_buf, code_buf, curve_opt, ibs_opt,
                         ),
                         CountsBuf::U32(c) => survival_metrics_core(
-                            c, sv, &grid_s, scratch, val_buf, code_buf, curve_opt, ibs_opt,
+                            c, sv, pre, &grid_s, scratch, val_buf, code_buf, curve_opt, ibs_opt,
                         ),
                     };
                     tile_groups[g][t * nm..(t + 1) * nm].copy_from_slice(val_buf);
                 }
-                if use_tiled_ibs {
+                if use_tile_defer {
                     finalize_tiled_ibs(sv, ibs_caps, tlen, nm, &mut tile_groups[g]);
                 }
             }
@@ -6907,7 +8737,7 @@ pub(crate) fn survival_bootstrap_pcg64<'py>(
 
         let max_n = views.iter().map(|v| v.day.len()).max().unwrap_or(0);
         let has_smooth = views.iter().any(|v| v.smoothed);
-        let bytes_per_row = if has_smooth { 200 } else { 120 };
+        let bytes_per_row = if has_smooth { 48 } else { 28 };
         let est_bytes = max_n
             .saturating_mul(bytes_per_row)
             .saturating_add(n_persons.saturating_mul(b_tile));
@@ -6980,4 +8810,89 @@ pub(crate) fn survival_bootstrap_pcg64<'py>(
     let arr_curves = Array3::from_shape_vec((n_boot, n_h, n_grid), flat_curves)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((out_groups, PyArray3::from_owned_array(py, arr_curves)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(got: f64, expected: f64, rtol: f64, atol: f64, label: &str) {
+        let diff = (got - expected).abs();
+        let bound = atol + rtol * expected.abs();
+        assert!(
+            diff <= bound,
+            "{label}: got={got:.17e}, expected={expected:.17e}, diff={diff:.3e} > bound={bound:.3e}"
+        );
+    }
+
+    #[test]
+    fn cloglog_simd_kernels_match_scalar_reference() {
+        let _ = detect_simd_tier();
+        // Cover full [-700, 5] cloglog eta range including small-mu Taylor and high-mu clamping.
+        let mut xc = Vec::new();
+        let mut wc = Vec::new();
+        for i in 0..259 {
+            let x = match i {
+                0 => -750.0,
+                1 => -700.0,
+                2 => -50.0,
+                3 => -10.0,
+                4 => -4.605_170_186, // mu ~ 0.01 boundary
+                5 => 0.0,
+                6 => 4.9,
+                7 => 20.0,
+                _ => -12.0 + 17.5 * (i as f64) / 258.0,
+            };
+            xc.push(x);
+            wc.push(0.5 + ((i % 7) as f64) * 0.75);
+        }
+
+        for &(a, b) in &[(0.15_f64, 1.0_f64), (-0.4, 0.92), (0.8, 1.15)] {
+            let r_i = cloglog_cases_scalar::<false>(&xc, &wc, a, 1.0);
+            let s_i = cloglog_cases_simd::<false>(&xc, &wc, a, 1.0);
+            assert_close(s_i.0, r_i.0, 1e-13, 1e-12, "intercept.ll");
+            assert_close(s_i.1, r_i.1, 1e-13, 1e-12, "intercept.g0");
+            assert_close(s_i.3, r_i.3, 1e-13, 1e-12, "intercept.h00");
+
+            let r_s = cloglog_cases_scalar::<true>(&xc, &wc, a, b);
+            let s_s = cloglog_cases_simd::<true>(&xc, &wc, a, b);
+            assert_close(s_s.0, r_s.0, 1e-13, 1e-12, "slope.ll");
+            assert_close(s_s.1, r_s.1, 1e-13, 1e-12, "slope.g0");
+            assert_close(s_s.2, r_s.2, 1e-13, 1e-12, "slope.g1");
+            assert_close(s_s.3, r_s.3, 1e-13, 1e-12, "slope.h00");
+            assert_close(s_s.4, r_s.4, 1e-13, 1e-12, "slope.h01");
+            assert_close(s_s.5, r_s.5, 1e-13, 1e-12, "slope.h11");
+        }
+
+        // Verify scan_controls_step0_u8_simd and cloglog_controls_u8_simd with zero weights.
+        let n = 137usize;
+        let ctrl_w: Vec<u8> = (0..n)
+            .map(|i| if i % 3 == 0 { 0 } else { ((i * 5) % 9 + 1) as u8 })
+            .collect();
+        let nx: Vec<f64> = (0..n).map(|i| -6.0 + 7.5 * (i as f64) / (n as f64)).collect();
+        let r_in2: Vec<f64> = nx.iter().map(|&x| (0.1 + x).exp()).collect();
+        let r_sn3: Vec<f64> = nx.iter().map(|&x| (-0.2 + 0.95 * x).exp()).collect();
+        let ctrl_r2: Vec<f64> = (0..n)
+            .map(|i| {
+                let r = 0.01 + 0.8 * (i as f64) / (n as f64);
+                r * r
+            })
+            .collect();
+
+        let ref0 = scan_controls_step0_u8_impl::<false>(&ctrl_w, &nx, &r_in2, &r_sn3, &ctrl_r2);
+        let got0 = scan_controls_step0_u8_simd(&ctrl_w, &nx, &r_in2, &r_sn3, &ctrl_r2);
+        assert_close(got0.0, ref0.0, 1e-13, 1e-13, "step0.brier");
+        assert_close(got0.1, ref0.1, 1e-13, 1e-13, "step0.i0");
+        assert_close(got0.2, ref0.2, 1e-13, 1e-13, "step0.s0");
+        assert_close(got0.3, ref0.3, 1e-13, 1e-13, "step0.s1");
+        assert_close(got0.4, ref0.4, 1e-13, 1e-13, "step0.s2");
+        assert_eq!(got0.5, ref0.5, "step0.min_xn");
+        assert_eq!(got0.6, ref0.6, "step0.max_xn");
+
+        let ref_c = cloglog_controls_u8_impl::<false>(&nx, &ctrl_w, &r_sn3, 0.12, -0.07);
+        let got_c = cloglog_controls_u8_simd(&nx, &ctrl_w, &r_sn3, 0.12, -0.07);
+        assert_close(got_c.0, ref_c.0, 1e-13, 1e-13, "ctrl_u8.s0");
+        assert_close(got_c.1, ref_c.1, 1e-13, 1e-13, "ctrl_u8.s1");
+        assert_close(got_c.2, ref_c.2, 1e-13, 1e-13, "ctrl_u8.s2");
+    }
 }
