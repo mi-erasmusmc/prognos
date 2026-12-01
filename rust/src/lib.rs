@@ -19,6 +19,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<csr::ParquetColumnStatsAccumulator>()?;
     m.add_class::<csr::CscBandStreamer>()?;
     m.add_class::<csr::ParquetLinearDotAccumulator>()?;
+    m.add_class::<csr::ConceptExpander>()?;
     m.add_function(wrap_pyfunction!(parquet_fast::parquet_covariate_summary, m)?)?;
     m.add_function(wrap_pyfunction!(parquet_fast::parquet_multi_fold_stats, m)?)?;
     m.add_function(wrap_pyfunction!(parquet_fast::parquet_stream_csc_bands, m)?)?;

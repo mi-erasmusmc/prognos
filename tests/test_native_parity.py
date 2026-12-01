@@ -2710,3 +2710,165 @@ def test_target9_b0_point_setup_and_tables_parity(monkeypatch: pytest.MonkeyPatc
         assert np.allclose(
             st_unsorted[k_col][perm_t], st_sorted[k_col], rtol=1e-12, atol=1e-12, equal_nan=True
         )
+
+
+def _reference_expand_concept_bucket(
+    rows: NDArray[Any],
+    concepts: NDArray[Any],
+    masks: NDArray[np.uint64],
+    desc_keys: NDArray[np.int64],
+    edge_offsets: NDArray[np.int64],
+    edge_ancestors: NDArray[np.int64],
+    excluded: NDArray[np.int64] | None,
+    n_flags: int,
+    has_enclosing: bool,
+) -> tuple[list[tuple[NDArray[np.int32], NDArray[np.int64]]], list[NDArray[np.int64]]]:
+    total_windows = int(has_enclosing) + n_flags
+    win_off = int(has_enclosing)
+    desc_map: dict[int, tuple[int, int]] = {}
+    for i, d in enumerate(desc_keys.tolist()):
+        desc_map[int(d)] = (int(edge_offsets[i]), int(edge_offsets[i + 1]))
+    excl_set = set(excluded.tolist()) if excluded is not None else set()
+    anc_list = edge_ancestors.tolist()
+
+    by_row: dict[int, dict[int, int]] = {}
+    for r, cid, m in zip(rows.tolist(), concepts.tolist(), masks.tolist(), strict=True):
+        ri = int(r)
+        ci = int(cid)
+        mi = int(m)
+        agg_map = by_row.setdefault(ri, {})
+        if ci not in excl_set:
+            agg_map[ci] = agg_map.get(ci, 0) | mi
+        span = desc_map.get(ci)
+        if span is not None:
+            for anc in anc_list[span[0] : span[1]]:
+                agg_map[anc] = agg_map.get(anc, 0) | mi
+
+    out_r: list[list[int]] = [[] for _ in range(total_windows)]
+    out_k: list[list[int]] = [[] for _ in range(total_windows)]
+    uniqs: list[set[int]] = [set() for _ in range(total_windows)]
+    for ri in sorted(by_row):
+        agg_map = by_row[ri]
+        for key in sorted(agg_map):
+            agg_mask = agg_map[key]
+            if has_enclosing:
+                out_r[0].append(ri)
+                out_k[0].append(key)
+                uniqs[0].add(key)
+            for b in range(n_flags):
+                if (agg_mask >> b) & 1:
+                    w = win_off + b
+                    out_r[w].append(ri)
+                    out_k[w].append(key)
+                    uniqs[w].add(key)
+
+    pairs = [
+        (np.array(out_r[w], dtype=np.int32), np.array(out_k[w], dtype=np.int64))
+        for w in range(total_windows)
+    ]
+    u_arrs = [np.array(sorted(uniqs[w]), dtype=np.int64) for w in range(total_windows)]
+    return pairs, u_arrs
+
+
+def test_expand_concept_bucket_and_expander_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """expand_concept_bucket and ConceptExpander match pure-Python reference bit-for-bit."""
+    monkeypatch.delenv("PROGNOS_DISABLE_NATIVE", raising=False)
+    nat = native_module()
+    assert nat is not None
+
+    rng = np.random.default_rng(2026)
+    desc_raw = rng.integers(1, 250, size=900, dtype=np.int64)
+    anc_raw = rng.integers(1, 250, size=900, dtype=np.int64)
+    excl = np.array([1, 7, 13, 42, 9999], dtype=np.int64)
+    desc_keys, edge_off, edge_anc = nat.build_ancestor_csr(desc_raw, anc_raw, excl)
+    expander = nat.ConceptExpander(desc_keys, edge_off, edge_anc, excl)
+
+    # Small edge-case bucket: duplicate (row, cid), zero masks, high bits, unindexed direct cids
+    rows_s = np.array([5, -3, 5, 0, -3, 5, 0, 2, 2], dtype=np.int32)
+    concs_s = np.array([10, 7, 10, 9999, 8888, 7, 8888, 10, 7777], dtype=np.int64)
+    masks_s = np.array(
+        [0b001, 0b010, 0b100, 0b111, 0, 0, 0b010, (1 << 63) | 1, (1 << 63)], dtype=np.uint64
+    )
+
+    for has_enclosing in (False, True):
+        for n_flags in (0, 1, 2, 3, 64):
+            if not has_enclosing and n_flags == 0:
+                continue
+            ref_p, ref_u = _reference_expand_concept_bucket(
+                rows_s,
+                concs_s,
+                masks_s,
+                desc_keys,
+                edge_off,
+                edge_anc,
+                excl,
+                n_flags,
+                has_enclosing,
+            )
+            fn_p, fn_u = nat.expand_concept_bucket(
+                rows_s,
+                concs_s,
+                masks_s,
+                desc_keys,
+                edge_off,
+                edge_anc,
+                excl,
+                n_flags=n_flags,
+                has_enclosing=has_enclosing,
+            )
+            cls_p, cls_u = expander.expand_bucket(
+                rows_s, concs_s, masks_s, n_flags=n_flags, has_enclosing=has_enclosing
+            )
+            assert len(fn_p) == len(ref_p) == len(cls_p)
+            for w in range(len(ref_p)):
+                assert np.array_equal(fn_p[w][0], ref_p[w][0])
+                assert np.array_equal(fn_p[w][1], ref_p[w][1])
+                assert np.array_equal(fn_u[w], ref_u[w])
+                assert np.array_equal(cls_p[w][0], ref_p[w][0])
+                assert np.array_equal(cls_p[w][1], ref_p[w][1])
+                assert np.array_equal(cls_u[w], ref_u[w])
+
+    # Large parallel bucket (n >= 25_000) covering coarse scatter, U32Slabs, and unindexed merge
+    n_big = 40_000
+    rows_b = rng.integers(-50, 1_200, size=n_big, dtype=np.int32)
+    concs_b = np.where(
+        rng.random(n_big) < 0.92,
+        rng.integers(1, 250, size=n_big, dtype=np.int64),
+        rng.integers(9_990, 10_020, size=n_big, dtype=np.int64),
+    )
+    masks_b = rng.integers(0, 8, size=n_big, dtype=np.uint64) | (
+        (rng.random(n_big) < 0.2).astype(np.uint64) << np.uint64(63)
+    )
+
+    for has_enclosing, n_flags in ((True, 2), (False, 3), (True, 1), (True, 64), (True, 0)):
+        ref_p, ref_u = _reference_expand_concept_bucket(
+            rows_b, concs_b, masks_b, desc_keys, edge_off, edge_anc, excl, n_flags, has_enclosing
+        )
+        cls_p, cls_u = expander.expand_bucket(
+            rows_b, concs_b, masks_b, n_flags=n_flags, has_enclosing=has_enclosing
+        )
+        for w in range(len(ref_p)):
+            assert np.array_equal(cls_p[w][0], ref_p[w][0])
+            assert np.array_equal(cls_p[w][1], ref_p[w][1])
+            assert np.array_equal(cls_u[w], ref_u[w])
+
+    # Empty desc_keys path and malformed edge_offsets validation on ConceptExpander
+    empty = np.empty(0, dtype=np.int64)
+    empty_exp = nat.ConceptExpander(empty, np.zeros(1, dtype=np.int64), empty, excl)
+    ref_ep, ref_eu = _reference_expand_concept_bucket(
+        rows_s, concs_s, masks_s, empty, np.zeros(1, dtype=np.int64), empty, excl, 2, True
+    )
+    got_ep, got_eu = empty_exp.expand_bucket(
+        rows_s, concs_s, masks_s, n_flags=2, has_enclosing=True
+    )
+    for w in range(len(ref_ep)):
+        assert np.array_equal(got_ep[w][0], ref_ep[w][0])
+        assert np.array_equal(got_ep[w][1], ref_ep[w][1])
+        assert np.array_equal(got_eu[w], ref_eu[w])
+
+    with pytest.raises(ValueError, match="edge_offsets"):
+        nat.ConceptExpander(
+            np.array([100], dtype=np.int64),
+            np.array([0, 5], dtype=np.int64),
+            np.array([200], dtype=np.int64),
+        )

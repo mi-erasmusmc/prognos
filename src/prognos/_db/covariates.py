@@ -1970,20 +1970,17 @@ def _expand_concepts_group_client_side(
             flag_indices
         )
         win_maps: list[dict[int, int]] = [{} for _ in win_slots]
+        expander = native.ConceptExpander(desc_keys, edge_off, edge_anc, excluded_np)
 
         def _expand_one_bucket(
             b_rows: NDArray[Any],
             b_concs: NDArray[Any],
             b_masks: NDArray[np.uint64],
         ) -> None:
-            win_pairs, win_uniqs = native.expand_concept_bucket(
+            win_pairs, win_uniqs = expander.expand_bucket(
                 b_rows,
                 b_concs,
                 b_masks,
-                desc_keys,
-                edge_off,
-                edge_anc,
-                excluded_np,
                 n_flags=n_flags,
                 has_enclosing=has_enclosing,
             )

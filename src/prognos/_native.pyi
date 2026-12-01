@@ -288,6 +288,27 @@ def partition_concept_base(
     flag_chunks_by_window: Sequence[Sequence[NDArray[Any]]],
     n_buckets: int,
 ) -> list[tuple[NDArray[np.int32], NDArray[np.int64], NDArray[np.uint64]]]: ...
+
+class ConceptExpander:
+    def __init__(
+        self,
+        desc_keys: NDArray[np.int64],
+        edge_offsets: NDArray[np.int64],
+        edge_ancestors: NDArray[np.int64],
+        excluded: NDArray[np.int64] | None = None,
+    ) -> None: ...
+    def expand_bucket(
+        self,
+        rows: NDArray[Any],
+        concepts: NDArray[Any],
+        masks: NDArray[np.uint64],
+        n_flags: int = 0,
+        has_enclosing: bool = True,
+    ) -> tuple[
+        list[tuple[NDArray[np.int32], NDArray[np.int64]]],
+        list[NDArray[np.int64]],
+    ]: ...
+
 def expand_concept_bucket(
     rows: NDArray[Any],
     concepts: NDArray[Any],

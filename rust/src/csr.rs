@@ -5090,6 +5090,1635 @@ type ExpandBucketOut<'py> = (
     Vec<Bound<'py, PyArray1<i64>>>,
 );
 
+type ExpandBucketRustOut = (Vec<(Vec<i32>, Vec<i64>)>, Vec<Vec<i64>>);
+
+const EXPAND_DENSE_ARRAY_LIMIT: usize = 131_072;
+const EXPAND_PARALLEL_MIN_N: usize = 25_000;
+const EXPAND_LOCAL_COUNT_SPAN: u64 = 262_144;
+const EXPAND_BITSET_MAX_BYTES: usize = 4_194_304;
+const EXPAND_SLAB_CAP: usize = 16_384; // 64 KiB per u32 slab (< 128 KiB glibc mmap threshold)
+const EXPAND_SMALL_SLAB_CAP: usize = 256;
+const EXTRA_KEY_SENTINEL: u32 = u32::MAX;
+
+struct U32Slabs {
+    cur: Vec<u32>,
+    full: Vec<Vec<u32>>,
+    full_len: usize,
+    slab_cap: usize,
+}
+
+impl U32Slabs {
+    #[inline]
+    fn new(slab_cap: usize) -> Self {
+        Self {
+            cur: Vec::new(),
+            full: Vec::new(),
+            full_len: 0,
+            slab_cap,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.full_len + self.cur.len()
+    }
+
+    #[inline(always)]
+    fn push(&mut self, v: u32) {
+        if self.cur.len() == self.cur.capacity() {
+            self.flush_cur();
+        }
+        self.cur.push(v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_cur(&mut self) {
+        if !self.cur.is_empty() {
+            self.full_len += self.cur.len();
+            let old = std::mem::replace(&mut self.cur, Vec::with_capacity(self.slab_cap));
+            self.full.push(old);
+        } else {
+            self.cur.reserve_exact(self.slab_cap);
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, mut src: &[u32]) {
+        while !src.is_empty() {
+            if self.cur.len() == self.cur.capacity() {
+                self.flush_cur();
+            }
+            let avail = self.cur.capacity() - self.cur.len();
+            let take = avail.min(src.len());
+            self.cur.extend_from_slice(&src[..take]);
+            src = &src[take..];
+        }
+    }
+}
+
+#[inline]
+fn sort_u32_dense(vals: &mut [u32], tmp: &mut Vec<u32>, n_dense: usize) {
+    let n = vals.len();
+    if n < 96 || n_dense > 131_072 {
+        vals.sort_unstable();
+        return;
+    }
+    tmp.resize(n, 0);
+    // Pass 1: low 8 bits (256 bins, 1 KiB L1 stack histogram)
+    let mut c0 = [0_u32; 256];
+    for &v in vals.iter() {
+        c0[(v & 0xFF) as usize] += 1;
+    }
+    let mut acc = 0_u32;
+    for slot in &mut c0 {
+        let cnt = *slot;
+        *slot = acc;
+        acc += cnt;
+    }
+    for &v in vals.iter() {
+        let b = (v & 0xFF) as usize;
+        let dst = c0[b] as usize;
+        c0[b] = (dst + 1) as u32;
+        tmp[dst] = v;
+    }
+    // Pass 2: bits 8..17 (at most 512 bins, 2 KiB L1 stack histogram)
+    let hi_bins = n_dense.div_ceil(256).min(512);
+    let mut c1 = [0_u32; 512];
+    for &v in &tmp[..n] {
+        c1[(v >> 8) as usize] += 1;
+    }
+    let mut acc1 = 0_u32;
+    for slot in c1.iter_mut().take(hi_bins) {
+        let cnt = *slot;
+        *slot = acc1;
+        acc1 += cnt;
+    }
+    for &v in &tmp[..n] {
+        let b = (v >> 8) as usize;
+        let dst = c1[b] as usize;
+        c1[b] = (dst + 1) as u32;
+        vals[dst] = v;
+    }
+}
+
+struct BlockCompact {
+    runs: Vec<Vec<(i32, u32)>>,
+    keys: Vec<U32Slabs>,
+    extra_keys: Vec<Vec<i64>>,
+}
+
+impl BlockCompact {
+    fn new(total_windows: usize, slab_cap: usize) -> Self {
+        Self {
+            runs: (0..total_windows).map(|_| Vec::new()).collect(),
+            keys: (0..total_windows).map(|_| U32Slabs::new(slab_cap)).collect(),
+            extra_keys: (0..total_windows).map(|_| Vec::new()).collect(),
+        }
+    }
+}
+
+trait FlagMask: Copy + Default + Send + Sync + PartialEq {
+    fn from_u64(v: u64) -> Self;
+    fn to_u64(self) -> u64;
+    fn bitor_assign(&mut self, rhs: Self);
+    fn is_zero(self) -> bool;
+}
+
+impl FlagMask for u8 {
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v as u8
+    }
+
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self |= rhs;
+    }
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+}
+
+impl FlagMask for u64 {
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v
+    }
+
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self
+    }
+
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self |= rhs;
+    }
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConceptPartItem {
+    cid: i64,
+    mask: u64,
+    row_id: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpandSeenMode {
+    DenseMask,
+    DenseBitsets,
+    HashOnly,
+}
+
+struct ConceptIndex {
+    dense_to_orig: Vec<i64>,
+    cid_to_dense: FxHashMap<i64, u32>,
+    is_excl: Vec<bool>,
+    anc_range: Vec<(u32, u32)>,
+    anc_dense: Vec<u32>,
+    extra_excl: FxHashSet<i64>,
+}
+
+impl ConceptIndex {
+    fn build(
+        desc_s: &[i64],
+        off_s: &[i64],
+        anc_s: &[i64],
+        excl_s: Option<&[i64]>,
+    ) -> Result<Self, String> {
+        if desc_s.is_empty() {
+            let extra_excl: FxHashSet<i64> = match excl_s {
+                Some(es) => es.iter().copied().collect(),
+                None => FxHashSet::default(),
+            };
+            return Ok(Self {
+                dense_to_orig: Vec::new(),
+                cid_to_dense: FxHashMap::default(),
+                is_excl: Vec::new(),
+                anc_range: Vec::new(),
+                anc_dense: Vec::new(),
+                extra_excl,
+            });
+        }
+        if anc_s.len() > u32::MAX as usize {
+            return Err("edge_ancestors exceeds u32 index range".to_string());
+        }
+
+        let mut dense_to_orig: Vec<i64> = Vec::with_capacity(desc_s.len() + anc_s.len());
+        dense_to_orig.extend_from_slice(desc_s);
+        dense_to_orig.extend_from_slice(anc_s);
+        if dense_to_orig.len() >= 65_536 {
+            dense_to_orig.par_sort_unstable();
+        } else {
+            dense_to_orig.sort_unstable();
+        }
+        dense_to_orig.dedup();
+        if dense_to_orig.len() >= u32::MAX as usize {
+            return Err("concept universe exceeds u32 index range".to_string());
+        }
+        let n_dense = dense_to_orig.len();
+
+        let mut cid_to_dense: FxHashMap<i64, u32> =
+            FxHashMap::with_capacity_and_hasher(n_dense, Default::default());
+        for (idx, &cid) in dense_to_orig.iter().enumerate() {
+            cid_to_dense.insert(cid, idx as u32);
+        }
+
+        let mut is_excl = vec![false; n_dense];
+        let mut extra_excl: FxHashSet<i64> = FxHashSet::default();
+        if let Some(es) = excl_s {
+            for &e in es {
+                if let Some(&d) = cid_to_dense.get(&e) {
+                    is_excl[d as usize] = true;
+                } else {
+                    extra_excl.insert(e);
+                }
+            }
+        }
+
+        let mut anc_range = vec![(0_u32, 0_u32); n_dense];
+        for (i, &d) in desc_s.iter().enumerate() {
+            let dense_d = cid_to_dense[&d] as usize;
+            anc_range[dense_d] = (off_s[i] as u32, off_s[i + 1] as u32);
+        }
+
+        let anc_dense: Vec<u32> = if anc_s.len() >= PARALLEL_THRESHOLD {
+            anc_s.par_iter().map(|a| cid_to_dense[a]).collect()
+        } else {
+            anc_s.iter().map(|a| cid_to_dense[a]).collect()
+        };
+
+        Ok(Self {
+            dense_to_orig,
+            cid_to_dense,
+            is_excl,
+            anc_range,
+            anc_dense,
+            extra_excl,
+        })
+    }
+}
+
+struct ExpandWorkerState<M: FlagMask> {
+    stamp: Vec<u16>,
+    row_mask: Vec<M>,
+    stamp_gen: u16,
+    touched: Vec<u32>,
+    radix_tmp: Vec<u32>,
+    scratch_dense: Vec<(u32, M)>,
+    extra_scratch: Vec<(i64, u64)>,
+    seen_enc: Vec<u64>,
+    seen_flags: Vec<M>,
+    seen_bits: Vec<Vec<u64>>,
+    extra_uniq: Vec<FxHashSet<i64>>,
+    local_counts: Vec<u32>,
+    local_order: Vec<u32>,
+    local_groups: Vec<(i32, usize, usize)>,
+    local_pairs: Vec<(i32, u32)>,
+}
+
+impl<M: FlagMask> ExpandWorkerState<M> {
+    fn new(
+        n_dense: usize,
+        total_windows: usize,
+        n_flags: usize,
+        has_enclosing: bool,
+        use_stamp_dedup: bool,
+        seen_mode: ExpandSeenMode,
+    ) -> Self {
+        let bitset_words = n_dense.div_ceil(64);
+        let (stamp, row_mask) = if use_stamp_dedup {
+            (vec![0_u16; n_dense], vec![M::default(); n_dense])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (seen_enc, seen_flags, seen_bits) = match seen_mode {
+            ExpandSeenMode::DenseMask => (
+                if has_enclosing {
+                    vec![0_u64; bitset_words]
+                } else {
+                    Vec::new()
+                },
+                if n_flags > 0 {
+                    vec![M::default(); n_dense]
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+            ),
+            ExpandSeenMode::DenseBitsets => (
+                Vec::new(),
+                Vec::new(),
+                (0..total_windows).map(|_| vec![0_u64; bitset_words]).collect(),
+            ),
+            ExpandSeenMode::HashOnly => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        Self {
+            stamp,
+            row_mask,
+            stamp_gen: 0,
+            touched: Vec::with_capacity(256),
+            radix_tmp: Vec::new(),
+            scratch_dense: Vec::new(),
+            extra_scratch: Vec::new(),
+            seen_enc,
+            seen_flags,
+            seen_bits,
+            extra_uniq: (0..total_windows).map(|_| FxHashSet::default()).collect(),
+            local_counts: Vec::new(),
+            local_order: Vec::new(),
+            local_groups: Vec::new(),
+            local_pairs: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn dedup_extra_scratch(&mut self) {
+        self.extra_scratch.sort_unstable_by_key(|&(k, _)| k);
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < self.extra_scratch.len() {
+            let key = self.extra_scratch[i].0;
+            let mut agg = self.extra_scratch[i].1;
+            let mut j = i + 1;
+            while j < self.extra_scratch.len() && self.extra_scratch[j].0 == key {
+                agg |= self.extra_scratch[j].1;
+                j += 1;
+            }
+            self.extra_scratch[write] = (key, agg);
+            write += 1;
+            i = j;
+        }
+        self.extra_scratch.truncate(write);
+    }
+
+    #[inline]
+    fn dedup_dense_scratch(&mut self) {
+        self.scratch_dense.sort_unstable_by_key(|&(d, _)| d);
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < self.scratch_dense.len() {
+            let d = self.scratch_dense[i].0;
+            let mut agg = self.scratch_dense[i].1;
+            let mut j = i + 1;
+            while j < self.scratch_dense.len() && self.scratch_dense[j].0 == d {
+                agg.bitor_assign(self.scratch_dense[j].1);
+                j += 1;
+            }
+            self.scratch_dense[write] = (d, agg);
+            write += 1;
+            i = j;
+        }
+        self.scratch_dense.truncate(write);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_extra_entry(
+        &mut self,
+        key: i64,
+        agg_u64: u64,
+        has_enclosing: bool,
+        win_off: usize,
+        out: &mut BlockCompact,
+    ) {
+        if has_enclosing {
+            out.keys[0].push(EXTRA_KEY_SENTINEL);
+            out.extra_keys[0].push(key);
+            self.extra_uniq[0].insert(key);
+        }
+        let mut rem = agg_u64;
+        while rem != 0 {
+            let b = rem.trailing_zeros() as usize;
+            let w = win_off + b;
+            out.keys[w].push(EXTRA_KEY_SENTINEL);
+            out.extra_keys[w].push(key);
+            self.extra_uniq[w].insert(key);
+            rem &= rem - 1;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dense_entry(
+        &mut self,
+        d: u32,
+        agg: M,
+        index: &ConceptIndex,
+        has_enclosing: bool,
+        win_off: usize,
+        seen_mode: ExpandSeenMode,
+        out: &mut BlockCompact,
+    ) {
+        let du = d as usize;
+        match seen_mode {
+            ExpandSeenMode::DenseMask => {
+                if has_enclosing {
+                    out.keys[0].push(d);
+                    self.seen_enc[du >> 6] |= 1_u64 << (du & 63);
+                }
+                if !agg.is_zero() {
+                    self.seen_flags[du].bitor_assign(agg);
+                    let mut rem = agg.to_u64();
+                    while rem != 0 {
+                        let b = rem.trailing_zeros() as usize;
+                        let w = win_off + b;
+                        out.keys[w].push(d);
+                        rem &= rem - 1;
+                    }
+                }
+            }
+            ExpandSeenMode::DenseBitsets => {
+                let word = du >> 6;
+                let bit = 1_u64 << (du & 63);
+                if has_enclosing {
+                    out.keys[0].push(d);
+                    self.seen_bits[0][word] |= bit;
+                }
+                let mut rem = agg.to_u64();
+                while rem != 0 {
+                    let b = rem.trailing_zeros() as usize;
+                    let w = win_off + b;
+                    out.keys[w].push(d);
+                    self.seen_bits[w][word] |= bit;
+                    rem &= rem - 1;
+                }
+            }
+            ExpandSeenMode::HashOnly => {
+                let key = index.dense_to_orig[du];
+                if has_enclosing {
+                    out.keys[0].push(d);
+                    self.extra_uniq[0].insert(key);
+                }
+                let mut rem = agg.to_u64();
+                while rem != 0 {
+                    let b = rem.trailing_zeros() as usize;
+                    let w = win_off + b;
+                    out.keys[w].push(d);
+                    self.extra_uniq[w].insert(key);
+                    rem &= rem - 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_row_stamp(
+        &mut self,
+        row_id: i32,
+        index: &ConceptIndex,
+        has_enclosing: bool,
+        n_flags: usize,
+        win_off: usize,
+        out: &mut BlockCompact,
+    ) {
+        if self.touched.is_empty() && self.extra_scratch.is_empty() {
+            return;
+        }
+        sort_u32_dense(&mut self.touched, &mut self.radix_tmp, index.dense_to_orig.len());
+        if self.extra_scratch.is_empty() {
+            let k = self.touched.len();
+            if has_enclosing {
+                out.keys[0].extend_from_slice(&self.touched);
+                out.runs[0].push((row_id, k as u32));
+            }
+            match n_flags {
+                0 => {
+                    if has_enclosing {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            self.seen_enc[du >> 6] |= 1_u64 << (du & 63);
+                        }
+                    }
+                }
+                1 => {
+                    let k0 = &mut out.keys[win_off];
+                    let s0 = k0.len();
+                    if has_enclosing {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            self.seen_enc[du >> 6] |= 1_u64 << (du & 63);
+                            let agg = self.row_mask[du];
+                            if !agg.is_zero() {
+                                self.seen_flags[du].bitor_assign(agg);
+                                k0.push(d);
+                            }
+                        }
+                    } else {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            let agg = self.row_mask[du];
+                            if !agg.is_zero() {
+                                self.seen_flags[du].bitor_assign(agg);
+                                k0.push(d);
+                            }
+                        }
+                    }
+                    let c0 = k0.len() - s0;
+                    if c0 > 0 {
+                        out.runs[win_off].push((row_id, c0 as u32));
+                    }
+                }
+                2 => {
+                    let (left, right) = out.keys[win_off..win_off + 2].split_at_mut(1);
+                    let k0 = &mut left[0];
+                    let k1 = &mut right[0];
+                    let s0 = k0.len();
+                    let s1 = k1.len();
+                    if has_enclosing {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            self.seen_enc[du >> 6] |= 1_u64 << (du & 63);
+                            let agg = self.row_mask[du];
+                            if !agg.is_zero() {
+                                self.seen_flags[du].bitor_assign(agg);
+                                let bits = agg.to_u64();
+                                if (bits & 1) != 0 {
+                                    k0.push(d);
+                                }
+                                if (bits & 2) != 0 {
+                                    k1.push(d);
+                                }
+                            }
+                        }
+                    } else {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            let agg = self.row_mask[du];
+                            if !agg.is_zero() {
+                                self.seen_flags[du].bitor_assign(agg);
+                                let bits = agg.to_u64();
+                                if (bits & 1) != 0 {
+                                    k0.push(d);
+                                }
+                                if (bits & 2) != 0 {
+                                    k1.push(d);
+                                }
+                            }
+                        }
+                    }
+                    let c0 = k0.len() - s0;
+                    if c0 > 0 {
+                        out.runs[win_off].push((row_id, c0 as u32));
+                    }
+                    let c1 = k1.len() - s1;
+                    if c1 > 0 {
+                        out.runs[win_off + 1].push((row_id, c1 as u32));
+                    }
+                }
+                _ => {
+                    let mut starts = [0usize; 64];
+                    for (b, slot) in starts.iter_mut().enumerate().take(n_flags) {
+                        *slot = out.keys[win_off + b].len();
+                    }
+                    if has_enclosing {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            self.seen_enc[du >> 6] |= 1_u64 << (du & 63);
+                            let agg = self.row_mask[du];
+                            if !agg.is_zero() {
+                                self.seen_flags[du].bitor_assign(agg);
+                                let mut rem = agg.to_u64();
+                                while rem != 0 {
+                                    let b = rem.trailing_zeros() as usize;
+                                    out.keys[win_off + b].push(d);
+                                    rem &= rem - 1;
+                                }
+                            }
+                        }
+                    } else {
+                        for &d in &self.touched {
+                            let du = d as usize;
+                            let agg = self.row_mask[du];
+                            if !agg.is_zero() {
+                                self.seen_flags[du].bitor_assign(agg);
+                                let mut rem = agg.to_u64();
+                                while rem != 0 {
+                                    let b = rem.trailing_zeros() as usize;
+                                    out.keys[win_off + b].push(d);
+                                    rem &= rem - 1;
+                                }
+                            }
+                        }
+                    }
+                    for (b, &st_len) in starts.iter().enumerate().take(n_flags) {
+                        let w = win_off + b;
+                        let delta = out.keys[w].len() - st_len;
+                        if delta > 0 {
+                            out.runs[w].push((row_id, delta as u32));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let total_windows = out.keys.len();
+        let mut starts = [0usize; 65];
+        for (w, slot) in starts.iter_mut().enumerate().take(total_windows) {
+            *slot = out.keys[w].len();
+        }
+        self.dedup_extra_scratch();
+        let mut ti = 0usize;
+        let mut ei = 0usize;
+        while ti < self.touched.len() || ei < self.extra_scratch.len() {
+            let take_dense = ei == self.extra_scratch.len()
+                || (ti < self.touched.len()
+                    && index.dense_to_orig[self.touched[ti] as usize] < self.extra_scratch[ei].0);
+            if take_dense {
+                let d = self.touched[ti];
+                let agg = self.row_mask[d as usize];
+                self.emit_dense_entry(
+                    d,
+                    agg,
+                    index,
+                    has_enclosing,
+                    win_off,
+                    ExpandSeenMode::DenseMask,
+                    out,
+                );
+                ti += 1;
+            } else {
+                let (key, agg_u64) = self.extra_scratch[ei];
+                self.emit_extra_entry(key, agg_u64, has_enclosing, win_off, out);
+                ei += 1;
+            }
+        }
+        for (w, &st_len) in starts.iter().enumerate().take(total_windows) {
+            let delta = out.keys[w].len() - st_len;
+            if delta > 0 {
+                out.runs[w].push((row_id, delta as u32));
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_row_sort(
+        &mut self,
+        row_id: i32,
+        index: &ConceptIndex,
+        has_enclosing: bool,
+        win_off: usize,
+        seen_mode: ExpandSeenMode,
+        out: &mut BlockCompact,
+    ) {
+        if self.scratch_dense.is_empty() && self.extra_scratch.is_empty() {
+            return;
+        }
+        if !self.scratch_dense.is_empty() {
+            self.dedup_dense_scratch();
+        }
+        if !self.extra_scratch.is_empty() {
+            self.dedup_extra_scratch();
+        }
+        let total_windows = out.keys.len();
+        let mut starts = [0usize; 65];
+        for (w, slot) in starts.iter_mut().enumerate().take(total_windows) {
+            *slot = out.keys[w].len();
+        }
+        let mut ti = 0usize;
+        let mut ei = 0usize;
+        while ti < self.scratch_dense.len() || ei < self.extra_scratch.len() {
+            let take_dense = ei == self.extra_scratch.len()
+                || (ti < self.scratch_dense.len()
+                    && index.dense_to_orig[self.scratch_dense[ti].0 as usize]
+                        < self.extra_scratch[ei].0);
+            if take_dense {
+                let (d, agg) = self.scratch_dense[ti];
+                self.emit_dense_entry(d, agg, index, has_enclosing, win_off, seen_mode, out);
+                ti += 1;
+            } else {
+                let (key, agg_u64) = self.extra_scratch[ei];
+                self.emit_extra_entry(key, agg_u64, has_enclosing, win_off, out);
+                ei += 1;
+            }
+        }
+        for (w, &st_len) in starts.iter().enumerate().take(total_windows) {
+            let delta = out.keys[w].len() - st_len;
+            if delta > 0 {
+                out.runs[w].push((row_id, delta as u32));
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process_row_iter<I>(
+        &mut self,
+        row_id: i32,
+        iter: I,
+        index: &ConceptIndex,
+        valid_flag_mask: u64,
+        has_enclosing: bool,
+        n_flags: usize,
+        win_off: usize,
+        use_stamp_dedup: bool,
+        seen_mode: ExpandSeenMode,
+        out: &mut BlockCompact,
+    ) where
+        I: Iterator<Item = (i64, u64)>,
+    {
+        let has_dense = !index.dense_to_orig.is_empty();
+        if use_stamp_dedup {
+            self.stamp_gen = self.stamp_gen.wrapping_add(1);
+            if self.stamp_gen == 0 {
+                self.stamp.fill(0);
+                self.stamp_gen = 1;
+            }
+            let g = self.stamp_gen;
+            self.touched.clear();
+            self.extra_scratch.clear();
+            for (cid, raw_mask) in iter {
+                let mask_u64 = raw_mask & valid_flag_mask;
+                if !has_enclosing && mask_u64 == 0 {
+                    continue;
+                }
+                let mask_m = M::from_u64(mask_u64);
+                if let Some(&d) = index.cid_to_dense.get(&cid) {
+                    let du = d as usize;
+                    if !index.is_excl[du] {
+                        if self.stamp[du] != g {
+                            self.stamp[du] = g;
+                            self.row_mask[du] = mask_m;
+                            self.touched.push(d);
+                        } else {
+                            self.row_mask[du].bitor_assign(mask_m);
+                        }
+                    }
+                    let (e0, e1) = index.anc_range[du];
+                    for &anc_d in &index.anc_dense[e0 as usize..e1 as usize] {
+                        let au = anc_d as usize;
+                        if self.stamp[au] != g {
+                            self.stamp[au] = g;
+                            self.row_mask[au] = mask_m;
+                            self.touched.push(anc_d);
+                        } else {
+                            self.row_mask[au].bitor_assign(mask_m);
+                        }
+                    }
+                } else if index.extra_excl.is_empty() || !index.extra_excl.contains(&cid) {
+                    self.extra_scratch.push((cid, mask_u64));
+                }
+            }
+            self.finish_row_stamp(row_id, index, has_enclosing, n_flags, win_off, out);
+        } else {
+            self.scratch_dense.clear();
+            self.extra_scratch.clear();
+            for (cid, raw_mask) in iter {
+                let mask_u64 = raw_mask & valid_flag_mask;
+                if !has_enclosing && mask_u64 == 0 {
+                    continue;
+                }
+                if has_dense {
+                    if let Some(&d) = index.cid_to_dense.get(&cid) {
+                        let du = d as usize;
+                        let mask_m = M::from_u64(mask_u64);
+                        if !index.is_excl[du] {
+                            self.scratch_dense.push((d, mask_m));
+                        }
+                        let (e0, e1) = index.anc_range[du];
+                        for &anc_d in &index.anc_dense[e0 as usize..e1 as usize] {
+                            self.scratch_dense.push((anc_d, mask_m));
+                        }
+                        continue;
+                    }
+                }
+                if index.extra_excl.is_empty() || !index.extra_excl.contains(&cid) {
+                    self.extra_scratch.push((cid, mask_u64));
+                }
+            }
+            self.finish_row_sort(row_id, index, has_enclosing, win_off, seen_mode, out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_part_items(
+        &mut self,
+        entries: &[ConceptPartItem],
+        index: &ConceptIndex,
+        valid_flag_mask: u64,
+        total_windows: usize,
+        n_flags: usize,
+        has_enclosing: bool,
+        win_off: usize,
+        use_stamp_dedup: bool,
+        seen_mode: ExpandSeenMode,
+        slab_cap: usize,
+    ) -> BlockCompact {
+        let mut out = BlockCompact::new(total_windows, slab_cap);
+        if entries.is_empty() {
+            return out;
+        }
+
+        let mut p_min = i64::from(entries[0].row_id);
+        let mut p_max = p_min;
+        for e in &entries[1..] {
+            let r = i64::from(e.row_id);
+            if r < p_min {
+                p_min = r;
+            }
+            if r > p_max {
+                p_max = r;
+            }
+        }
+        let p_span = p_max.abs_diff(p_min);
+        if p_span == 0 {
+            self.process_row_iter(
+                p_min as i32,
+                entries.iter().map(|e| (e.cid, e.mask)),
+                index,
+                valid_flag_mask,
+                has_enclosing,
+                n_flags,
+                win_off,
+                use_stamp_dedup,
+                seen_mode,
+                &mut out,
+            );
+            return out;
+        }
+
+        if p_span <= EXPAND_LOCAL_COUNT_SPAN && entries.len() <= u32::MAX as usize {
+            let span = (p_span + 1) as usize;
+            self.local_counts.clear();
+            self.local_counts.resize(span, 0);
+            for e in entries {
+                let lr = i64::from(e.row_id).abs_diff(p_min) as usize;
+                self.local_counts[lr] += 1;
+            }
+            self.local_groups.clear();
+            let mut acc = 0usize;
+            for lr in 0..span {
+                let cnt = self.local_counts[lr] as usize;
+                self.local_counts[lr] = acc as u32;
+                if cnt > 0 {
+                    self.local_groups
+                        .push(((p_min + lr as i64) as i32, acc, acc + cnt));
+                    acc += cnt;
+                }
+            }
+            self.local_order.resize(entries.len(), 0);
+            for (idx, e) in entries.iter().enumerate() {
+                let lr = i64::from(e.row_id).abs_diff(p_min) as usize;
+                let dst = self.local_counts[lr] as usize;
+                self.local_counts[lr] = (dst + 1) as u32;
+                self.local_order[dst] = idx as u32;
+            }
+            let groups = std::mem::take(&mut self.local_groups);
+            let order = std::mem::take(&mut self.local_order);
+            for &(row_id, gs, ge) in &groups {
+                self.process_row_iter(
+                    row_id,
+                    order[gs..ge].iter().map(|&idx| {
+                        let e = entries[idx as usize];
+                        (e.cid, e.mask)
+                    }),
+                    index,
+                    valid_flag_mask,
+                    has_enclosing,
+                    n_flags,
+                    win_off,
+                    use_stamp_dedup,
+                    seen_mode,
+                    &mut out,
+                );
+            }
+            self.local_groups = groups;
+            self.local_order = order;
+        } else {
+            self.local_pairs.clear();
+            self.local_pairs.reserve(entries.len());
+            for (idx, e) in entries.iter().enumerate() {
+                self.local_pairs.push((e.row_id, idx as u32));
+            }
+            self.local_pairs.sort_unstable_by_key(|&(r, _)| r);
+            let pairs = std::mem::take(&mut self.local_pairs);
+            let mut i = 0usize;
+            while i < pairs.len() {
+                let row_id = pairs[i].0;
+                let s = i;
+                while i < pairs.len() && pairs[i].0 == row_id {
+                    i += 1;
+                }
+                self.process_row_iter(
+                    row_id,
+                    pairs[s..i].iter().map(|&(_, idx)| {
+                        let e = entries[idx as usize];
+                        (e.cid, e.mask)
+                    }),
+                    index,
+                    valid_flag_mask,
+                    has_enclosing,
+                    n_flags,
+                    win_off,
+                    use_stamp_dedup,
+                    seen_mode,
+                    &mut out,
+                );
+            }
+            self.local_pairs = pairs;
+        }
+
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_concept_bucket_typed<M: FlagMask>(
+    row_v: &IntSlice<'_>,
+    conc_v: &IntSlice<'_>,
+    mask_s: &[u64],
+    index: &ConceptIndex,
+    n_flags: usize,
+    has_enclosing: bool,
+    dense_array_limit: usize,
+) -> Result<ExpandBucketRustOut, String> {
+    let n = row_v.len();
+    let total_windows = usize::from(has_enclosing) + n_flags;
+    let win_off = usize::from(has_enclosing);
+    let valid_flag_mask = if n_flags == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << n_flags) - 1
+    };
+    let slab_cap = if n < 4_096 {
+        EXPAND_SMALL_SLAB_CAP
+    } else {
+        EXPAND_SLAB_CAP
+    };
+
+    let n_dense = index.dense_to_orig.len();
+    let use_stamp_dedup = n_dense > 0 && n_dense <= dense_array_limit;
+    let seen_mode = if use_stamp_dedup {
+        ExpandSeenMode::DenseMask
+    } else if n_dense > 0
+        && total_windows.saturating_mul(n_dense.div_ceil(8)) <= EXPAND_BITSET_MAX_BYTES
+    {
+        ExpandSeenMode::DenseBitsets
+    } else {
+        ExpandSeenMode::HashOnly
+    };
+
+    // Parallel min/max row_id scan for large buckets
+    let (min_row, max_row) = if n >= EXPAND_PARALLEL_MIN_N {
+        let seg_len = (n / (rayon::current_num_threads() * 2).clamp(4, 128)).max(16_384);
+        let n_segs = n.div_ceil(seg_len);
+        (0..n_segs)
+            .into_par_iter()
+            .map(|s| {
+                let lo_i = s * seg_len;
+                let hi_i = (lo_i + seg_len).min(n);
+                let mut lo = row_v.get_i64(lo_i);
+                let mut hi = lo;
+                for pos in (lo_i + 1)..hi_i {
+                    let r = row_v.get_i64(pos);
+                    if r < lo {
+                        lo = r;
+                    }
+                    if r > hi {
+                        hi = r;
+                    }
+                }
+                (lo, hi)
+            })
+            .reduce(
+                || (i64::MAX, i64::MIN),
+                |(lo1, hi1), (lo2, hi2)| (lo1.min(lo2), hi1.max(hi2)),
+            )
+    } else {
+        let mut lo = row_v.get_i64(0);
+        let mut hi = lo;
+        for pos in 1..n {
+            let r = row_v.get_i64(pos);
+            if r < lo {
+                lo = r;
+            }
+            if r > hi {
+                hi = r;
+            }
+        }
+        (lo, hi)
+    };
+
+    if min_row < i64::from(i32::MIN) || max_row > i64::from(i32::MAX) {
+        return Err("row_id exceeds i32 range".to_string());
+    }
+
+    let row_span = max_row.abs_diff(min_row);
+    let worker_pool: std::sync::Mutex<Vec<ExpandWorkerState<M>>> =
+        std::sync::Mutex::new(Vec::new());
+    let make_worker = || {
+        ExpandWorkerState::<M>::new(
+            n_dense,
+            total_windows,
+            n_flags,
+            has_enclosing,
+            use_stamp_dedup,
+            seen_mode,
+        )
+    };
+
+    let block_res: Vec<BlockCompact> = if n >= EXPAND_PARALLEL_MIN_N
+        && row_span > 0
+        && row_span <= SORT_MAX_ROW_SPAN as u64
+    {
+        // Two-level parallel coarse row-range partition into ONE flat buffer (avoids concurrent munmap)
+        let max_parts = (rayon::current_num_threads() * 2).clamp(8, 128);
+        let n_parts = max_parts
+            .min((row_span + 1) as usize)
+            .min((n / 4_096).max(1))
+            .max(1);
+        let span_u64 = row_span + 1;
+        let width = span_u64.div_ceil(n_parts as u64).max(1);
+        let part_of = |r: i64| -> usize {
+            ((r.abs_diff(min_row) / width) as usize).min(n_parts - 1)
+        };
+
+        let n_segs = (n / 16_384).clamp(1, max_parts);
+        let seg_len = n.div_ceil(n_segs);
+        let seg_ranges: Vec<(usize, usize)> = (0..n_segs)
+            .map(|s| {
+                let lo = s * seg_len;
+                let hi = (lo + seg_len).min(n);
+                (lo, hi)
+            })
+            .filter(|&(lo, hi)| lo < hi)
+            .collect();
+
+        let seg_hist: Vec<Vec<usize>> = seg_ranges
+            .par_iter()
+            .map(|&(lo, hi)| {
+                let mut h = vec![0usize; n_parts];
+                if has_enclosing {
+                    for pos in lo..hi {
+                        h[part_of(row_v.get_i64(pos))] += 1;
+                    }
+                } else {
+                    for pos in lo..hi {
+                        if (mask_s[pos] & valid_flag_mask) != 0 {
+                            h[part_of(row_v.get_i64(pos))] += 1;
+                        }
+                    }
+                }
+                h
+            })
+            .collect();
+
+        let mut part_totals = vec![0usize; n_parts];
+        for h in &seg_hist {
+            for p in 0..n_parts {
+                part_totals[p] += h[p];
+            }
+        }
+        let total_kept: usize = part_totals.iter().sum();
+
+        let dummy_item = ConceptPartItem {
+            cid: 0,
+            mask: 0,
+            row_id: 0,
+        };
+        let mut parts_buf: Vec<ConceptPartItem> = vec![dummy_item; total_kept];
+        let mut part_offsets: Vec<(usize, usize)> = Vec::with_capacity(n_parts);
+        let mut seg_dests: Vec<Vec<&mut [ConceptPartItem]>> = (0..seg_ranges.len())
+            .map(|_| Vec::with_capacity(n_parts))
+            .collect();
+
+        {
+            let mut cursor_off = 0usize;
+            let mut rem_slice = parts_buf.as_mut_slice();
+            for (p, &pt) in part_totals.iter().enumerate() {
+                part_offsets.push((cursor_off, cursor_off + pt));
+                cursor_off += pt;
+                let (mut part_slice, next_rem) = rem_slice.split_at_mut(pt);
+                rem_slice = next_rem;
+                for (s_idx, hist) in seg_hist.iter().enumerate() {
+                    let (head, tail) = part_slice.split_at_mut(hist[p]);
+                    part_slice = tail;
+                    seg_dests[s_idx].push(head);
+                }
+            }
+        }
+
+        seg_ranges
+            .par_iter()
+            .zip(seg_dests.into_par_iter())
+            .for_each(|(&(lo, hi), mut dsts)| {
+                let mut cursors = vec![0usize; n_parts];
+                if has_enclosing {
+                    for (offset, &raw_m) in mask_s[lo..hi].iter().enumerate() {
+                        let pos = lo + offset;
+                        let r = row_v.get_i64(pos);
+                        let p = part_of(r);
+                        let dst_i = cursors[p];
+                        cursors[p] = dst_i + 1;
+                        dsts[p][dst_i] = ConceptPartItem {
+                            cid: conc_v.get_i64(pos),
+                            mask: raw_m & valid_flag_mask,
+                            row_id: r as i32,
+                        };
+                    }
+                } else {
+                    for (offset, &raw_m) in mask_s[lo..hi].iter().enumerate() {
+                        let m = raw_m & valid_flag_mask;
+                        if m == 0 {
+                            continue;
+                        }
+                        let pos = lo + offset;
+                        let r = row_v.get_i64(pos);
+                        let p = part_of(r);
+                        let dst_i = cursors[p];
+                        cursors[p] = dst_i + 1;
+                        dsts[p][dst_i] = ConceptPartItem {
+                            cid: conc_v.get_i64(pos),
+                            mask: m,
+                            row_id: r as i32,
+                        };
+                    }
+                }
+            });
+
+        let blocks: Vec<BlockCompact> = part_offsets
+            .par_iter()
+            .map(|&(ps, pe)| {
+                let mut st = worker_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                    .unwrap_or_else(make_worker);
+                let out = st.expand_part_items(
+                    &parts_buf[ps..pe],
+                    index,
+                    valid_flag_mask,
+                    total_windows,
+                    n_flags,
+                    has_enclosing,
+                    win_off,
+                    use_stamp_dedup,
+                    seen_mode,
+                    slab_cap,
+                );
+                worker_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(st);
+                out
+            })
+            .collect();
+        drop(parts_buf);
+        blocks
+    } else {
+        // Serial path for small buckets / single row_id, or par_sort fallback when row_span > SORT_MAX_ROW_SPAN
+        let mut order: Vec<usize> = vec![0usize; n];
+        let mut groups: Vec<(i32, usize, usize)> = Vec::new();
+        if row_span == 0 {
+            for (pos, slot) in order.iter_mut().enumerate() {
+                *slot = pos;
+            }
+            groups.push((min_row as i32, 0, n));
+        } else if row_span <= SORT_MAX_ROW_SPAN as u64 {
+            let span = (row_span + 1) as usize;
+            let mut counts = vec![0usize; span];
+            for pos in 0..n {
+                counts[row_v.get_i64(pos).abs_diff(min_row) as usize] += 1;
+            }
+            let mut acc = 0usize;
+            for (lr, slot) in counts.iter_mut().enumerate() {
+                let cnt = *slot;
+                *slot = acc;
+                if cnt > 0 {
+                    groups.push(((min_row + lr as i64) as i32, acc, acc + cnt));
+                    acc += cnt;
+                }
+            }
+            for pos in 0..n {
+                let lr = row_v.get_i64(pos).abs_diff(min_row) as usize;
+                let dst = counts[lr];
+                counts[lr] = dst + 1;
+                order[dst] = pos;
+            }
+        } else {
+            let mut pairs: Vec<(i64, usize)> = (0..n).map(|p| (row_v.get_i64(p), p)).collect();
+            pairs.par_sort_unstable_by_key(|&(r, _)| r);
+            let mut i = 0usize;
+            while i < n {
+                let r = pairs[i].0;
+                let s = i;
+                while i < n && pairs[i].0 == r {
+                    order[i] = pairs[i].1;
+                    i += 1;
+                }
+                groups.push((r as i32, s, i));
+            }
+        }
+
+        let run_group_slice = |group_slice: &[(i32, usize, usize)]| {
+            let mut st = worker_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .unwrap_or_else(make_worker);
+            let mut out = BlockCompact::new(total_windows, slab_cap);
+            for &(row_id, gs, ge) in group_slice {
+                st.process_row_iter(
+                    row_id,
+                    order[gs..ge]
+                        .iter()
+                        .map(|&pos| (conc_v.get_i64(pos), mask_s[pos])),
+                    index,
+                    valid_flag_mask,
+                    has_enclosing,
+                    n_flags,
+                    win_off,
+                    use_stamp_dedup,
+                    seen_mode,
+                    &mut out,
+                );
+            }
+            worker_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(st);
+            out
+        };
+
+        if n >= EXPAND_PARALLEL_MIN_N && groups.len() > 1 {
+            let target_blocks = (rayon::current_num_threads() * 2).clamp(16, 128);
+            let block_len = groups.len().div_ceil(target_blocks).max(1);
+            let blocks: Vec<&[(i32, usize, usize)]> = groups.chunks(block_len).collect();
+            blocks.into_par_iter().map(run_group_slice).collect()
+        } else {
+            vec![run_group_slice(&groups)]
+        }
+    };
+
+    // Materialize compact blocks into final (out_rows, out_keys) in parallel
+    let mut total_emitted = 0usize;
+    let mut out_rows_all: Vec<Vec<i32>> = Vec::with_capacity(total_windows);
+    let mut out_keys_all: Vec<Vec<i64>> = Vec::with_capacity(total_windows);
+    for w in 0..total_windows {
+        let cap: usize = block_res.iter().map(|b| b.keys[w].len()).sum();
+        total_emitted += cap;
+        out_rows_all.push(vec![0_i32; cap]);
+        out_keys_all.push(vec![0_i64; cap]);
+    }
+
+    type WinMutPair<'a> = (&'a mut [i32], &'a mut [i64]);
+    let mut block_dsts: Vec<Vec<WinMutPair<'_>>> = (0..block_res.len())
+        .map(|_| Vec::with_capacity(total_windows))
+        .collect();
+    for (w, (or, ok)) in out_rows_all
+        .iter_mut()
+        .zip(out_keys_all.iter_mut())
+        .enumerate()
+    {
+        let mut sr = or.as_mut_slice();
+        let mut sk = ok.as_mut_slice();
+        for (b_idx, b) in block_res.iter().enumerate() {
+            let len = b.keys[w].len();
+            let (hr, tr) = sr.split_at_mut(len);
+            let (hk, tk) = sk.split_at_mut(len);
+            sr = tr;
+            sk = tk;
+            block_dsts[b_idx].push((hr, hk));
+        }
+    }
+
+    let dense_to_orig = &index.dense_to_orig;
+    let materialize_block = |(block, dsts): (BlockCompact, Vec<WinMutPair<'_>>)| {
+        for (((runs_w, keys_w), extra_w), (dst_r, dst_k)) in block
+            .runs
+            .into_iter()
+            .zip(block.keys)
+            .zip(block.extra_keys)
+            .zip(dsts)
+        {
+            if dst_r.is_empty() {
+                continue;
+            }
+            let mut r_off = 0usize;
+            for (row_id, cnt) in runs_w {
+                let c = cnt as usize;
+                dst_r[r_off..r_off + c].fill(row_id);
+                r_off += c;
+            }
+            let mut k_off = 0usize;
+            if extra_w.is_empty() {
+                for chunk in keys_w.full.into_iter().chain(std::iter::once(keys_w.cur)) {
+                    let len = chunk.len();
+                    let dst_slice = &mut dst_k[k_off..k_off + len];
+                    for (dst, &d) in dst_slice.iter_mut().zip(chunk.iter()) {
+                        *dst = dense_to_orig[d as usize];
+                    }
+                    k_off += len;
+                }
+            } else {
+                let mut e_idx = 0usize;
+                for chunk in keys_w.full.into_iter().chain(std::iter::once(keys_w.cur)) {
+                    let len = chunk.len();
+                    let dst_slice = &mut dst_k[k_off..k_off + len];
+                    for (dst, &d) in dst_slice.iter_mut().zip(chunk.iter()) {
+                        if d != EXTRA_KEY_SENTINEL {
+                            *dst = dense_to_orig[d as usize];
+                        } else {
+                            *dst = extra_w[e_idx];
+                            e_idx += 1;
+                        }
+                    }
+                    k_off += len;
+                }
+            }
+        }
+    };
+
+    if total_emitted >= 32_768 && block_res.len() > 1 {
+        block_res
+            .into_par_iter()
+            .zip(block_dsts.into_par_iter())
+            .for_each(materialize_block);
+    } else {
+        for item in block_res.into_iter().zip(block_dsts.into_iter()) {
+            materialize_block(item);
+        }
+    }
+
+    let win_pairs: Vec<(Vec<i32>, Vec<i64>)> = out_rows_all.into_iter().zip(out_keys_all).collect();
+
+    // Merge worker uniqueness structures into sorted win_uniqs
+    let mut states = worker_pool.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut win_uniqs: Vec<Vec<i64>> = (0..total_windows).map(|_| Vec::new()).collect();
+    match seen_mode {
+        ExpandSeenMode::DenseMask => {
+            if !states.is_empty() {
+                if has_enclosing {
+                    let mut merged_enc = std::mem::take(&mut states[0].seen_enc);
+                    for st in &states[1..] {
+                        for (dst, &src) in merged_enc.iter_mut().zip(st.seen_enc.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    for (word_idx, &w_bits) in merged_enc.iter().enumerate() {
+                        let mut rem = w_bits;
+                        let base = word_idx << 6;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            win_uniqs[0].push(index.dense_to_orig[base + bit]);
+                            rem &= rem - 1;
+                        }
+                    }
+                }
+                if n_flags > 0 {
+                    let mut merged_flags = std::mem::take(&mut states[0].seen_flags);
+                    for st in &states[1..] {
+                        for (dst, &src) in merged_flags.iter_mut().zip(st.seen_flags.iter()) {
+                            dst.bitor_assign(src);
+                        }
+                    }
+                    for (d, &m) in merged_flags.iter().enumerate() {
+                        let mut rem = m.to_u64();
+                        if rem != 0 {
+                            let key = index.dense_to_orig[d];
+                            while rem != 0 {
+                                let b = rem.trailing_zeros() as usize;
+                                win_uniqs[win_off + b].push(key);
+                                rem &= rem - 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ExpandSeenMode::DenseBitsets => {
+            if !states.is_empty() {
+                for (w, u_vec) in win_uniqs.iter_mut().enumerate() {
+                    let mut merged = std::mem::take(&mut states[0].seen_bits[w]);
+                    for st in &states[1..] {
+                        for (dst, &src) in merged.iter_mut().zip(st.seen_bits[w].iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    for (word_idx, &w_bits) in merged.iter().enumerate() {
+                        let mut rem = w_bits;
+                        let base = word_idx << 6;
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            u_vec.push(index.dense_to_orig[base + bit]);
+                            rem &= rem - 1;
+                        }
+                    }
+                }
+            }
+        }
+        ExpandSeenMode::HashOnly => {}
+    }
+
+    for (w, u_vec) in win_uniqs.iter_mut().enumerate() {
+        let non_empty_cnt = states.iter().filter(|st| !st.extra_uniq[w].is_empty()).count();
+        if non_empty_cnt == 1 {
+            if let Some(st) = states.iter().find(|st| !st.extra_uniq[w].is_empty()) {
+                u_vec.extend(st.extra_uniq[w].iter().copied());
+                u_vec.sort_unstable();
+            }
+        } else if non_empty_cnt > 1 {
+            let mut merged_extra: FxHashSet<i64> = FxHashSet::default();
+            for st in &states {
+                for &k in &st.extra_uniq[w] {
+                    merged_extra.insert(k);
+                }
+            }
+            u_vec.extend(merged_extra);
+            u_vec.sort_unstable();
+        }
+    }
+
+    Ok((win_pairs, win_uniqs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_concept_bucket_with_index(
+    row_v: &IntSlice<'_>,
+    conc_v: &IntSlice<'_>,
+    mask_s: &[u64],
+    index: &ConceptIndex,
+    n_flags: usize,
+    has_enclosing: bool,
+    dense_array_limit: usize,
+) -> Result<ExpandBucketRustOut, String> {
+    if n_flags <= 8 {
+        expand_concept_bucket_typed::<u8>(
+            row_v,
+            conc_v,
+            mask_s,
+            index,
+            n_flags,
+            has_enclosing,
+            dense_array_limit,
+        )
+    } else {
+        expand_concept_bucket_typed::<u64>(
+            row_v,
+            conc_v,
+            mask_s,
+            index,
+            n_flags,
+            has_enclosing,
+            dense_array_limit,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_concept_bucket_core(
+    row_v: &IntSlice<'_>,
+    conc_v: &IntSlice<'_>,
+    mask_s: &[u64],
+    desc_s: &[i64],
+    off_s: &[i64],
+    anc_s: &[i64],
+    excl_s: Option<&[i64]>,
+    n_flags: usize,
+    has_enclosing: bool,
+    dense_array_limit: usize,
+) -> Result<ExpandBucketRustOut, String> {
+    let index = ConceptIndex::build(desc_s, off_s, anc_s, excl_s)?;
+    expand_concept_bucket_with_index(
+        row_v,
+        conc_v,
+        mask_s,
+        &index,
+        n_flags,
+        has_enclosing,
+        dense_array_limit,
+    )
+}
+
+fn validate_ancestor_csr(desc_s: &[i64], off_s: &[i64], anc_s: &[i64]) -> PyResult<()> {
+    if !desc_s.is_empty() {
+        if off_s.len() != desc_s.len() + 1 {
+            return Err(PyValueError::new_err(
+                "edge_offsets length must equal len(desc_keys) + 1",
+            ));
+        }
+        let max_anc = anc_s.len() as i64;
+        for i in 0..desc_s.len() {
+            let a = off_s[i];
+            let b = off_s[i + 1];
+            if a < 0 || b < a || b > max_anc {
+                return Err(PyValueError::new_err(
+                    "edge_offsets must be non-decreasing within edge_ancestors bounds",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reusable dense concept hierarchy index for expanding multiple row-partitioned buckets.
+#[pyclass]
+pub(crate) struct ConceptExpander {
+    index: ConceptIndex,
+}
+
+#[pymethods]
+impl ConceptExpander {
+    #[new]
+    #[pyo3(signature = (desc_keys, edge_offsets, edge_ancestors, excluded = None))]
+    fn new(
+        py: Python<'_>,
+        desc_keys: PyReadonlyArray1<'_, i64>,
+        edge_offsets: PyReadonlyArray1<'_, i64>,
+        edge_ancestors: PyReadonlyArray1<'_, i64>,
+        excluded: Option<PyReadonlyArray1<'_, i64>>,
+    ) -> PyResult<Self> {
+        let desc_s = cow_slice(&desc_keys);
+        let off_s = cow_slice(&edge_offsets);
+        let anc_s = cow_slice(&edge_ancestors);
+        let excl_s = excluded.as_ref().map(cow_slice);
+        validate_ancestor_csr(&desc_s, &off_s, &anc_s)?;
+        let index = py
+            .detach(|| ConceptIndex::build(&desc_s, &off_s, &anc_s, excl_s.as_deref()))
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { index })
+    }
+
+    #[pyo3(signature = (rows, concepts, masks, n_flags = 0, has_enclosing = true))]
+    fn expand_bucket<'py>(
+        &self,
+        py: Python<'py>,
+        rows: &Bound<'_, PyAny>,
+        concepts: &Bound<'_, PyAny>,
+        masks: PyReadonlyArray1<'_, u64>,
+        n_flags: usize,
+        has_enclosing: bool,
+    ) -> PyResult<ExpandBucketOut<'py>> {
+        if n_flags > 64 {
+            return Err(PyValueError::new_err("at most 64 window flags supported"));
+        }
+        let row_h = IntArray::extract(rows, "rows")?;
+        let conc_h = IntArray::extract(concepts, "concepts")?;
+        let row_v = row_h.view();
+        let conc_v = conc_h.view();
+        let mask_s = cow_slice(&masks);
+        let n = row_v.len();
+        if conc_v.len() != n || mask_s.len() != n {
+            return Err(PyValueError::new_err(
+                "rows, concepts, and masks must have the same length",
+            ));
+        }
+        let total_windows = usize::from(has_enclosing) + n_flags;
+        if total_windows == 0 || n == 0 {
+            let pairs = (0..total_windows)
+                .map(|_| {
+                    (
+                        PyArray1::from_vec(py, Vec::<i32>::new()),
+                        PyArray1::from_vec(py, Vec::<i64>::new()),
+                    )
+                })
+                .collect();
+            let uniqs = (0..total_windows)
+                .map(|_| PyArray1::from_vec(py, Vec::<i64>::new()))
+                .collect();
+            return Ok((pairs, uniqs));
+        }
+        let index = &self.index;
+        let expand_res = py.detach(|| {
+            expand_concept_bucket_with_index(
+                &row_v,
+                &conc_v,
+                &mask_s,
+                index,
+                n_flags,
+                has_enclosing,
+                EXPAND_DENSE_ARRAY_LIMIT,
+            )
+        });
+        let (win_pairs, win_uniqs) = expand_res.map_err(PyValueError::new_err)?;
+        let py_pairs = win_pairs
+            .into_iter()
+            .map(|(r, k)| (PyArray1::from_vec(py, r), PyArray1::from_vec(py, k)))
+            .collect();
+        let py_uniqs = win_uniqs
+            .into_iter()
+            .map(|u| PyArray1::from_vec(py, u))
+            .collect();
+        Ok((py_pairs, py_uniqs))
+    }
+}
+
 /// Expand and deduplicate one row-partitioned concept bucket across all windows in parallel.
 #[pyfunction]
 #[pyo3(signature = (rows, concepts, masks, desc_keys, edge_offsets, edge_ancestors, excluded = None, n_flags = 0, has_enclosing = true))]
@@ -5125,23 +6754,7 @@ pub(crate) fn expand_concept_bucket<'py>(
             "rows, concepts, and masks must have the same length",
         ));
     }
-    if !desc_s.is_empty() {
-        if off_s.len() != desc_s.len() + 1 {
-            return Err(PyValueError::new_err(
-                "edge_offsets length must equal len(desc_keys) + 1",
-            ));
-        }
-        let max_anc = anc_s.len() as i64;
-        for i in 0..desc_s.len() {
-            let a = off_s[i];
-            let b = off_s[i + 1];
-            if a < 0 || b < a || b > max_anc {
-                return Err(PyValueError::new_err(
-                    "edge_offsets must be non-decreasing within edge_ancestors bounds",
-                ));
-            }
-        }
-    }
+    validate_ancestor_csr(&desc_s, &off_s, &anc_s)?;
     let total_windows = usize::from(has_enclosing) + n_flags;
     if total_windows == 0 || n == 0 {
         let pairs = (0..total_windows)
@@ -5158,168 +6771,19 @@ pub(crate) fn expand_concept_bucket<'py>(
         return Ok((pairs, uniqs));
     }
 
-    let win_off = usize::from(has_enclosing);
-    let expand_res: Result<_, String> = py.detach(|| {
-        let mut desc_map: FxHashMap<i64, (usize, usize)> =
-            FxHashMap::with_capacity_and_hasher(desc_s.len(), Default::default());
-        for (i, &d) in desc_s.iter().enumerate() {
-            desc_map.insert(d, (off_s[i] as usize, off_s[i + 1] as usize));
-        }
-        let excl_set: FxHashSet<i64> = match &excl_s {
-            Some(es) => es.iter().copied().collect(),
-            None => FxHashSet::default(),
-        };
-
-        let mut min_row = row_v.get_i64(0);
-        let mut max_row = min_row;
-        for pos in 1..n {
-            let r = row_v.get_i64(pos);
-            if r < min_row {
-                min_row = r;
-            }
-            if r > max_row {
-                max_row = r;
-            }
-        }
-        if min_row < i64::from(i32::MIN) || max_row > i64::from(i32::MAX) {
-            return Err("row_id exceeds i32 range".to_string());
-        }
-
-        let mut order: Vec<usize> = vec![0usize; n];
-        let mut groups: Vec<(i32, usize, usize)> = Vec::new();
-        let row_span = max_row.abs_diff(min_row);
-        if row_span <= SORT_MAX_ROW_SPAN as u64 {
-            let span = (row_span + 1) as usize;
-            let mut counts = vec![0usize; span];
-            for pos in 0..n {
-                counts[row_v.get_i64(pos).abs_diff(min_row) as usize] += 1;
-            }
-            let mut offsets = vec![0usize; span];
-            let mut acc = 0usize;
-            for lr in 0..span {
-                offsets[lr] = acc;
-                let cnt = counts[lr];
-                if cnt > 0 {
-                    groups.push(((min_row + lr as i64) as i32, acc, acc + cnt));
-                }
-                acc += cnt;
-            }
-            let mut cursors = offsets;
-            for pos in 0..n {
-                let lr = row_v.get_i64(pos).abs_diff(min_row) as usize;
-                let dst = cursors[lr];
-                cursors[lr] = dst + 1;
-                order[dst] = pos;
-            }
-        } else {
-            let mut pairs: Vec<(i64, usize)> = (0..n).map(|p| (row_v.get_i64(p), p)).collect();
-            pairs.par_sort_unstable_by_key(|&(r, _)| r);
-            let mut i = 0usize;
-            while i < n {
-                let r = pairs[i].0;
-                let s = i;
-                while i < n && pairs[i].0 == r {
-                    order[i] = pairs[i].1;
-                    i += 1;
-                }
-                groups.push((r as i32, s, i));
-            }
-        }
-
-        let process_block = |group_slice: &[(i32, usize, usize)]| {
-            let mut b_rows: Vec<Vec<i32>> = (0..total_windows).map(|_| Vec::new()).collect();
-            let mut b_keys: Vec<Vec<i64>> = (0..total_windows).map(|_| Vec::new()).collect();
-            let mut b_uniq: Vec<FxHashSet<i64>> =
-                (0..total_windows).map(|_| FxHashSet::default()).collect();
-            let mut scratch: Vec<(i64, u64)> = Vec::with_capacity(256);
-
-            for &(row_id, gs, ge) in group_slice {
-                scratch.clear();
-                for &pos in &order[gs..ge] {
-                    let cid = conc_v.get_i64(pos);
-                    let mask = mask_s[pos];
-                    if !excl_set.contains(&cid) {
-                        scratch.push((cid, mask));
-                    }
-                    if let Some(&(e0, e1)) = desc_map.get(&cid) {
-                        for &anc in &anc_s[e0..e1] {
-                            scratch.push((anc, mask));
-                        }
-                    }
-                }
-                if scratch.is_empty() {
-                    continue;
-                }
-                scratch.sort_unstable_by_key(|&(k, _)| k);
-                let mut i = 0usize;
-                while i < scratch.len() {
-                    let key = scratch[i].0;
-                    let mut agg_mask = scratch[i].1;
-                    let mut j = i + 1;
-                    while j < scratch.len() && scratch[j].0 == key {
-                        agg_mask |= scratch[j].1;
-                        j += 1;
-                    }
-                    if has_enclosing {
-                        b_rows[0].push(row_id);
-                        b_keys[0].push(key);
-                        b_uniq[0].insert(key);
-                    }
-                    let mut rem = agg_mask;
-                    while rem != 0 {
-                        let b = rem.trailing_zeros() as usize;
-                        if b < n_flags {
-                            let w = win_off + b;
-                            b_rows[w].push(row_id);
-                            b_keys[w].push(key);
-                            b_uniq[w].insert(key);
-                        }
-                        rem &= rem - 1;
-                    }
-                    i = j;
-                }
-            }
-            (b_rows, b_keys, b_uniq)
-        };
-
-        let block_res: Vec<_> = if n >= 25_000 && groups.len() > 1 {
-            let block_len = (groups.len() / 64).clamp(64, 2048);
-            let blocks: Vec<&[(i32, usize, usize)]> = groups.chunks(block_len).collect();
-            blocks.into_par_iter().map(process_block).collect()
-        } else {
-            vec![process_block(&groups)]
-        };
-
-        let mut win_pairs: Vec<(Vec<i32>, Vec<i64>)> = Vec::with_capacity(total_windows);
-        let mut win_uniqs: Vec<Vec<i64>> = Vec::with_capacity(total_windows);
-        let mut out_rows_all: Vec<Vec<i32>> = Vec::with_capacity(total_windows);
-        let mut out_keys_all: Vec<Vec<i64>> = Vec::with_capacity(total_windows);
-        let mut global_uniqs: Vec<FxHashSet<i64>> =
-            (0..total_windows).map(|_| FxHashSet::default()).collect();
-
-        for w in 0..total_windows {
-            let cap: usize = block_res.iter().map(|b| b.0[w].len()).sum();
-            out_rows_all.push(Vec::with_capacity(cap));
-            out_keys_all.push(Vec::with_capacity(cap));
-        }
-        for (mut b_rows, mut b_keys, b_uniq) in block_res {
-            for w in 0..total_windows {
-                out_rows_all[w].append(&mut b_rows[w]);
-                out_keys_all[w].append(&mut b_keys[w]);
-                for k in &b_uniq[w] {
-                    global_uniqs[w].insert(*k);
-                }
-            }
-        }
-        for (r, k) in out_rows_all.into_iter().zip(out_keys_all) {
-            win_pairs.push((r, k));
-        }
-        for set in global_uniqs {
-            let mut u: Vec<i64> = set.into_iter().collect();
-            u.sort_unstable();
-            win_uniqs.push(u);
-        }
-        Ok((win_pairs, win_uniqs))
+    let expand_res = py.detach(|| {
+        expand_concept_bucket_core(
+            &row_v,
+            &conc_v,
+            &mask_s,
+            &desc_s,
+            &off_s,
+            &anc_s,
+            excl_s.as_deref(),
+            n_flags,
+            has_enclosing,
+            EXPAND_DENSE_ARRAY_LIMIT,
+        )
     });
     let (win_pairs, win_uniqs) = expand_res.map_err(PyValueError::new_err)?;
 
@@ -7984,5 +9448,314 @@ impl ParquetLinearDotAccumulator {
             self.eta[prev.rp as usize] += c;
         }
         Some(PyArray1::from_vec(py, std::mem::take(&mut self.eta)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_expand(
+        rows: &[i64],
+        concepts: &[i64],
+        masks: &[u64],
+        desc_s: &[i64],
+        off_s: &[i64],
+        anc_s: &[i64],
+        excl_s: Option<&[i64]>,
+        n_flags: usize,
+        has_enclosing: bool,
+    ) -> ExpandBucketRustOut {
+        let total_windows = usize::from(has_enclosing) + n_flags;
+        let win_off = usize::from(has_enclosing);
+        let mut desc_map: FxHashMap<i64, (usize, usize)> = FxHashMap::default();
+        for (i, &d) in desc_s.iter().enumerate() {
+            desc_map.insert(d, (off_s[i] as usize, off_s[i + 1] as usize));
+        }
+        let excl_set: FxHashSet<i64> = match excl_s {
+            Some(es) => es.iter().copied().collect(),
+            None => FxHashSet::default(),
+        };
+
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| rows[i]);
+
+        let mut win_pairs: Vec<(Vec<i32>, Vec<i64>)> =
+            (0..total_windows).map(|_| (Vec::new(), Vec::new())).collect();
+        let mut uniq_sets: Vec<FxHashSet<i64>> =
+            (0..total_windows).map(|_| FxHashSet::default()).collect();
+
+        let mut i = 0usize;
+        while i < order.len() {
+            let r = rows[order[i]] as i32;
+            let mut scratch: Vec<(i64, u64)> = Vec::new();
+            while i < order.len() && rows[order[i]] as i32 == r {
+                let pos = order[i];
+                let cid = concepts[pos];
+                let mask = masks[pos];
+                if !excl_set.contains(&cid) {
+                    scratch.push((cid, mask));
+                }
+                if let Some(&(e0, e1)) = desc_map.get(&cid) {
+                    for &anc in &anc_s[e0..e1] {
+                        scratch.push((anc, mask));
+                    }
+                }
+                i += 1;
+            }
+            scratch.sort_unstable_by_key(|&(k, _)| k);
+            let mut k_i = 0usize;
+            while k_i < scratch.len() {
+                let key = scratch[k_i].0;
+                let mut agg = scratch[k_i].1;
+                let mut k_j = k_i + 1;
+                while k_j < scratch.len() && scratch[k_j].0 == key {
+                    agg |= scratch[k_j].1;
+                    k_j += 1;
+                }
+                if has_enclosing {
+                    win_pairs[0].0.push(r);
+                    win_pairs[0].1.push(key);
+                    uniq_sets[0].insert(key);
+                }
+                let mut rem = agg;
+                while rem != 0 {
+                    let b = rem.trailing_zeros() as usize;
+                    if b < n_flags {
+                        let w = win_off + b;
+                        win_pairs[w].0.push(r);
+                        win_pairs[w].1.push(key);
+                        uniq_sets[w].insert(key);
+                    }
+                    rem &= rem - 1;
+                }
+                k_i = k_j;
+            }
+        }
+        let win_uniqs: Vec<Vec<i64>> = uniq_sets
+            .into_iter()
+            .map(|s| {
+                let mut v: Vec<i64> = s.into_iter().collect();
+                v.sort_unstable();
+                v
+            })
+            .collect();
+        (win_pairs, win_uniqs)
+    }
+
+    #[test]
+    fn expand_concept_bucket_edge_cases_match_reference() {
+        // Mix of indexed concepts, unindexed direct concepts, excluded concepts with kept ancestors,
+        // duplicate desc_keys (last wins), high mask bits >= n_flags, negative row_ids, ties.
+        let rows: Vec<i64> = vec![10, -5, 10, 0, -5, 10, 0, 2];
+        let concepts: Vec<i64> = vec![100, 200, 100, 999, 300, 200, 100, 500];
+        let masks: Vec<u64> = vec![0b001, 0b010, 0b100, 0b000, 0b111, 0b000, 0b010, 0b1000];
+        // Duplicate desc_key 100: first maps to [1000, 1001], second maps to [1002, 50].
+        // Concept 200 is excluded directly, but its ancestor 2000 must still be emitted.
+        // Concept 300 has 0 ancestors; 500 is unindexed and excluded; 999 is unindexed and kept.
+        let desc_s = vec![100, 200, 300, 100];
+        let off_s = vec![0, 2, 3, 3, 5];
+        let anc_s = vec![1000, 1001, 2000, 1002, 50];
+        let excl_s = vec![200, 500];
+
+        let row_v = IntSlice::I64(Cow::Borrowed(&rows));
+        let conc_v = IntSlice::I64(Cow::Borrowed(&concepts));
+
+        for &has_enclosing in &[false, true] {
+            for &n_flags in &[0usize, 2, 3, 9, 64] {
+                if !has_enclosing && n_flags == 0 {
+                    continue;
+                }
+                let expected = reference_expand(
+                    &rows,
+                    &concepts,
+                    &masks,
+                    &desc_s,
+                    &off_s,
+                    &anc_s,
+                    Some(&excl_s),
+                    n_flags,
+                    has_enclosing,
+                );
+                // Test both dense-array path and dense-sort fallback (limit = 0)
+                for &limit in &[EXPAND_DENSE_ARRAY_LIMIT, 0usize] {
+                    let actual = expand_concept_bucket_core(
+                        &row_v,
+                        &conc_v,
+                        &masks,
+                        &desc_s,
+                        &off_s,
+                        &anc_s,
+                        Some(&excl_s),
+                        n_flags,
+                        has_enclosing,
+                        limit,
+                    )
+                    .expect("expand_concept_bucket_core failed");
+                    assert_eq!(actual, expected, "mismatch enc={has_enclosing} flags={n_flags} limit={limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expand_concept_bucket_parallel_large_and_fallback_paths() {
+        // Exercises parallel coarse partition (>= 25_000 rows), u8 and u64 masks (n_flags=64),
+        // unindexed direct concepts merged with dense concepts, excluded concepts, and dense_array_limit=0.
+        let n = 30_000usize;
+        let mut rows = Vec::with_capacity(n);
+        let mut concepts = Vec::with_capacity(n);
+        let mut masks = Vec::with_capacity(n);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state
+        };
+
+        let n_desc = 200usize;
+        let desc_s: Vec<i64> = (1..=(n_desc as i64)).collect();
+        let mut off_s: Vec<i64> = vec![0];
+        let mut anc_s: Vec<i64> = Vec::new();
+        for d in 0..n_desc {
+            let deg = (d % 5) + 1;
+            for k in 0..deg {
+                anc_s.push(1000 + ((d * 7 + k * 13) % 60) as i64);
+            }
+            off_s.push(anc_s.len() as i64);
+        }
+        let excl_s: Vec<i64> = vec![1, 5, 10, 50_001];
+
+        for _ in 0..n {
+            rows.push((next_u64() % 1_500) as i64 - 200);
+            let r = next_u64() % 220;
+            let cid = if r < 200 {
+                (r + 1) as i64
+            } else {
+                50_000 + (r - 200) as i64 // unindexed direct concepts
+            };
+            concepts.push(cid);
+            // Set bits across full u64 range including bit 63
+            let m = (next_u64() & 0b111) | ((next_u64() & 1) << 63);
+            masks.push(m);
+        }
+
+        let row_v = IntSlice::I64(Cow::Borrowed(&rows));
+        let conc_v = IntSlice::I64(Cow::Borrowed(&concepts));
+
+        for &(has_enclosing, n_flags) in &[(true, 2usize), (false, 3), (true, 64), (true, 0)] {
+            let expected = reference_expand(
+                &rows,
+                &concepts,
+                &masks,
+                &desc_s,
+                &off_s,
+                &anc_s,
+                Some(&excl_s),
+                n_flags,
+                has_enclosing,
+            );
+            for &limit in &[EXPAND_DENSE_ARRAY_LIMIT, 0usize] {
+                let actual = expand_concept_bucket_core(
+                    &row_v,
+                    &conc_v,
+                    &masks,
+                    &desc_s,
+                    &off_s,
+                    &anc_s,
+                    Some(&excl_s),
+                    n_flags,
+                    has_enclosing,
+                    limit,
+                )
+                .expect("parallel expand failed");
+                assert_eq!(actual, expected, "parallel mismatch enc={has_enclosing} flags={n_flags} limit={limit}");
+            }
+        }
+
+        // Also test empty desc_s + large row_span (> SORT_MAX_ROW_SPAN) + single row_id
+        let sparse_rows: Vec<i64> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| if i % 1000 == 0 { 50_000_000 + r } else { r })
+            .collect();
+        let sparse_row_v = IntSlice::I64(Cow::Borrowed(&sparse_rows));
+        let expected_sparse = reference_expand(
+            &sparse_rows,
+            &concepts,
+            &masks,
+            &[],
+            &[],
+            &[],
+            Some(&excl_s),
+            2,
+            true,
+        );
+        let actual_sparse = expand_concept_bucket_core(
+            &sparse_row_v,
+            &conc_v,
+            &masks,
+            &[],
+            &[],
+            &[],
+            Some(&excl_s),
+            2,
+            true,
+            EXPAND_DENSE_ARRAY_LIMIT,
+        )
+        .expect("sparse empty-desc expand failed");
+        assert_eq!(actual_sparse, expected_sparse);
+
+        // Generation u16 wrap-around test (> 65_535 distinct row_ids in one bucket)
+        let n_wrap = 70_000usize;
+        let wrap_rows: Vec<i64> = (0..n_wrap as i64).collect();
+        let wrap_concs: Vec<i64> = (0..n_wrap).map(|i| ((i % 10) + 1) as i64).collect();
+        let wrap_masks: Vec<u64> = (0..n_wrap).map(|i| (i & 3) as u64).collect();
+        let wr_v = IntSlice::I64(Cow::Borrowed(&wrap_rows));
+        let wc_v = IntSlice::I64(Cow::Borrowed(&wrap_concs));
+        let expected_wrap = reference_expand(
+            &wrap_rows,
+            &wrap_concs,
+            &wrap_masks,
+            &desc_s,
+            &off_s,
+            &anc_s,
+            Some(&excl_s),
+            2,
+            true,
+        );
+        let actual_wrap = expand_concept_bucket_core(
+            &wr_v,
+            &wc_v,
+            &wrap_masks,
+            &desc_s,
+            &off_s,
+            &anc_s,
+            Some(&excl_s),
+            2,
+            true,
+            EXPAND_DENSE_ARRAY_LIMIT,
+        )
+        .expect("wrap expand failed");
+        assert_eq!(actual_wrap, expected_wrap);
+
+        // row_id out of i32 range error
+        let bad_rows = vec![i64::from(i32::MAX) + 1];
+        let bad_concs = vec![1_i64];
+        let bad_masks = vec![1_u64];
+        let err = expand_concept_bucket_core(
+            &IntSlice::I64(Cow::Borrowed(&bad_rows)),
+            &IntSlice::I64(Cow::Borrowed(&bad_concs)),
+            &bad_masks,
+            &desc_s,
+            &off_s,
+            &anc_s,
+            None,
+            1,
+            true,
+            EXPAND_DENSE_ARRAY_LIMIT,
+        )
+        .expect_err("expected i32 range error");
+        assert!(err.contains("i32 range"));
     }
 }
