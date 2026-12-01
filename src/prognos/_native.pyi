@@ -444,3 +444,87 @@ def survival_bootstrap_batch(
     groups: Sequence[tuple[Any, ...]],
     curve_grid: NDArray[Any],
 ) -> tuple[list[NDArray[np.float64]], NDArray[np.float64]]: ...
+def binary_bootstrap_pcg64(
+    states_hi: NDArray[np.uint64],
+    states_lo: NDArray[np.uint64],
+    incs_hi: NDArray[np.uint64],
+    incs_lo: NDArray[np.uint64],
+    n_persons: int,
+    groups: Sequence[tuple[Any, ...]],
+    smooth: tuple[Any, ...] | None,
+    curve_grid: NDArray[Any],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def survival_bootstrap_pcg64(
+    states_hi: NDArray[np.uint64],
+    states_lo: NDArray[np.uint64],
+    incs_hi: NDArray[np.uint64],
+    incs_lo: NDArray[np.uint64],
+    n_persons: int,
+    groups: Sequence[tuple[Any, ...]],
+    curve_grid: NDArray[Any],
+) -> tuple[list[NDArray[np.float64]], NDArray[np.float64]]: ...
+def build_concordance_native(
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    risk: NDArray[np.float64],
+    last: int,
+) -> tuple[
+    NDArray[np.int32],
+    NDArray[np.int64],
+    NDArray[np.int32],
+    int,
+    list[tuple[Any, ...]],
+    int,
+]: ...
+def parquet_build_csr(
+    path: str,
+    row_ids: NDArray[np.int64],
+    covariate_ids: NDArray[np.int64],
+    is_binary: NDArray[np.bool_],
+    all_cols_known: bool,
+    as_float32: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None: ...
+def remove_redundant_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    is_binary: NDArray[np.bool_],
+    missing_means_zero: NDArray[np.bool_],
+) -> tuple[NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]: ...
+def robust_scale_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    is_binary: NDArray[np.bool_],
+    missing_means_zero: NDArray[np.bool_],
+    skip_binary: bool,
+) -> tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]: ...
+def impute_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    missing_means_zero: NDArray[np.bool_],
+    strategy: str,
+) -> tuple[NDArray[np.int64], NDArray[np.float64]]: ...
+def simd_tier() -> str: ...
+def csr_matvec_f64(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    x: NDArray[np.float64],
+    intercept: float = 0.0,
+    present_offset: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]: ...
+def csr_rmatvec_f64(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    r: NDArray[np.float64],
+    n_cols: int,
+) -> NDArray[np.float64]: ...

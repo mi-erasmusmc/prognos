@@ -159,8 +159,10 @@ fn col_stats_typed<I: IdxVal, V: ScalarVal>(
     };
 
     if nnz >= 200_000 && n_cols > 0 && n_cols <= 2_000_000 {
-        let n_threads = rayon::current_num_threads().clamp(1, 8);
-        let step = (nnz / n_threads).clamp(32_768, MAX_CHUNK);
+        let bytes_per_worker = n_cols * (8 + 2 * std::mem::size_of::<V>());
+        let max_by_mem = (64_000_000 / bytes_per_worker.max(1)).max(1);
+        let n_threads = crate::simd::mem_bound_workers(32).min(max_by_mem);
+        let step = (nnz.div_ceil(n_threads)).clamp(32_768, MAX_CHUNK);
         let ranges: Vec<(usize, usize)> = (0..nnz)
             .step_by(step)
             .map(|s| (s, (s + step).min(nnz)))

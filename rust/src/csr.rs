@@ -1129,7 +1129,9 @@ pub(crate) fn normalize_max_csr<'py>(
 
     let largest = py.detach(|| {
         if nnz >= 200_000 && n_cols > 0 && n_cols <= 2_000_000 {
-            let chunk_size = (nnz / rayon::current_num_threads().max(1)).max(32_768);
+            let max_by_mem = (64_000_000 / (n_cols * std::mem::size_of::<f64>())).max(1);
+            let n_threads = crate::simd::mem_bound_workers(32).min(max_by_mem);
+            let chunk_size = (nnz.div_ceil(n_threads)).max(32_768);
             let partials: Vec<Vec<f64>> = (0..nnz)
                 .into_par_iter()
                 .step_by(chunk_size)
@@ -1254,8 +1256,9 @@ pub(crate) fn covariate_summary_csr<'py>(
 
     let (c_pos, c_neg, t_pos, s_pos, t_neg, s_neg) = py.detach(|| {
         let out = if data_v.len() >= 200_000 && n_cols > 0 && n_cols <= 2_000_000 {
-            let n_threads = rayon::current_num_threads().clamp(1, 8);
-            let step = (n_rows / n_threads).max(1);
+            let max_by_mem = (64_000_000 / (n_cols * 48)).max(1);
+            let n_threads = crate::simd::mem_bound_workers(32).min(max_by_mem);
+            let step = (n_rows.div_ceil(n_threads)).max(1);
             let ranges: Vec<(usize, usize)> = (0..n_rows)
                 .step_by(step)
                 .map(|r0| (r0, (r0 + step).min(n_rows)))
@@ -1561,7 +1564,7 @@ pub(crate) fn local_hist_workers(n_rows: usize) -> usize {
         return 0;
     }
     let max_by_mem = LOCAL_HIST_MEM_BUDGET / (n_rows * std::mem::size_of::<u32>());
-    rayon::current_num_threads().min(max_by_mem)
+    crate::simd::mem_bound_workers(48).min(max_by_mem)
 }
 
 pub(crate) fn reduce_u32_histograms_into(partials: &[Vec<u32>], counts: &mut [AtomicUsize]) {
@@ -1964,7 +1967,7 @@ fn scatter_unsorted_typed<I: CsrIndex, V: CsrVal>(
             w_end += 1;
         }
         let wave_segs = &segs[w_start..w_end];
-        let n_workers = rayon::current_num_threads().min(wave_segs.len()).max(1);
+        let n_workers = crate::simd::mem_bound_workers(48).min(wave_segs.len()).max(1);
         let segs_per_worker = wave_segs.len().div_ceil(n_workers);
         let mean = w_recs / (n_workers * n_buckets);
         let est_per_bucket = mean + mean / 6 + 32;
@@ -3176,8 +3179,9 @@ pub(crate) fn present_counts_csr<'py>(
         };
 
         if nnz >= 200_000 && n_cols > 0 && n_cols <= 2_000_000 {
-            let n_threads = rayon::current_num_threads().clamp(1, 8);
-            let step = (nnz / n_threads).max(32_768);
+            let max_by_mem = (64_000_000 / (n_cols * std::mem::size_of::<i64>())).max(1);
+            let n_threads = crate::simd::mem_bound_workers(32).min(max_by_mem);
+            let step = (nnz.div_ceil(n_threads)).max(32_768);
             let ranges: Vec<(usize, usize)> = (0..nnz)
                 .step_by(step)
                 .map(|start| (start, (start + step).min(nnz)))

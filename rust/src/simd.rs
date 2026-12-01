@@ -4,6 +4,8 @@
 //! AVX2 + FMA, and portable scalar/NEON paths inside a single binary wheel. Supports the optional
 //! `PROGNOS_SIMD=auto|avx512|avx2|scalar` environment override for A/B benchmarking and diagnostics.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use pyo3::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +16,15 @@ pub(crate) enum SimdTier {
     #[cfg(all(target_arch = "x86_64", has_avx512))]
     Avx512,
 }
+
+const TIER_UNINIT: u8 = 0;
+const TIER_SCALAR: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const TIER_AVX2: u8 = 2;
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+const TIER_AVX512: u8 = 3;
+
+static CACHED_TIER: AtomicU8 = AtomicU8::new(TIER_UNINIT);
 
 impl SimdTier {
     #[inline]
@@ -35,6 +46,28 @@ impl SimdTier {
             Self::Avx512 => "avx512",
         }
     }
+
+    #[inline]
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Scalar => TIER_SCALAR,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Fma => TIER_AVX2,
+            #[cfg(all(target_arch = "x86_64", has_avx512))]
+            Self::Avx512 => TIER_AVX512,
+        }
+    }
+
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            #[cfg(all(target_arch = "x86_64", has_avx512))]
+            TIER_AVX512 => Self::Avx512,
+            #[cfg(target_arch = "x86_64")]
+            TIER_AVX2 => Self::Avx2Fma,
+            _ => Self::Scalar,
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -52,11 +85,12 @@ fn cpu_has_avx512() -> bool {
         && std::arch::is_x86_feature_detected!("avx512vl")
 }
 
-/// Detect active SIMD tier, honoring optional `PROGNOS_SIMD=auto|avx512|avx2|scalar`.
+/// Detect active SIMD tier from CPUID + optional `PROGNOS_SIMD=auto|avx512|avx2|scalar`
+/// and refresh the process-wide atomic cache (call once at top-level PyO3 entry points).
 #[inline]
 pub(crate) fn detect_simd_tier() -> SimdTier {
     let forced = std::env::var("PROGNOS_SIMD").ok();
-    match forced.as_deref().map(str::trim) {
+    let tier = match forced.as_deref().map(str::trim) {
         Some(s) if s.eq_ignore_ascii_case("scalar") => SimdTier::Scalar,
         #[cfg(target_arch = "x86_64")]
         Some(s) if s.eq_ignore_ascii_case("avx2") => {
@@ -79,14 +113,29 @@ pub(crate) fn detect_simd_tier() -> SimdTier {
         _ => {
             #[cfg(all(target_arch = "x86_64", has_avx512))]
             if cpu_has_avx512() {
+                CACHED_TIER.store(TIER_AVX512, Ordering::Relaxed);
                 return SimdTier::Avx512;
             }
             #[cfg(target_arch = "x86_64")]
             if cpu_has_avx2_fma() {
+                CACHED_TIER.store(TIER_AVX2, Ordering::Relaxed);
                 return SimdTier::Avx2Fma;
             }
             SimdTier::Scalar
         }
+    };
+    CACHED_TIER.store(tier.to_u8(), Ordering::Relaxed);
+    tier
+}
+
+/// Fast lock-free inner-loop SIMD tier lookup (~0.3 ns relaxed load).
+#[inline(always)]
+pub(crate) fn active_simd_tier() -> SimdTier {
+    let v = CACHED_TIER.load(Ordering::Relaxed);
+    if v != TIER_UNINIT {
+        SimdTier::from_u8(v)
+    } else {
+        detect_simd_tier()
     }
 }
 

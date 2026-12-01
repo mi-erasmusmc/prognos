@@ -945,7 +945,7 @@ pub(crate) fn parquet_covariate_summary<'py>(
         let mut stitcher = SeamStitcher::new();
         let bytes_per_rg = n_cols.saturating_mul(48).max(1);
         let mem_win = (256 * 1024 * 1024 / bytes_per_rg).max(1);
-        let win = max_threads.clamp(1, 16).min(mem_win);
+        let win = max_threads.clamp(1, 48).min(mem_win);
 
         let record_one = |cell: PendingCell,
                           cp_v: &mut [i64],
@@ -1263,7 +1263,7 @@ pub(crate) fn parquet_multi_fold_stats<'py>(
             .saturating_mul(n_buckets.saturating_mul(33) + if has_grad { n_splits * 8 } else { 0 })
             .max(1);
         let mem_win = (256 * 1024 * 1024 / bytes_per_rg).max(1);
-        let win = max_threads.clamp(1, 16).min(mem_win);
+        let win = max_threads.clamp(1, 48).min(mem_win);
 
         let scan_one = |&g: &usize| {
             let mut bp = vec![0_i64; n_buckets * n_cols];
@@ -1527,7 +1527,7 @@ pub(crate) fn parquet_stream_csc_bands(
                 .sum();
             (tot_rg_rows as usize / active_rgs.len()).max(1)
         };
-        let win = (32_000_000 / avg_rg_rows).clamp(1, max_threads.clamp(1, 8));
+        let win = (32_000_000 / avg_rg_rows).clamp(1, max_threads.clamp(1, 32));
         let n_bands = streamer.n_bands();
         let mut stitcher = SeamStitcher::new();
 
@@ -1773,7 +1773,7 @@ pub(crate) fn parquet_linear_dot<'py>(
 
         let mut eta = vec![0.0_f64; n_rows];
         let mut stitcher = SeamStitcher::new();
-        let win = max_threads.clamp(1, 16);
+        let win = max_threads.clamp(1, 48);
 
         let scan_one = |&g: &usize| {
             let mut updates: Vec<(i32, f64)> = Vec::new();
@@ -2219,7 +2219,7 @@ fn parquet_fill_unsorted_typed<I: CsrIndex, V: ParquetVal>(
             w_end += 1;
         }
         let wave_rgs = &active_rgs[w_start..w_end];
-        let n_workers = rayon::current_num_threads().min(wave_rgs.len()).max(1);
+        let n_workers = crate::simd::mem_bound_workers(48).min(wave_rgs.len()).max(1);
         let rgs_per_worker = wave_rgs.len().div_ceil(n_workers);
         let mean = w_kept / (n_workers * n_buckets);
         let est_per_bucket = mean + mean / 6 + 32;

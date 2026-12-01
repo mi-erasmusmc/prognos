@@ -1987,6 +1987,17 @@ def test_pcg64_bootstrap_and_tiled_ibs_parity(monkeypatch: pytest.MonkeyPatch) -
                 ),
             )
             assert_eval_close(ev_nat, ev_py)
+            for tier_env in ("avx2", "scalar"):
+                with monkeypatch.context() as mp:
+                    mp.setenv("PROGNOS_SIMD", tier_env)
+                    ev_tier = pg.evaluate(
+                        preds,
+                        bootstrap_samples=35,
+                        subgroups=("sex", "age_group"),
+                        detail=detail,
+                        seed=19,
+                    )
+                assert_eval_close(ev_tier, ev_py)
 
 
 def test_parallel_csr_table_stream_and_parquet_parity(

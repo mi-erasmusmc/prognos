@@ -861,7 +861,7 @@ def compute_multifold_parquet_stats(
         is_binary,
         absence_is_unknown,
         fold_residuals=fold_residuals,
-        max_threads=max(1, min(int(max_threads), 16)),
+        max_threads=max(1, min(int(max_threads), 48)),
     )
     if splits is None:
         return None
@@ -984,7 +984,7 @@ def preload_cyclops_from_parquet(
             is_binary,
             absence_is_unknown,
             fold_residuals=None if residual is None else [residual],
-            max_threads=max(1, min(int(max_threads), 16)),
+            max_threads=max(1, min(int(max_threads), 48)),
         )
         if fast_splits is not None:
             finished_stats = fast_splits[0]
@@ -1137,7 +1137,7 @@ def preload_cyclops_from_parquet(
             band_starts,
             inv_order=inv_order,
             spill_dir=spill_dir,
-            max_threads=max(1, min(int(max_threads), 8)),
+            max_threads=max(1, min(int(max_threads), 32)),
         )
         if streamer is not None:
             if prof:
@@ -1405,7 +1405,7 @@ def stream_linear_predictor_from_parquet(
         kept_binary,
         kept_scale,
         kept_weights,
-        max_threads=max(1, min(int(max_threads), 16)),
+        max_threads=max(1, min(int(max_threads), 48)),
     )
     if eta is None:
         with pq.ParquetFile(source) as pf:
