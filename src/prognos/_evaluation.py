@@ -1163,6 +1163,17 @@ def _subgroup_levels(table: pa.Table, variable: str) -> list[tuple[str, NDArray[
         column = table["age"]
         if column.null_count == len(column):
             return []
+        if pa.types.is_integer(column.type) and column.null_count == 0:
+            age_i = column.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            band_i = (age_i // 10) * 10
+            lo_min, lo_max = int(np.min(band_i)), int(np.max(band_i))
+            if lo_max - lo_min <= 2_000:
+                levels: list[tuple[str, NDArray[np.intp]]] = []
+                for lo_v in range(lo_min, lo_max + 1, 10):
+                    rows = np.flatnonzero(band_i == lo_v)
+                    if rows.size:
+                        levels.append((f"age_group={lo_v}-{lo_v + 9}", rows))
+                return levels
         age = column.cast(pa.float64()).to_numpy(zero_copy_only=False)
         known = np.isfinite(age)
         band = np.where(known, np.floor(np.where(known, age, 0.0) / 10.0) * 10.0, -1.0)
@@ -1176,18 +1187,29 @@ def _subgroup_levels(table: pa.Table, variable: str) -> list[tuple[str, NDArray[
     column = table[variable]
     if column.null_count == len(column):
         return []
-    if pa.types.is_dictionary(column.type):
-        column = column.cast(column.type.value_type)
-    if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
-        column = column.cast(pa.string())
-    enc = column.combine_chunks().dictionary_encode()
+    enc: pa.DictionaryArray[Any, Any] | None = None
+    if pa.types.is_dictionary(column.type) and (
+        pa.types.is_string(column.type.value_type)
+        or pa.types.is_large_string(column.type.value_type)
+    ):
+        cand = column.unify_dictionaries().combine_chunks()
+        if isinstance(cand, pa.DictionaryArray):
+            raw_dict = cand.dictionary.to_pylist()
+            if all(v is not None for v in raw_dict) and len(set(raw_dict)) == len(raw_dict):
+                enc = cand
+    if enc is None:
+        if pa.types.is_dictionary(column.type):
+            column = column.cast(column.type.value_type)
+        if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+            column = column.cast(pa.string())
+        enc = column.combine_chunks().dictionary_encode()
     dict_vals = [str(v) for v in enc.dictionary.to_pylist()]
     if not dict_vals:
         return []
-    codes = np.asarray(
-        enc.indices.fill_null(pa.scalar(-1, type=enc.indices.type)).to_numpy(zero_copy_only=False),
-        dtype=np.int32,
-    )
+    indices = enc.indices
+    if indices.null_count > 0:
+        indices = indices.fill_null(pa.scalar(-1, type=indices.type))
+    codes = np.asarray(indices.to_numpy(zero_copy_only=False), dtype=np.int32)
     order = sorted(range(len(dict_vals)), key=lambda i: dict_vals[i])
     result: list[tuple[str, NDArray[np.intp]]] = []
     for i in order:
@@ -1452,6 +1474,26 @@ def _empty_thresholds_table() -> pa.Table:
     )
 
 
+def _person_index(person_ids: NDArray[Any]) -> tuple[NDArray[np.intp], int]:
+    """Map person IDs to dense ``0..n_persons - 1`` indices matching ``np.unique``."""
+    n = int(person_ids.size)
+    if n == 0:
+        return np.zeros(0, dtype=np.intp), 0
+    if n == 1:
+        return np.zeros(1, dtype=np.intp), 1
+    if np.issubdtype(person_ids.dtype, np.integer):
+        if bool(np.all(person_ids[1:] > person_ids[:-1])):
+            return np.arange(n, dtype=np.intp), n
+        if bool(np.all(person_ids[1:] >= person_ids[:-1])):
+            idx = np.empty(n, dtype=np.intp)
+            idx[0] = 0
+            np.cumsum(person_ids[1:] != person_ids[:-1], out=idx[1:])
+            return idx, int(idx[-1]) + 1
+    _, inv = np.unique(person_ids, return_inverse=True)
+    idx = inv.reshape(-1).astype(np.intp)
+    return idx, int(np.max(idx)) + 1
+
+
 def _evaluate_binary(
     predictions: Predictions,
     *,
@@ -1469,9 +1511,7 @@ def _evaluate_binary(
     risk = table["risk"].to_numpy(zero_copy_only=False).astype(np.float64)
     outcome = table["outcome"].to_numpy(zero_copy_only=False).astype(bool)
     person_ids = table["person_id"].to_numpy(zero_copy_only=False)
-    _, person_index = np.unique(person_ids, return_inverse=True)
-    person_index = person_index.reshape(-1).astype(np.intp)
-    n_persons = int(np.max(person_index)) + 1 if person_index.size else 0
+    person_index, n_persons = _person_index(person_ids)
 
     sub_levels: list[tuple[str, NDArray[np.intp]]] = []
     for variable in dict.fromkeys(subgroups):
@@ -1489,7 +1529,10 @@ def _evaluate_binary(
         return name, k, k.metrics()
 
     work_items: list[tuple[str | None, NDArray[np.intp] | None]] = [(None, None), *sub_levels]
-    with _single_thread_blas():
+    init_blas_cm = (
+        contextlib.nullcontext() if native_module() is not None else _single_thread_blas()
+    )
+    with init_blas_cm:
         if len(work_items) >= 2 and risk.size >= 20_000:
             n_init_workers = min(len(work_items), os.cpu_count() or 1, 8)
             with ThreadPoolExecutor(max_workers=n_init_workers) as pool:
@@ -1512,8 +1555,11 @@ def _evaluate_binary(
     smoothed = np.full(len(SMOOTHED_METRICS), np.nan)
     curve = np.full(CURVE_GRID.size, np.nan)
     smoothed_reason: str | None = None
+    main = groups[0][1]
     if full_detail:
-        smoother = SmoothedCalibration(risk, outcome, person_index)
+        smoother = SmoothedCalibration._from_sorted(
+            main._risk, main._y, main._person, order=None, starts=main._starts
+        )
         smoothed, curve, smoothed_reason = smoother.estimate()
 
     days_at_risk = table["days_at_risk"].to_numpy(zero_copy_only=False).astype(np.int64)
@@ -1672,7 +1718,9 @@ def _evaluate_binary(
 
     if full_detail:
         assert smoother is not None
-        binned = calibration_by_risk_group(risk, outcome, confidence_level)
+        binned = calibration_by_risk_group(
+            risk, outcome, confidence_level, _sorted=(main._risk, main._y)
+        )
         n_rows = len(binned["risk_group"])
         calibration = pa.table(
             {
@@ -1700,7 +1748,7 @@ def _evaluate_binary(
                 "n": pa.array(smoother.support(), pa.int64()),
             }
         )
-        grid = threshold_table(risk, outcome)
+        grid = threshold_table(risk, outcome, _sorted=(main._risk, main._y))
         thresholds = pa.table(
             {
                 "horizon": pa.nulls(len(grid["threshold"]), pa.int64()),
@@ -1782,9 +1830,7 @@ def _evaluate_survival(
     risks = np.column_stack([column(f"risk_{h}") for h in horizons])
     grid_risks = np.column_stack([column(f"risk_grid_{g}") for g in grid]) if grid else None
     person_ids = table["person_id"].to_numpy(zero_copy_only=False)
-    _, person_index = np.unique(person_ids, return_inverse=True)
-    person_index = person_index.reshape(-1).astype(np.intp)
-    n_persons = int(np.max(person_index)) + 1 if person_index.size else 0
+    person_index, n_persons = _person_index(person_ids)
 
     def kernel(rows: NDArray[np.intp] | None, *, smoothed: bool) -> SurvivalKernel:
         if rows is None:
@@ -1818,7 +1864,10 @@ def _evaluate_survival(
         (None, None, full_detail),
         *((name, rows, False) for name, rows in sub_levels_s),
     ]
-    with _single_thread_blas():
+    init_blas_cm = (
+        contextlib.nullcontext() if native_module() is not None else _single_thread_blas()
+    )
+    with init_blas_cm:
         if len(surv_work) >= 2 and day.size >= 20_000:
             n_init_workers = min(len(surv_work), os.cpu_count() or 1, 8)
             with ThreadPoolExecutor(max_workers=n_init_workers) as pool:
@@ -2011,7 +2060,14 @@ def _evaluate_survival(
         for h in horizons
     }
     if full_detail:
-        calibration = _survival_calibration(risks, day, event, horizons, confidence_level)
+        calibration = _survival_calibration(
+            risks,
+            day,
+            event,
+            horizons,
+            confidence_level,
+            orders=[p.order for p in main._prepared],
+        )
         curve = points[0].curves
         defined = np.isfinite(curve)
         n_curve = len(horizons) * CURVE_GRID.size
@@ -2064,13 +2120,18 @@ def _survival_calibration(
     event: NDArray[np.bool_],
     horizons: Sequence[int],
     confidence_level: float,
+    *,
+    orders: Sequence[NDArray[np.int32 | np.intp]] | None = None,
 ) -> pa.Table:
     """Return the calibration table of a survival evaluation: one set of groups per horizon."""
     import pyarrow as pa
 
     parts = []
     for k, h in enumerate(horizons):
-        binned = survival_calibration_by_risk_group(risks[:, k], day, event, h, confidence_level)
+        order_k = None if orders is None else orders[k]
+        binned = survival_calibration_by_risk_group(
+            risks[:, k], day, event, h, confidence_level, _order=order_k
+        )
         n_rows = len(binned["risk_group"])
         parts.append(
             pa.table(

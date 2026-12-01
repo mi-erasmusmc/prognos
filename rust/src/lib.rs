@@ -51,6 +51,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metrics::survival_metrics_weighted, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_bootstrap_batch, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_bootstrap_pcg64, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::argsort_f64_stable, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::build_survival_grid_brier, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::build_binary_step0_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::binary_point_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::build_cloglog_rows_native, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::survival_point_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::survival_decile_calibration, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::remove_redundant_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::robust_scale_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::impute_csr, m)?)?;

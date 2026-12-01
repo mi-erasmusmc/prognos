@@ -2444,3 +2444,269 @@ def test_survival_fast_precomp_ties_and_no_grid_parity(
             atol=1e-11,
             equal_nan=True,
         )
+
+
+def test_target9_b0_point_setup_and_tables_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Target #9 B=0 point kernels, parallel stable argsort, lazy caches,
+    decile calibration, and O(N) threshold tables match pure-Python exactly."""
+    from prognos._evaluation import _person_index, evaluate
+    from prognos._metrics import (
+        calibration_by_risk_group,
+        survival_calibration_by_risk_group,
+        survival_threshold_table,
+        threshold_table,
+    )
+    from prognos._model import Predictions
+
+    native = native_module()
+    assert native is not None
+
+    # 1. argsort_f64_stable edge cases & parallel path (>= 65_536)
+    edge_vals = np.array(
+        [
+            np.nan,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            np.inf,
+            -np.inf,
+            0.0,
+            -0.0,
+            np.nan,
+            1e-320,
+            -1e-320,
+            0.5,
+            0.5,
+        ],
+        dtype=np.float64,
+    )
+    assert np.array_equal(
+        native.argsort_f64_stable(edge_vals), np.argsort(edge_vals, kind="stable")
+    )
+    rng = np.random.default_rng(202609)
+    big_ties = np.round(rng.uniform(-2.0, 2.0, size=70_000), 2)
+    big_ties[1234] = -0.0
+    big_ties[5678] = 0.0
+    big_ties[9999] = np.nan
+    assert np.array_equal(native.argsort_f64_stable(big_ties), np.argsort(big_ties, kind="stable"))
+
+    # 2. _person_index fast paths vs np.unique
+    for ids in (
+        np.empty(0, dtype=np.int64),
+        np.array([42], dtype=np.int64),
+        np.array([10, 20, 30, 40], dtype=np.int64),
+        np.array([10, 10, 25, 25, 25, 99], dtype=np.int64),
+        np.array([50, 10, 50, 20], dtype=np.int64),
+        np.array(["b", "a", "b", "c"]),
+    ):
+        got_idx, got_n = _person_index(ids)
+        _, ref_inv = np.unique(ids, return_inverse=True)
+        ref_idx = ref_inv.reshape(-1).astype(np.intp)
+        ref_n = int(np.max(ref_idx)) + 1 if ref_idx.size else 0
+        assert got_n == ref_n
+        assert np.array_equal(got_idx, ref_idx)
+
+    # 3. Binary B=0 (full + metrics_only + lazy step0_cache -> bootstrap)
+    n_b = 5_000
+    b_risk = np.round(rng.uniform(0.01, 0.99, size=n_b), 3)
+    b_out = rng.random(n_b) < b_risk
+    b_persons = np.sort(rng.integers(0, 4_200, size=n_b, dtype=np.int64))
+    b_preds = Predictions._create(
+        pa.table(
+            {
+                "row_id": pa.array(np.arange(n_b), pa.int64()),
+                "person_id": pa.array(b_persons, pa.int64()),
+                "index_date": pa.array(np.zeros(n_b, dtype="datetime64[D]"), pa.date32()),
+                "outcome": pa.array(b_out),
+                "days_at_risk": pa.array(np.full(n_b, 365, dtype=np.int32), pa.int32()),
+                "age": pa.array(rng.integers(25, 85, n_b), pa.int16()),
+                "sex": pa.array(
+                    np.where(np.arange(n_b) % 2 == 0, "female", "male")
+                ).dictionary_encode(),
+                "risk": pa.array(b_risk),
+            }
+        ),
+        outcome_type="binary",  # type: ignore[arg-type]
+        horizons=(365,),
+        label="test",
+    )
+    kb = BinaryKernel(b_risk, b_out, _person_index(b_persons)[0])
+    kb.metrics()
+    assert kb._step0_cache is None
+    _ = kb._ensure_step0_cache()
+    assert kb._step0_cache is not None
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            nat_b, py_b = _both(
+                mp,
+                lambda: evaluate(
+                    b_preds, bootstrap_samples=0, subgroups=("sex", "age_group"), detail="full"
+                ),
+            )
+        for col in ("metric", "subgroup", "horizon", "reason"):
+            assert nat_b.metrics[col].to_pylist() == py_b.metrics[col].to_pylist()
+        assert np.allclose(
+            _float_col(nat_b.metrics, "value"),
+            _float_col(py_b.metrics, "value"),
+            rtol=1e-10,
+            atol=1e-10,
+            equal_nan=True,
+        )
+        for tbl_name in ("calibration", "calibration_curve", "thresholds"):
+            tn, tp = getattr(nat_b, tbl_name), getattr(py_b, tbl_name)
+            assert tn.column_names == tp.column_names
+            for col in tn.column_names:
+                if pa.types.is_floating(tn.schema.field(col).type):
+                    assert np.allclose(
+                        _float_col(tn, col),
+                        _float_col(tp, col),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        equal_nan=True,
+                    )
+                else:
+                    assert tn[col].to_pylist() == tp[col].to_pylist()
+
+    # Unsorted / duplicate thresholds parity on binary & survival threshold tables
+    unsorted_t = np.array([0.8, 0.2, 0.5, 0.2, 0.05], dtype=np.float64)
+    sorted_t = np.array([0.05, 0.2, 0.2, 0.5, 0.8], dtype=np.float64)
+    t_unsorted = threshold_table(b_risk, b_out, thresholds=unsorted_t)
+    t_sorted_fast = threshold_table(b_risk, b_out, thresholds=sorted_t, _sorted=(kb._risk, kb._y))
+    t_sorted_plain = threshold_table(b_risk, b_out, thresholds=sorted_t)
+    for k_col in t_sorted_plain:
+        assert np.allclose(
+            t_sorted_fast[k_col], t_sorted_plain[k_col], rtol=0, atol=1e-14, equal_nan=True
+        )
+    # Reordering unsorted_t back to sorted order must match
+    perm_t = [4, 1, 3, 2, 0]
+    for k_col in t_sorted_plain:
+        assert np.allclose(
+            t_unsorted[k_col][perm_t], t_sorted_plain[k_col], rtol=0, atol=1e-14, equal_nan=True
+        )
+
+    # calibration_by_risk_group presorted vs plain with heavy ties
+    heavy_ties = np.round(rng.uniform(0.0, 1.0, size=1000), 1)
+    heavy_out = rng.random(1000) < 0.3
+    kb_ties = BinaryKernel(heavy_ties, heavy_out)
+    cal_fast = calibration_by_risk_group(
+        heavy_ties, heavy_out, 0.95, _sorted=(kb_ties._risk, kb_ties._y)
+    )
+    cal_plain = calibration_by_risk_group(heavy_ties, heavy_out, 0.95)
+    for k_col in cal_plain:
+        assert np.allclose(
+            cal_fast[k_col], cal_plain[k_col], rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+
+    # 4. Survival B=0 (monotone & non-monotone horizon risks, ties, lazy _rows -> bootstrap)
+    n_s = 5_000
+    lp = rng.normal(scale=0.8, size=n_s)
+    t_ev = rng.exponential(900.0 / np.exp(lp))
+    t_cn = rng.uniform(30.0, 420.0, n_s)
+    day = np.minimum(np.maximum(1, np.ceil(np.minimum(t_ev, t_cn))).astype(np.int64), 365)
+    ev = (t_ev <= t_cn) & (day <= 365)
+    horizons = (180, 365)
+    grid = (60, 120, 180, 240, 300, 365)
+    r_180 = np.clip(-np.expm1(-(180 / 900.0) * np.exp(lp)), 1e-6, 1.0 - 1e-6)
+    # Non-monotone perturbation at horizon 365 exercises the non-reuse fallback branch too
+    r_365 = np.clip(
+        -np.expm1(-(365 / 900.0) * np.exp(lp + rng.normal(scale=0.15, size=n_s))),
+        1e-6,
+        1.0 - 1e-6,
+    )
+    s_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(n_s), pa.int64()),
+        "person_id": pa.array(np.arange(n_s), pa.int64()),
+        "index_date": pa.array(np.zeros(n_s, dtype="datetime64[D]"), pa.date32()),
+        "outcome": pa.array(ev),
+        "days_at_risk": pa.array(day, pa.int32()),
+        "age": pa.array(rng.integers(25, 85, n_s), pa.int16()),
+        "sex": pa.array(np.where(np.arange(n_s) % 2 == 0, "female", "male")).dictionary_encode(),
+        "risk_180": pa.array(r_180),
+        "risk_365": pa.array(r_365),
+    }
+    for g in grid:
+        s_cols[f"risk_grid_{g}"] = pa.array(
+            np.clip(-np.expm1(-(g / 900.0) * np.exp(lp)), 1e-6, 1.0 - 1e-6)
+        )
+    s_preds = Predictions._create(
+        pa.table(s_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+        grid=grid,
+    )
+
+    ks = SurvivalKernel(
+        day,
+        ev,
+        np.column_stack([r_180, r_365]),
+        horizons,
+        grid_risks=np.column_stack([s_cols[f"risk_grid_{g}"].to_numpy() for g in grid]),
+        grid=grid,
+        smoothed=True,
+    )
+    ks.metrics()
+    assert all(r is None for r in ks._rows)
+    assert ks._native_cache is None
+    _ = ks._native_spec()
+    assert all(r is not None for r in ks._rows)
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            nat_s, py_s = _both(
+                mp,
+                lambda: evaluate(
+                    s_preds, bootstrap_samples=0, subgroups=("sex", "age_group"), detail="full"
+                ),
+            )
+        for col in ("metric", "subgroup", "horizon", "reason"):
+            assert nat_s.metrics[col].to_pylist() == py_s.metrics[col].to_pylist()
+        assert np.allclose(
+            _float_col(nat_s.metrics, "value"),
+            _float_col(py_s.metrics, "value"),
+            rtol=1e-10,
+            atol=1e-10,
+            equal_nan=True,
+        )
+        for tbl_name in ("calibration", "calibration_curve", "thresholds"):
+            tn, tp = getattr(nat_s, tbl_name), getattr(py_s, tbl_name)
+            assert tn.column_names == tp.column_names
+            for col in tn.column_names:
+                if pa.types.is_floating(tn.schema.field(col).type):
+                    assert np.allclose(
+                        _float_col(tn, col),
+                        _float_col(tp, col),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        equal_nan=True,
+                    )
+                else:
+                    assert tn[col].to_pylist() == tp[col].to_pylist()
+
+    # survival_calibration_by_risk_group when a decile has zero follow-up to horizon
+    day_early = day.copy()
+    ev_early = ev.copy()
+    top_mask = r_365 >= np.quantile(r_365, 0.9)
+    day_early[top_mask] = 50
+    ev_early[top_mask] = False
+    nat_dec, py_dec = _both(
+        monkeypatch,
+        lambda: survival_calibration_by_risk_group(r_365, day_early, ev_early, 365, 0.95),
+    )
+    for k_col in py_dec:
+        assert np.allclose(nat_dec[k_col], py_dec[k_col], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # survival_threshold_table sorted vs unsorted thresholds
+    case_h = ev & (day <= 180)
+    ctrl_h = ~case_h & (day >= 180)
+    wt_h = np.where(case_h, 1.3, np.where(ctrl_h, 1.1, 0.0))
+    st_sorted = survival_threshold_table(r_180, case_h, ctrl_h, wt_h, thresholds=sorted_t)
+    st_unsorted = survival_threshold_table(r_180, case_h, ctrl_h, wt_h, thresholds=unsorted_t)
+    for k_col in st_sorted:
+        assert np.allclose(
+            st_unsorted[k_col][perm_t], st_sorted[k_col], rtol=1e-12, atol=1e-12, equal_nan=True
+        )

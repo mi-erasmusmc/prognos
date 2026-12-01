@@ -324,7 +324,7 @@ def binary_metrics_weighted(
     start_slope_b: float,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def smoothed_calibration_weighted(
-    counts: NDArray[Any],
+    counts: NDArray[Any] | None,
     weights: NDArray[Any] | None,
     person: NDArray[Any],
     order: NDArray[Any] | None,
@@ -528,3 +528,81 @@ def csr_rmatvec_f64(
     r: NDArray[np.float64],
     n_cols: int,
 ) -> NDArray[np.float64]: ...
+def argsort_f64_stable(values: NDArray[np.float64]) -> NDArray[Any]: ...
+def build_survival_grid_brier(
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    event_idx: NDArray[np.int64],
+    event_day: NDArray[np.int64],
+    grid: Sequence[int],
+    grid_risks: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+def build_binary_step0_cache(
+    x_g: NDArray[np.float64],
+    intercept: float,
+    slope_a: float,
+    slope_b: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def binary_point_metrics(
+    risk: NDArray[np.float64],
+    y: NDArray[np.float64],
+    x_g: NDArray[np.float64],
+    starts: NDArray[Any],
+    logloss: NDArray[np.float64],
+    has_ties: bool,
+    extreme: int,
+) -> tuple[NDArray[np.float64], NDArray[np.uint8], float, float, float]: ...
+def build_cloglog_rows_native(
+    case_x: NDArray[np.float64],
+    control_x: NDArray[np.float64],
+    a_i: float,
+    a_s: float,
+    b_s: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def survival_point_metrics(
+    person: NDArray[Any],
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    event_idx: NDArray[np.int64],
+    event_day: NDArray[np.int64],
+    size: int,
+    horizons: Sequence[int],
+    last_risk: NDArray[np.float64],
+    conc_key: NDArray[Any],
+    conc_events: NDArray[np.int64],
+    conc_event_key: NDArray[Any],
+    conc_n_keys: int,
+    conc_levels: Sequence[tuple[Any, ...]],
+    max_later: int,
+    grid: Sequence[int],
+    grid_case: NDArray[np.float64],
+    grid_control: NDArray[np.float64],
+    h_scalars: Sequence[tuple[int, bool, int, float, float, float]],
+    h_arrays: Sequence[tuple[tuple[Any, ...], tuple[Any, ...]]],
+    h_smooth: Sequence[tuple[Any, ...]] | None,
+    smoothed: bool,
+    curve_grid: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.uint8],
+    int,
+    NDArray[np.float64],
+    list[tuple[bool, float, float, float]],
+]: ...
+def survival_decile_calibration(
+    risk: NDArray[np.float64],
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    horizon: int,
+    cuts: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int64],
+]: ...

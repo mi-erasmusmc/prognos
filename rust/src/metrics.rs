@@ -1638,6 +1638,246 @@ mod avx2 {
         }
         (brier, i0, s0, s1, s2, min_x, max_x)
     }
+
+    /// 4-wide exact logistic log-likelihood, gradient, and Hessian for point-estimate Newton fits.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn logistic_state_avx2<const SLOPE: bool>(
+        n_g: &[f64],
+        pos_g: &[f64],
+        x_g: &[f64],
+        a: f64,
+        b: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = n_g.len().min(pos_g.len()).min(x_g.len());
+        let pn = n_g.as_ptr();
+        let pp = pos_g.as_ptr();
+        let px = x_g.as_ptr();
+        let va = _mm256_set1_pd(a);
+        let vb = _mm256_set1_pd(b);
+        let vzero = _mm256_setzero_pd();
+        let vone = _mm256_set1_pd(1.0);
+        let vsmall = _mm256_set1_pd(1e-2);
+        let vneg708 = _mm256_set1_pd(-708.0);
+        let vabs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64));
+        let vsign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+
+        let mut ll_a = _mm256_setzero_pd();
+        let mut g0_a = _mm256_setzero_pd();
+        let mut g1_a = _mm256_setzero_pd();
+        let mut h00_a = _mm256_setzero_pd();
+        let mut h01_a = _mm256_setzero_pd();
+        let mut h11_a = _mm256_setzero_pd();
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let ni = _mm256_loadu_pd(pn.add(i));
+            let py = _mm256_loadu_pd(pp.add(i));
+            let xi = _mm256_loadu_pd(px.add(i));
+            let eta = if SLOPE {
+                _mm256_fmadd_pd(vb, xi, va)
+            } else {
+                _mm256_add_pd(va, xi)
+            };
+            let abs_eta = _mm256_and_pd(eta, vabs_mask);
+            let neg_abs = _mm256_xor_pd(abs_eta, vsign_mask);
+            let in_range = _mm256_cmp_pd::<_CMP_GT_OQ>(neg_abs, vneg708);
+            let e_clamped = fast_exp_pd(_mm256_max_pd(neg_abs, vneg708));
+            let e = _mm256_and_pd(e_clamped, in_range);
+            let inv = _mm256_div_pd(vone, _mm256_add_pd(vone, e));
+            let is_neg = _mm256_cmp_pd::<_CMP_LT_OQ>(eta, vzero);
+            let p = _mm256_blendv_pd(inv, _mm256_mul_pd(e, inv), is_neg);
+            let is_sm = _mm256_cmp_pd::<_CMP_LT_OQ>(e, vsmall);
+            let ln1pe = _mm256_blendv_pd(
+                fast_ln_pd(_mm256_add_pd(vone, e)),
+                fast_ln1p_small_pd(e),
+                is_sm,
+            );
+            let l1p = _mm256_add_pd(_mm256_max_pd(eta, vzero), ln1pe);
+            ll_a = _mm256_add_pd(ll_a, _mm256_fnmadd_pd(ni, l1p, _mm256_mul_pd(py, eta)));
+            let r = _mm256_fnmadd_pd(ni, p, py);
+            let v = _mm256_mul_pd(ni, _mm256_mul_pd(e, _mm256_mul_pd(inv, inv)));
+            g0_a = _mm256_add_pd(g0_a, r);
+            h00_a = _mm256_add_pd(h00_a, v);
+            if SLOPE {
+                g1_a = _mm256_fmadd_pd(r, xi, g1_a);
+                let vx = _mm256_mul_pd(v, xi);
+                h01_a = _mm256_add_pd(h01_a, vx);
+                h11_a = _mm256_fmadd_pd(vx, xi, h11_a);
+            }
+            i += 4;
+        }
+        let mut ll = hsum256(ll_a);
+        let mut g0 = hsum256(g0_a);
+        let mut g1 = if SLOPE { hsum256(g1_a) } else { 0.0 };
+        let mut h00 = hsum256(h00_a);
+        let mut h01 = if SLOPE { hsum256(h01_a) } else { 0.0 };
+        let mut h11 = if SLOPE { hsum256(h11_a) } else { 0.0 };
+        while i < n {
+            let ni = *pn.add(i);
+            let py = *pp.add(i);
+            let xi = *px.add(i);
+            let eta = if SLOPE { a + b * xi } else { a + xi };
+            let (l1p, p) = super::log1pexp_and_sigmoid(eta);
+            let ni_p = ni * p;
+            let r = py - ni_p;
+            let v = ni_p * (1.0 - p);
+            ll += py * eta - ni * l1p;
+            g0 += r;
+            h00 += v;
+            if SLOPE {
+                let vx = v * xi;
+                g1 += r * xi;
+                h01 += vx;
+                h11 += vx * xi;
+            }
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
+    }
+
+    /// 4-wide direct cloglog controls `sum w * exp(clamp(a + b*x, -700, 100))` for point fits.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn cloglog_controls_direct_avx2<const SLOPE: bool>(
+        xn: &[f64],
+        wn: &[f64],
+        a: f64,
+        b: f64,
+    ) -> (f64, f64, f64) {
+        let n = xn.len().min(wn.len());
+        let px = xn.as_ptr();
+        let pw = wn.as_ptr();
+        let va = _mm256_set1_pd(a);
+        let vb = _mm256_set1_pd(b);
+        let vmin = _mm256_set1_pd(-700.0);
+        let vmax = _mm256_set1_pd(100.0);
+        let mut s0_a = _mm256_setzero_pd();
+        let mut s1_a = _mm256_setzero_pd();
+        let mut s2_a = _mm256_setzero_pd();
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let xi = _mm256_loadu_pd(px.add(i));
+            let wi = _mm256_loadu_pd(pw.add(i));
+            let raw_eta = if SLOPE {
+                _mm256_fmadd_pd(vb, xi, va)
+            } else {
+                _mm256_add_pd(va, xi)
+            };
+            let eta = _mm256_min_pd(_mm256_max_pd(raw_eta, vmin), vmax);
+            let vn = _mm256_mul_pd(wi, fast_exp_pd(eta));
+            s0_a = _mm256_add_pd(s0_a, vn);
+            if SLOPE {
+                let vx = _mm256_mul_pd(vn, xi);
+                s1_a = _mm256_add_pd(s1_a, vx);
+                s2_a = _mm256_fmadd_pd(vx, xi, s2_a);
+            }
+            i += 4;
+        }
+        let mut s0 = hsum256(s0_a);
+        let mut s1 = if SLOPE { hsum256(s1_a) } else { 0.0 };
+        let mut s2 = if SLOPE { hsum256(s2_a) } else { 0.0 };
+        while i < n {
+            let xi = *px.add(i);
+            let eta = (if SLOPE { a + b * xi } else { a + xi }).clamp(-700.0, 100.0);
+            let vn = *pw.add(i) * eta.exp();
+            s0 += vn;
+            if SLOPE {
+                let vx = vn * xi;
+                s1 += vx;
+                s2 += vx * xi;
+            }
+            i += 1;
+        }
+        (s0, s1, s2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn fill_binary_step0_avx2(
+        x_g: &[f64],
+        a_i: f64,
+        a_s: f64,
+        b_s: f64,
+        l1p_i: &mut [f64],
+        p_i: &mut [f64],
+        l1p_s: &mut [f64],
+        p_s: &mut [f64],
+    ) {
+        let n = x_g.len();
+        let px = x_g.as_ptr();
+        let pli = l1p_i.as_mut_ptr();
+        let ppi = p_i.as_mut_ptr();
+        let pls = l1p_s.as_mut_ptr();
+        let pps = p_s.as_mut_ptr();
+        let vai = _mm256_set1_pd(a_i);
+        let vas = _mm256_set1_pd(a_s);
+        let vbs = _mm256_set1_pd(b_s);
+        let vzero = _mm256_setzero_pd();
+        let vone = _mm256_set1_pd(1.0);
+        let vsmall = _mm256_set1_pd(1e-2);
+        let vneg708 = _mm256_set1_pd(-708.0);
+        let vabs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64));
+        let vsign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+
+        let full = n & !3;
+        let mut i = 0usize;
+        while i < full {
+            let xi = _mm256_loadu_pd(px.add(i));
+            // Intercept
+            let eta1 = _mm256_add_pd(vai, xi);
+            let neg_abs1 = _mm256_xor_pd(_mm256_and_pd(eta1, vabs_mask), vsign_mask);
+            let e1 = _mm256_and_pd(
+                fast_exp_pd(_mm256_max_pd(neg_abs1, vneg708)),
+                _mm256_cmp_pd::<_CMP_GT_OQ>(neg_abs1, vneg708),
+            );
+            let inv1 = _mm256_div_pd(vone, _mm256_add_pd(vone, e1));
+            let p1 = _mm256_blendv_pd(
+                inv1,
+                _mm256_mul_pd(e1, inv1),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(eta1, vzero),
+            );
+            let ln1 = _mm256_blendv_pd(
+                fast_ln_pd(_mm256_add_pd(vone, e1)),
+                fast_ln1p_small_pd(e1),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(e1, vsmall),
+            );
+            _mm256_storeu_pd(pli.add(i), _mm256_add_pd(_mm256_max_pd(eta1, vzero), ln1));
+            _mm256_storeu_pd(ppi.add(i), p1);
+
+            // Slope
+            let eta2 = _mm256_fmadd_pd(vbs, xi, vas);
+            let neg_abs2 = _mm256_xor_pd(_mm256_and_pd(eta2, vabs_mask), vsign_mask);
+            let e2 = _mm256_and_pd(
+                fast_exp_pd(_mm256_max_pd(neg_abs2, vneg708)),
+                _mm256_cmp_pd::<_CMP_GT_OQ>(neg_abs2, vneg708),
+            );
+            let inv2 = _mm256_div_pd(vone, _mm256_add_pd(vone, e2));
+            let p2 = _mm256_blendv_pd(
+                inv2,
+                _mm256_mul_pd(e2, inv2),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(eta2, vzero),
+            );
+            let ln2 = _mm256_blendv_pd(
+                fast_ln_pd(_mm256_add_pd(vone, e2)),
+                fast_ln1p_small_pd(e2),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(e2, vsmall),
+            );
+            _mm256_storeu_pd(pls.add(i), _mm256_add_pd(_mm256_max_pd(eta2, vzero), ln2));
+            _mm256_storeu_pd(pps.add(i), p2);
+            i += 4;
+        }
+        while i < n {
+            let xi = *px.add(i);
+            let (l1, p1) = super::log1pexp_and_sigmoid(a_i + xi);
+            let (l2, p2) = super::log1pexp_and_sigmoid(a_s + b_s * xi);
+            *pli.add(i) = l1;
+            *ppi.add(i) = p1;
+            *pls.add(i) = l2;
+            *pps.add(i) = p2;
+            i += 1;
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", has_avx512))]
@@ -2937,6 +3177,263 @@ mod avx512 {
             i += 1;
         }
         (brier, i0, s0, s1, s2, min_x, max_x)
+    }
+
+    /// 8-wide exact logistic log-likelihood, gradient, and Hessian for point-estimate Newton fits.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    pub(super) unsafe fn logistic_state_avx512<const SLOPE: bool>(
+        n_g: &[f64],
+        pos_g: &[f64],
+        x_g: &[f64],
+        a: f64,
+        b: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n = n_g.len().min(pos_g.len()).min(x_g.len());
+        let pn = n_g.as_ptr();
+        let pp = pos_g.as_ptr();
+        let px = x_g.as_ptr();
+        let va = _mm512_set1_pd(a);
+        let vb = _mm512_set1_pd(b);
+        let vzero = _mm512_setzero_pd();
+        let vone = _mm512_set1_pd(1.0);
+        let vsmall = _mm512_set1_pd(1e-2);
+        let vneg708 = _mm512_set1_pd(-708.0);
+        let vabs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+        let vsign_mask = _mm512_set1_epi64(i64::MIN);
+
+        let mut ll_a = _mm512_setzero_pd();
+        let mut g0_a = _mm512_setzero_pd();
+        let mut g1_a = _mm512_setzero_pd();
+        let mut h00_a = _mm512_setzero_pd();
+        let mut h01_a = _mm512_setzero_pd();
+        let mut h11_a = _mm512_setzero_pd();
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let ni = _mm512_loadu_pd(pn.add(i));
+            let py = _mm512_loadu_pd(pp.add(i));
+            let xi = _mm512_loadu_pd(px.add(i));
+            let eta = if SLOPE {
+                _mm512_fmadd_pd(vb, xi, va)
+            } else {
+                _mm512_add_pd(va, xi)
+            };
+            let neg_abs = _mm512_castsi512_pd(_mm512_xor_si512(
+                _mm512_and_si512(_mm512_castpd_si512(eta), vabs_mask),
+                vsign_mask,
+            ));
+            let in_range = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(neg_abs, vneg708);
+            let e = _mm512_maskz_mov_pd(in_range, fast_exp_pd(_mm512_max_pd(neg_abs, vneg708)));
+            let inv = _mm512_div_pd(vone, _mm512_add_pd(vone, e));
+            let is_neg = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(eta, vzero);
+            let p = _mm512_mask_mul_pd(inv, is_neg, e, inv);
+            let is_sm = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(e, vsmall);
+            let ln1pe = _mm512_mask_blend_pd(
+                is_sm,
+                fast_ln_pd(_mm512_add_pd(vone, e)),
+                fast_ln1p_small_pd(e),
+            );
+            let l1p = _mm512_add_pd(_mm512_max_pd(eta, vzero), ln1pe);
+            ll_a = _mm512_add_pd(ll_a, _mm512_fnmadd_pd(ni, l1p, _mm512_mul_pd(py, eta)));
+            let r = _mm512_fnmadd_pd(ni, p, py);
+            let v = _mm512_mul_pd(ni, _mm512_mul_pd(e, _mm512_mul_pd(inv, inv)));
+            g0_a = _mm512_add_pd(g0_a, r);
+            h00_a = _mm512_add_pd(h00_a, v);
+            if SLOPE {
+                g1_a = _mm512_fmadd_pd(r, xi, g1_a);
+                let vx = _mm512_mul_pd(v, xi);
+                h01_a = _mm512_add_pd(h01_a, vx);
+                h11_a = _mm512_fmadd_pd(vx, xi, h11_a);
+            }
+            i += 8;
+        }
+        let mut ll = _mm512_reduce_add_pd(ll_a);
+        let mut g0 = _mm512_reduce_add_pd(g0_a);
+        let mut g1 = if SLOPE {
+            _mm512_reduce_add_pd(g1_a)
+        } else {
+            0.0
+        };
+        let mut h00 = _mm512_reduce_add_pd(h00_a);
+        let mut h01 = if SLOPE {
+            _mm512_reduce_add_pd(h01_a)
+        } else {
+            0.0
+        };
+        let mut h11 = if SLOPE {
+            _mm512_reduce_add_pd(h11_a)
+        } else {
+            0.0
+        };
+        while i < n {
+            let ni = *pn.add(i);
+            let py = *pp.add(i);
+            let xi = *px.add(i);
+            let eta = if SLOPE { a + b * xi } else { a + xi };
+            let (l1p, p) = super::log1pexp_and_sigmoid(eta);
+            let ni_p = ni * p;
+            let r = py - ni_p;
+            let v = ni_p * (1.0 - p);
+            ll += py * eta - ni * l1p;
+            g0 += r;
+            h00 += v;
+            if SLOPE {
+                let vx = v * xi;
+                g1 += r * xi;
+                h01 += vx;
+                h11 += vx * xi;
+            }
+            i += 1;
+        }
+        (ll, g0, g1, h00, h01, h11)
+    }
+
+    /// 8-wide direct cloglog controls `sum w * exp(clamp(a + b*x, -700, 100))` for point fits.
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    pub(super) unsafe fn cloglog_controls_direct_avx512<const SLOPE: bool>(
+        xn: &[f64],
+        wn: &[f64],
+        a: f64,
+        b: f64,
+    ) -> (f64, f64, f64) {
+        let n = xn.len().min(wn.len());
+        let px = xn.as_ptr();
+        let pw = wn.as_ptr();
+        let va = _mm512_set1_pd(a);
+        let vb = _mm512_set1_pd(b);
+        let vmin = _mm512_set1_pd(-700.0);
+        let vmax = _mm512_set1_pd(100.0);
+        let mut s0_a = _mm512_setzero_pd();
+        let mut s1_a = _mm512_setzero_pd();
+        let mut s2_a = _mm512_setzero_pd();
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let xi = _mm512_loadu_pd(px.add(i));
+            let wi = _mm512_loadu_pd(pw.add(i));
+            let raw_eta = if SLOPE {
+                _mm512_fmadd_pd(vb, xi, va)
+            } else {
+                _mm512_add_pd(va, xi)
+            };
+            let eta = _mm512_min_pd(_mm512_max_pd(raw_eta, vmin), vmax);
+            let vn = _mm512_mul_pd(wi, fast_exp_pd(eta));
+            s0_a = _mm512_add_pd(s0_a, vn);
+            if SLOPE {
+                let vx = _mm512_mul_pd(vn, xi);
+                s1_a = _mm512_add_pd(s1_a, vx);
+                s2_a = _mm512_fmadd_pd(vx, xi, s2_a);
+            }
+            i += 8;
+        }
+        let mut s0 = _mm512_reduce_add_pd(s0_a);
+        let mut s1 = if SLOPE {
+            _mm512_reduce_add_pd(s1_a)
+        } else {
+            0.0
+        };
+        let mut s2 = if SLOPE {
+            _mm512_reduce_add_pd(s2_a)
+        } else {
+            0.0
+        };
+        while i < n {
+            let xi = *px.add(i);
+            let eta = (if SLOPE { a + b * xi } else { a + xi }).clamp(-700.0, 100.0);
+            let vn = *pw.add(i) * eta.exp();
+            s0 += vn;
+            if SLOPE {
+                let vx = vn * xi;
+                s1 += vx;
+                s2 += vx * xi;
+            }
+            i += 1;
+        }
+        (s0, s1, s2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl")]
+    pub(super) unsafe fn fill_binary_step0_avx512(
+        x_g: &[f64],
+        a_i: f64,
+        a_s: f64,
+        b_s: f64,
+        l1p_i: &mut [f64],
+        p_i: &mut [f64],
+        l1p_s: &mut [f64],
+        p_s: &mut [f64],
+    ) {
+        let n = x_g.len();
+        let px = x_g.as_ptr();
+        let pli = l1p_i.as_mut_ptr();
+        let ppi = p_i.as_mut_ptr();
+        let pls = l1p_s.as_mut_ptr();
+        let pps = p_s.as_mut_ptr();
+        let vai = _mm512_set1_pd(a_i);
+        let vas = _mm512_set1_pd(a_s);
+        let vbs = _mm512_set1_pd(b_s);
+        let vzero = _mm512_setzero_pd();
+        let vone = _mm512_set1_pd(1.0);
+        let vsmall = _mm512_set1_pd(1e-2);
+        let vneg708 = _mm512_set1_pd(-708.0);
+        let vabs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+        let vsign_mask = _mm512_set1_epi64(i64::MIN);
+
+        let full = n & !7;
+        let mut i = 0usize;
+        while i < full {
+            let xi = _mm512_loadu_pd(px.add(i));
+            let eta1 = _mm512_add_pd(vai, xi);
+            let neg_abs1 = _mm512_castsi512_pd(_mm512_xor_si512(
+                _mm512_and_si512(_mm512_castpd_si512(eta1), vabs_mask),
+                vsign_mask,
+            ));
+            let e1 = _mm512_maskz_mov_pd(
+                _mm512_cmp_pd_mask::<_CMP_GT_OQ>(neg_abs1, vneg708),
+                fast_exp_pd(_mm512_max_pd(neg_abs1, vneg708)),
+            );
+            let inv1 = _mm512_div_pd(vone, _mm512_add_pd(vone, e1));
+            let p1 = _mm512_mask_mul_pd(inv1, _mm512_cmp_pd_mask::<_CMP_LT_OQ>(eta1, vzero), e1, inv1);
+            let ln1 = _mm512_mask_blend_pd(
+                _mm512_cmp_pd_mask::<_CMP_LT_OQ>(e1, vsmall),
+                fast_ln_pd(_mm512_add_pd(vone, e1)),
+                fast_ln1p_small_pd(e1),
+            );
+            _mm512_storeu_pd(pli.add(i), _mm512_add_pd(_mm512_max_pd(eta1, vzero), ln1));
+            _mm512_storeu_pd(ppi.add(i), p1);
+
+            let eta2 = _mm512_fmadd_pd(vbs, xi, vas);
+            let neg_abs2 = _mm512_castsi512_pd(_mm512_xor_si512(
+                _mm512_and_si512(_mm512_castpd_si512(eta2), vabs_mask),
+                vsign_mask,
+            ));
+            let e2 = _mm512_maskz_mov_pd(
+                _mm512_cmp_pd_mask::<_CMP_GT_OQ>(neg_abs2, vneg708),
+                fast_exp_pd(_mm512_max_pd(neg_abs2, vneg708)),
+            );
+            let inv2 = _mm512_div_pd(vone, _mm512_add_pd(vone, e2));
+            let p2 = _mm512_mask_mul_pd(inv2, _mm512_cmp_pd_mask::<_CMP_LT_OQ>(eta2, vzero), e2, inv2);
+            let ln2 = _mm512_mask_blend_pd(
+                _mm512_cmp_pd_mask::<_CMP_LT_OQ>(e2, vsmall),
+                fast_ln_pd(_mm512_add_pd(vone, e2)),
+                fast_ln1p_small_pd(e2),
+            );
+            _mm512_storeu_pd(pls.add(i), _mm512_add_pd(_mm512_max_pd(eta2, vzero), ln2));
+            _mm512_storeu_pd(pps.add(i), p2);
+            i += 8;
+        }
+        while i < n {
+            let xi = *px.add(i);
+            let (l1, p1) = super::log1pexp_and_sigmoid(a_i + xi);
+            let (l2, p2) = super::log1pexp_and_sigmoid(a_s + b_s * xi);
+            *pli.add(i) = l1;
+            *ppi.add(i) = p1;
+            *pls.add(i) = l2;
+            *pps.add(i) = p2;
+            i += 1;
+        }
     }
 }
 
@@ -5385,12 +5882,12 @@ fn smoothed_calibration_core<C: CountVal>(
     scratch: &mut SmoothScratch,
     out_curve: &mut [f64],
 ) -> ([f64; 3], u8) {
-    smoothed_calibration_inner(counts, weights, None, spec, curve_grid, scratch, out_curve)
+    smoothed_calibration_inner(Some(counts), weights, None, spec, curve_grid, scratch, out_curve)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn smoothed_calibration_inner<C: CountVal>(
-    counts: &[C],
+    counts: Option<&[C]>,
     weights: Option<&[f64]>,
     day_weights: Option<(&[u32], &[f64])>,
     spec: &SmoothView<'_>,
@@ -5413,114 +5910,232 @@ fn smoothed_calibration_inner<C: CountVal>(
 
     const EMPTY_F64: &[f64] = &[];
     const EMPTY_I32: &[i32] = &[];
-    if let Some((day_tags, inv_c)) = day_weights {
-        match &spec.person {
-            IntSlice::I64(pers) => {
-                accumulate_smooth_bins::<C, i64, u32, true>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    inv_c,
-                    day_tags,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
-            }
-            IntSlice::I32(pers) => {
-                accumulate_smooth_bins::<C, i32, u32, true>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    inv_c,
-                    day_tags,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
+    const UNIT_U8: &[u8] = &[1_u8];
+    match counts {
+        None => {
+            if let Some((day_tags, inv_c)) = day_weights {
+                match &spec.person {
+                    IntSlice::I64(pers) => {
+                        accumulate_smooth_bins::<u8, i64, u32, true>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            inv_c,
+                            day_tags,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    IntSlice::I32(pers) => {
+                        accumulate_smooth_bins::<u8, i32, u32, true>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            inv_c,
+                            day_tags,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                }
+            } else {
+                match (weights, spec.order.as_ref(), &spec.person) {
+                    (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I64(pers)) => {
+                        accumulate_smooth_bins::<u8, i64, i64, true>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I32(pers)) => {
+                        accumulate_smooth_bins::<u8, i32, i32, true>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I32(pers)) => {
+                        accumulate_smooth_bins::<u8, i32, i64, true>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I64(pers)) => {
+                        accumulate_smooth_bins::<u8, i64, i32, true>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (_, _, IntSlice::I64(pers)) => {
+                        accumulate_smooth_bins::<u8, i64, i32, false>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            EMPTY_F64,
+                            EMPTY_I32,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (_, _, IntSlice::I32(pers)) => {
+                        accumulate_smooth_bins::<u8, i32, i32, false>(
+                            UNIT_U8,
+                            pers,
+                            |_| 0,
+                            EMPTY_F64,
+                            EMPTY_I32,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                }
             }
         }
-    } else {
-        match (weights, spec.order.as_ref(), &spec.person) {
-            (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I64(pers)) => {
-                accumulate_smooth_bins::<C, i64, i64, true>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    ws,
-                    ord,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
-            }
-            (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I32(pers)) => {
-                accumulate_smooth_bins::<C, i32, i32, true>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    ws,
-                    ord,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
-            }
-            (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I32(pers)) => {
-                accumulate_smooth_bins::<C, i32, i64, true>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    ws,
-                    ord,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
-            }
-            (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I64(pers)) => {
-                accumulate_smooth_bins::<C, i64, i32, true>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    ws,
-                    ord,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
-            }
-            (_, _, IntSlice::I64(pers)) => {
-                accumulate_smooth_bins::<C, i64, i32, false>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    EMPTY_F64,
-                    EMPTY_I32,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
-            }
-            (_, _, IntSlice::I32(pers)) => {
-                accumulate_smooth_bins::<C, i32, i32, false>(
-                    counts,
-                    pers,
-                    |v| v as usize,
-                    EMPTY_F64,
-                    EMPTY_I32,
-                    |v| v as usize,
-                    spec,
-                    n_grid,
-                    scratch,
-                );
+        Some(counts) => {
+            if let Some((day_tags, inv_c)) = day_weights {
+                match &spec.person {
+                    IntSlice::I64(pers) => {
+                        accumulate_smooth_bins::<C, i64, u32, true>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            inv_c,
+                            day_tags,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    IntSlice::I32(pers) => {
+                        accumulate_smooth_bins::<C, i32, u32, true>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            inv_c,
+                            day_tags,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                }
+            } else {
+                match (weights, spec.order.as_ref(), &spec.person) {
+                    (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I64(pers)) => {
+                        accumulate_smooth_bins::<C, i64, i64, true>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I32(pers)) => {
+                        accumulate_smooth_bins::<C, i32, i32, true>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (Some(ws), Some(IntSlice::I64(ord)), IntSlice::I32(pers)) => {
+                        accumulate_smooth_bins::<C, i32, i64, true>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (Some(ws), Some(IntSlice::I32(ord)), IntSlice::I64(pers)) => {
+                        accumulate_smooth_bins::<C, i64, i32, true>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            ws,
+                            ord,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (_, _, IntSlice::I64(pers)) => {
+                        accumulate_smooth_bins::<C, i64, i32, false>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            EMPTY_F64,
+                            EMPTY_I32,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                    (_, _, IntSlice::I32(pers)) => {
+                        accumulate_smooth_bins::<C, i32, i32, false>(
+                            counts,
+                            pers,
+                            |v| v as usize,
+                            EMPTY_F64,
+                            EMPTY_I32,
+                            |v| v as usize,
+                            spec,
+                            n_grid,
+                            scratch,
+                        );
+                    }
+                }
             }
         }
     }
@@ -5578,7 +6193,7 @@ fn smoothed_calibration_inner<C: CountVal>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn smoothed_calibration_weighted<'py>(
     py: Python<'py>,
-    counts: PyReadonlyArray1<'_, f64>,
+    counts: Option<PyReadonlyArray1<'_, f64>>,
     weights: Option<PyReadonlyArray1<'_, f64>>,
     person: Bound<'_, PyAny>,
     order: Option<Bound<'_, PyAny>>,
@@ -5590,7 +6205,7 @@ pub(crate) fn smoothed_calibration_weighted<'py>(
     curve_grid: PyReadonlyArray1<'_, f64>,
 ) -> PyResult<SmoothOut<'py>> {
     let _ = detect_simd_tier();
-    let counts_s = cow_slice(&counts);
+    let counts_cow = counts.as_ref().map(cow_slice);
     let weights_cow = weights.as_ref().map(cow_slice);
     let grid_s = cow_slice(&curve_grid);
     let holder = extract_smooth_holder(
@@ -5608,9 +6223,10 @@ pub(crate) fn smoothed_calibration_weighted<'py>(
     let (metrics, curve, status) = py.detach(|| {
         let mut scratch = SmoothScratch::default();
         let mut curve = vec![f64::NAN; grid_s.len()];
-        let (m, st) = smoothed_calibration_core(
-            &counts_s,
+        let (m, st) = smoothed_calibration_inner(
+            counts_cow.as_deref(),
             weights_cow.as_deref(),
+            None,
             &view,
             &grid_s,
             &mut scratch,
@@ -7760,7 +8376,7 @@ fn survival_metrics_core<C: CountVal>(
                             }
                         };
                         let (sm_m, sm_st) = smoothed_calibration_inner(
-                            counts,
+                            Some(counts),
                             None,
                             Some((&pc.smooth_day_tag, &scratch.inv_censoring[..sv.size])),
                             &svs[k],
@@ -8812,6 +9428,1599 @@ pub(crate) fn survival_bootstrap_pcg64<'py>(
     Ok((out_groups, PyArray3::from_owned_array(py, arr_curves)))
 }
 
+// --- Fast B=0 Point-Estimate & Setup Kernels ------------------------------------------------
+
+const POINT_TOLERANCE: f64 = 1e-10;
+
+#[inline(always)]
+fn f64_sort_key(x: f64) -> u64 {
+    if x.is_nan() {
+        u64::MAX
+    } else if x == 0.0 {
+        1_u64 << 63
+    } else {
+        let b = x.to_bits();
+        if (b as i64) < 0 {
+            !b
+        } else {
+            b ^ (1_u64 << 63)
+        }
+    }
+}
+
+/// Parallel stable `argsort` for `f64` arrays matching `np.argsort(values, kind="stable")`.
+/// Returns `int32` when `n < i32::MAX`, else `int64`.
+#[pyfunction]
+pub(crate) fn argsort_f64_stable<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Py<PyAny>> {
+    let vals = cow_slice(&values);
+    let n = vals.len();
+    if n < i32::MAX as usize {
+        let order = py.detach(|| {
+            if n <= 1 {
+                return (0..n as i32).collect::<Vec<i32>>();
+            }
+            let mut pairs: Vec<(u64, u32)> = if n >= 65_536 {
+                vals.par_iter()
+                    .enumerate()
+                    .map(|(i, &x)| (f64_sort_key(x), i as u32))
+                    .collect()
+            } else {
+                vals.iter()
+                    .enumerate()
+                    .map(|(i, &x)| (f64_sort_key(x), i as u32))
+                    .collect()
+            };
+            if n >= 32_768 {
+                pairs.par_sort_unstable();
+            } else {
+                pairs.sort_unstable();
+            }
+            if n >= 65_536 {
+                pairs.par_iter().map(|&(_, idx)| idx as i32).collect()
+            } else {
+                pairs.iter().map(|&(_, idx)| idx as i32).collect()
+            }
+        });
+        Ok(PyArray1::from_vec(py, order).into_any().unbind())
+    } else {
+        let order = py.detach(|| {
+            let mut pairs: Vec<(u64, usize)> = vals
+                .par_iter()
+                .enumerate()
+                .map(|(i, &x)| (f64_sort_key(x), i))
+                .collect();
+            pairs.par_sort_unstable();
+            pairs.par_iter().map(|&(_, idx)| idx as i64).collect()
+        });
+        Ok(PyArray1::from_vec(py, order).into_any().unbind())
+    }
+}
+
+/// Parallel builder for `SurvivalKernel._grid_case` (`[ng, n_ev]`) and `_grid_control` (`[ng, n]`).
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_survival_grid_brier<'py>(
+    py: Python<'py>,
+    day: PyReadonlyArray1<'_, i64>,
+    event: PyReadonlyArray1<'_, bool>,
+    event_idx: PyReadonlyArray1<'_, i64>,
+    event_day: PyReadonlyArray1<'_, i64>,
+    grid: Vec<i64>,
+    grid_risks: PyReadonlyArray2<'_, f64>,
+) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
+    let day_s = cow_slice(&day);
+    let ev_s = cow_slice(&event);
+    let ev_idx_s = cow_slice(&event_idx);
+    let ev_day_s = cow_slice(&event_day);
+    let shape = grid_risks.shape();
+    let n = day_s.len();
+    let ng = grid.len();
+    let n_ev = ev_idx_s.len();
+    if shape[0] != n || shape[1] != ng {
+        return Err(PyValueError::new_err(
+            "grid_risks shape must match (len(day), len(grid))",
+        ));
+    }
+    let gr_s = cow_slice2(&grid_risks);
+
+    let (gc_flat, gctrl_flat) = py.detach(|| {
+        let mut gc = vec![0.0_f64; ng * n_ev];
+        let mut gctrl = vec![0.0_f64; ng * n];
+        if ng == 0 || n == 0 {
+            return (gc, gctrl);
+        }
+        let gr = gr_s.as_ref();
+        let d_ref = day_s.as_ref();
+        let e_ref = ev_s.as_ref();
+        let ei_ref = ev_idx_s.as_ref();
+        let ed_ref = ev_day_s.as_ref();
+
+        if ng * n >= 65_536 {
+            gc.par_chunks_mut(n_ev.max(1))
+                .enumerate()
+                .take(ng)
+                .for_each(|(gi, row_gc)| {
+                    if n_ev == 0 {
+                        return;
+                    }
+                    let g = grid[gi];
+                    for e in 0..n_ev {
+                        if ed_ref[e] <= g {
+                            let omr = 1.0 - gr[(ei_ref[e] as usize) * ng + gi];
+                            row_gc[e] = omr * omr;
+                        }
+                    }
+                });
+            gctrl
+                .par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(gi, row_gctrl)| {
+                    let g = grid[gi];
+                    for i in 0..n {
+                        let d = d_ref[i];
+                        if d >= g && (!e_ref[i] || d > g) {
+                            let r = gr[i * ng + gi];
+                            row_gctrl[i] = r * r;
+                        }
+                    }
+                });
+        } else {
+            for gi in 0..ng {
+                let g = grid[gi];
+                let row_gc = &mut gc[gi * n_ev..(gi + 1) * n_ev];
+                for e in 0..n_ev {
+                    if ed_ref[e] <= g {
+                        let omr = 1.0 - gr[(ei_ref[e] as usize) * ng + gi];
+                        row_gc[e] = omr * omr;
+                    }
+                }
+                let row_gctrl = &mut gctrl[gi * n..(gi + 1) * n];
+                for i in 0..n {
+                    let d = d_ref[i];
+                    if d >= g && (!e_ref[i] || d > g) {
+                        let r = gr[i * ng + gi];
+                        row_gctrl[i] = r * r;
+                    }
+                }
+            }
+        }
+        (gc, gctrl)
+    });
+
+    let arr_gc = Array2::from_shape_vec((ng, n_ev), gc_flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let arr_gctrl = Array2::from_shape_vec((ng, n), gctrl_flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        PyArray2::from_owned_array(py, arr_gc).unbind(),
+        PyArray2::from_owned_array(py, arr_gctrl).unbind(),
+    ))
+}
+
+fn logistic_state_scalar<const SLOPE: bool>(
+    n_g: &[f64],
+    pos_g: &[f64],
+    x_g: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let n = n_g.len().min(pos_g.len()).min(x_g.len());
+    let mut ll = 0.0_f64;
+    let mut g0 = 0.0_f64;
+    let mut g1 = 0.0_f64;
+    let mut h00 = 0.0_f64;
+    let mut h01 = 0.0_f64;
+    let mut h11 = 0.0_f64;
+    for i in 0..n {
+        let ni = n_g[i];
+        let py = pos_g[i];
+        let xi = x_g[i];
+        let eta = if SLOPE { a + b * xi } else { a + xi };
+        let (l1p, p) = log1pexp_and_sigmoid(eta);
+        let ni_p = ni * p;
+        let r = py - ni_p;
+        let v = ni_p * (1.0 - p);
+        ll += py * eta - ni * l1p;
+        g0 += r;
+        h00 += v;
+        if SLOPE {
+            let vx = v * xi;
+            g1 += r * xi;
+            h01 += vx;
+            h11 += vx * xi;
+        }
+    }
+    (ll, g0, g1, h00, h01, h11)
+}
+
+#[inline]
+fn logistic_state_simd<const SLOPE: bool>(
+    n_g: &[f64],
+    pos_g: &[f64],
+    x_g: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe { avx512::logistic_state_avx512::<SLOPE>(n_g, pos_g, x_g, a, b) },
+            SimdTier::Avx2Fma => unsafe { avx2::logistic_state_avx2::<SLOPE>(n_g, pos_g, x_g, a, b) },
+            SimdTier::Scalar => logistic_state_scalar::<SLOPE>(n_g, pos_g, x_g, a, b),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        logistic_state_scalar::<SLOPE>(n_g, pos_g, x_g, a, b)
+    }
+}
+
+fn cloglog_controls_direct_scalar<const SLOPE: bool>(
+    xn: &[f64],
+    wn: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64) {
+    let n = xn.len().min(wn.len());
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    for i in 0..n {
+        let xi = xn[i];
+        let eta = (if SLOPE { a + b * xi } else { a + xi }).clamp(-700.0, 100.0);
+        let vn = wn[i] * eta.exp();
+        s0 += vn;
+        if SLOPE {
+            let vx = vn * xi;
+            s1 += vx;
+            s2 += vx * xi;
+        }
+    }
+    (s0, s1, s2)
+}
+
+#[inline]
+fn cloglog_controls_direct_simd<const SLOPE: bool>(
+    xn: &[f64],
+    wn: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match active_simd_tier() {
+            #[cfg(has_avx512)]
+            SimdTier::Avx512 => unsafe {
+                avx512::cloglog_controls_direct_avx512::<SLOPE>(xn, wn, a, b)
+            },
+            SimdTier::Avx2Fma => unsafe {
+                avx2::cloglog_controls_direct_avx2::<SLOPE>(xn, wn, a, b)
+            },
+            SimdTier::Scalar => cloglog_controls_direct_scalar::<SLOPE>(xn, wn, a, b),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        cloglog_controls_direct_scalar::<SLOPE>(xn, wn, a, b)
+    }
+}
+
+/// Fast SIMD builder for `BinaryKernel._step0_cache` `(l1p_i, p_i, l1p_s, p_s)`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_binary_step0_cache<'py>(
+    py: Python<'py>,
+    x_g: PyReadonlyArray1<'_, f64>,
+    intercept: f64,
+    slope_a: f64,
+    slope_b: f64,
+) -> PyResult<(
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+)> {
+    let _ = detect_simd_tier();
+    let x_s = cow_slice(&x_g);
+    let n = x_s.len();
+    let (l1p_i, p_i, l1p_s, p_s) = py.detach(|| {
+        let mut l1p_i = vec![0.0_f64; n];
+        let mut p_i = vec![0.0_f64; n];
+        let mut l1p_s = vec![0.0_f64; n];
+        let mut p_s = vec![0.0_f64; n];
+        let fill_slice = |xs: &[f64], li: &mut [f64], pi: &mut [f64], ls: &mut [f64], ps: &mut [f64]| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                match active_simd_tier() {
+                    #[cfg(has_avx512)]
+                    SimdTier::Avx512 => unsafe {
+                        avx512::fill_binary_step0_avx512(xs, intercept, slope_a, slope_b, li, pi, ls, ps);
+                        return;
+                    },
+                    SimdTier::Avx2Fma => unsafe {
+                        avx2::fill_binary_step0_avx2(xs, intercept, slope_a, slope_b, li, pi, ls, ps);
+                        return;
+                    },
+                    SimdTier::Scalar => {}
+                }
+            }
+            for i in 0..xs.len() {
+                let xi = xs[i];
+                let (l1, p1) = log1pexp_and_sigmoid(intercept + xi);
+                let (l2, p2) = log1pexp_and_sigmoid(slope_a + slope_b * xi);
+                li[i] = l1;
+                pi[i] = p1;
+                ls[i] = l2;
+                ps[i] = p2;
+            }
+        };
+        fill_slice(&x_s, &mut l1p_i, &mut p_i, &mut l1p_s, &mut p_s);
+        (l1p_i, p_i, l1p_s, p_s)
+    });
+    Ok((
+        PyArray1::from_vec(py, l1p_i).unbind(),
+        PyArray1::from_vec(py, p_i).unbind(),
+        PyArray1::from_vec(py, l1p_s).unbind(),
+        PyArray1::from_vec(py, p_s).unbind(),
+    ))
+}
+
+/// Fast SIMD point-estimate (`counts=None`) battery for `BinaryKernel.metrics(None)`.
+/// Returns `(values[9], codes[9], fitted_intercept, fitted_slope_a, fitted_slope_b)`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn binary_point_metrics<'py>(
+    py: Python<'py>,
+    risk: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+    x_g: PyReadonlyArray1<'_, f64>,
+    starts: Bound<'_, PyAny>,
+    logloss: PyReadonlyArray1<'_, f64>,
+    has_ties: bool,
+    extreme: usize,
+) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<u8>>, f64, f64, f64)> {
+    let _ = detect_simd_tier();
+    let risk_s = cow_slice(&risk);
+    let y_s = cow_slice(&y);
+    let xg_s = cow_slice(&x_g);
+    let ll_s = cow_slice(&logloss);
+    let starts_h = IntArray::extract(&starts, "starts")?;
+    let starts_v = starts_h.view();
+
+    let (values, codes, fit_i, fit_sa, fit_sb) = py.detach(|| {
+        let mut values = [f64::NAN; 9];
+        let mut codes = [0_u8; 9];
+        let mut fit_i = 0.0_f64;
+        let mut fit_sa = 0.0_f64;
+        let mut fit_sb = 1.0_f64;
+
+        let n = risk_s.len();
+        if n == 0 {
+            codes.fill(1);
+            return (values, codes, fit_i, fit_sa, fit_sb);
+        }
+
+        let total = n as f64;
+        let g_len = if has_ties { starts_v.len() } else { n };
+        let mut n_pos = 0.0_f64;
+        let mut expected = 0.0_f64;
+        let mut squared = 0.0_f64;
+        let mut ll_sum = 0.0_f64;
+        let mut tp = 0.0_f64;
+        let mut ap_sum = 0.0_f64;
+        let mut above = 0.0_f64;
+        let mut sum_above = 0.0_f64;
+        let mut n_g_buf = Vec::new();
+        let mut pos_g_buf = Vec::new();
+        let mut min_x_pos = f64::INFINITY;
+        let mut max_x_pos = f64::NEG_INFINITY;
+        let mut min_x_neg = f64::INFINITY;
+        let mut max_x_neg = f64::NEG_INFINITY;
+
+        if !has_ties {
+            n_g_buf.resize(n, 1.0_f64);
+            let mut running_n = 0.0_f64;
+            for g in (0..n).rev() {
+                let ri = risk_s[g];
+                let yi = y_s[g];
+                let neg = 1.0 - yi;
+                let diff = ri - yi;
+                squared += diff * diff;
+                ll_sum += ll_s[g];
+                running_n += 1.0;
+                n_pos += yi;
+                expected += ri;
+                if yi > 0.0 {
+                    tp += yi;
+                    ap_sum += yi * (tp / running_n);
+                    sum_above += yi * (above + 0.5 * neg);
+                    let xi = xg_s[g];
+                    min_x_pos = fast_min_f64(min_x_pos, xi);
+                    max_x_pos = fast_max_f64(max_x_pos, xi);
+                }
+                if neg > 0.0 {
+                    let xi = xg_s[g];
+                    min_x_neg = fast_min_f64(min_x_neg, xi);
+                    max_x_neg = fast_max_f64(max_x_neg, xi);
+                }
+                above += neg;
+            }
+        } else {
+            n_g_buf.resize(g_len, 0.0_f64);
+            pos_g_buf.resize(g_len, 0.0_f64);
+            let mut running_n = 0.0_f64;
+            for g in (0..g_len).rev() {
+                let s0 = starts_v.get_usize(g);
+                let s1 = if g + 1 < g_len {
+                    starts_v.get_usize(g + 1)
+                } else {
+                    n
+                };
+                let mut pg = 0.0_f64;
+                for i in s0..s1 {
+                    let ri = risk_s[i];
+                    let yi = y_s[i];
+                    let diff = ri - yi;
+                    squared += diff * diff;
+                    ll_sum += ll_s[i];
+                    pg += yi;
+                    expected += ri;
+                }
+                let ng_tot = (s1 - s0) as f64;
+                let neg = ng_tot - pg;
+                n_g_buf[g] = ng_tot;
+                pos_g_buf[g] = pg;
+                running_n += ng_tot;
+                n_pos += pg;
+                let xi = xg_s[g];
+                if pg > 0.0 {
+                    tp += pg;
+                    ap_sum += pg * (tp / running_n);
+                    sum_above += pg * (above + 0.5 * neg);
+                    min_x_pos = fast_min_f64(min_x_pos, xi);
+                    max_x_pos = fast_max_f64(max_x_pos, xi);
+                }
+                if neg > 0.0 {
+                    min_x_neg = fast_min_f64(min_x_neg, xi);
+                    max_x_neg = fast_max_f64(max_x_neg, xi);
+                }
+                above += neg;
+            }
+        }
+
+        let n_neg = total - n_pos;
+        let one_class = if not_gt(n_pos, 0.0) {
+            2_u8
+        } else if not_gt(n_neg, 0.0) {
+            3_u8
+        } else {
+            0_u8
+        };
+        let constant = g_len < 2;
+
+        if one_class != 0 {
+            codes[0] = one_class;
+        } else if constant {
+            codes[0] = 4;
+        } else {
+            let auc_above = sum_above / (n_pos * n_neg);
+            values[0] = 1.0 - auc_above;
+        }
+        if not_gt(n_pos, 0.0) {
+            codes[1] = 2;
+        } else {
+            values[1] = ap_sum / n_pos;
+        }
+        let observed = n_pos / total;
+        let brier = squared / total;
+        values[2] = brier;
+        values[8] = ll_sum / total;
+        let ref_b = observed * (1.0 - observed);
+        if ref_b > 0.0 {
+            values[3] = 1.0 - brier / ref_b;
+        } else {
+            codes[3] = 7;
+        }
+        values[4] = observed - expected / total;
+        if expected > 0.0 {
+            values[7] = n_pos / expected;
+        } else {
+            codes[7] = 6;
+        }
+
+        if one_class != 0 {
+            codes[5] = 8;
+            codes[6] = 8;
+            return (values, codes, fit_i, fit_sa, fit_sb);
+        }
+        if extreme > 0 {
+            let ec = if extreme == n { 10 } else { 9 };
+            codes[5] = ec;
+            codes[6] = ec;
+            return (values, codes, fit_i, fit_sa, fit_sb);
+        }
+
+        let n_g_slice: &[f64] = &n_g_buf;
+        let pos_g_slice: &[f64] = if has_ties { &pos_g_buf } else { &y_s };
+        let x_g_slice: &[f64] = &xg_s;
+
+        // Intercept fit at POINT_TOLERANCE (1e-10)
+        let start_i = if expected > 0.0 {
+            (n_pos / expected).ln()
+        } else {
+            0.0
+        };
+        let mut a = start_i;
+        let (mut ll, mut g0, _, mut h00, _, _) =
+            logistic_state_simd::<false>(n_g_slice, pos_g_slice, x_g_slice, a, 1.0);
+        let mut int_ok = false;
+        for _ in 0..MAX_ITERATIONS {
+            if not_gt(h00, 0.0) {
+                break;
+            }
+            let mut step = g0 / h00;
+            if step.abs() < POINT_TOLERANCE * (1.0 + a.abs()) {
+                a += step;
+                fit_i = a;
+                values[5] = a;
+                int_ok = true;
+                break;
+            }
+            let mut next = None;
+            for _ in 0..MAX_HALVINGS {
+                let st =
+                    logistic_state_simd::<false>(n_g_slice, pos_g_slice, x_g_slice, a + step, 1.0);
+                if st.0 >= ll - 1e-12 * ll.abs() {
+                    next = Some((st.0, st.1, st.3));
+                    break;
+                }
+                step *= 0.5;
+            }
+            let Some((nll, ng0, nh00)) = next else {
+                break;
+            };
+            a += step;
+            ll = nll;
+            g0 = ng0;
+            h00 = nh00;
+            if not_lt(a.abs(), MAX_COEFFICIENT) {
+                break;
+            }
+        }
+        if !int_ok {
+            codes[5] = 11;
+        }
+
+        if constant {
+            codes[6] = 5;
+        } else if max_x_neg <= min_x_pos || max_x_pos <= min_x_neg {
+            codes[6] = 12;
+        } else {
+            let mut sa = if int_ok { fit_i } else { 0.0 };
+            let mut sb = 1.0_f64;
+            let (mut sll, mut sg0, mut sg1, mut sh00, mut sh01, mut sh11) =
+                logistic_state_simd::<true>(n_g_slice, pos_g_slice, x_g_slice, sa, sb);
+            let mut slope_ok = false;
+            for _ in 0..MAX_ITERATIONS {
+                let det = sh00 * sh11 - sh01 * sh01;
+                if not_gt(det, 1e-300) {
+                    break;
+                }
+                let mut da = (sh11 * sg0 - sh01 * sg1) / det;
+                let mut db = (sh00 * sg1 - sh01 * sg0) / det;
+                if da.abs() + db.abs() < POINT_TOLERANCE * (1.0 + sa.abs() + sb.abs()) {
+                    sa += da;
+                    sb += db;
+                    fit_sa = sa;
+                    fit_sb = sb;
+                    values[6] = sb;
+                    slope_ok = true;
+                    break;
+                }
+                let mut next = None;
+                for _ in 0..MAX_HALVINGS {
+                    let st = logistic_state_simd::<true>(
+                        n_g_slice,
+                        pos_g_slice,
+                        x_g_slice,
+                        sa + da,
+                        sb + db,
+                    );
+                    if st.0 >= sll - 1e-12 * sll.abs() {
+                        next = Some(st);
+                        break;
+                    }
+                    da *= 0.5;
+                    db *= 0.5;
+                }
+                let Some(st) = next else {
+                    break;
+                };
+                sa += da;
+                sb += db;
+                sll = st.0;
+                sg0 = st.1;
+                sg1 = st.2;
+                sh00 = st.3;
+                sh01 = st.4;
+                sh11 = st.5;
+                if !(sa.abs() < MAX_COEFFICIENT && sb.abs() < MAX_COEFFICIENT) {
+                    break;
+                }
+            }
+            if !slope_ok {
+                codes[6] = 13;
+            }
+        }
+
+        (values, codes, fit_i, fit_sa, fit_sb)
+    });
+
+    Ok((
+        PyArray1::from_vec(py, values.to_vec()).unbind(),
+        PyArray1::from_vec(py, codes.to_vec()).unbind(),
+        fit_i,
+        fit_sa,
+        fit_sb,
+    ))
+}
+
+/// Fast builder for `SurvivalKernel._rows[k]` `(r_ic, r_in, r_sc, r_sn)` called lazily only when
+/// bootstrap or weighted metrics are requested.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_cloglog_rows_native<'py>(
+    py: Python<'py>,
+    case_x: PyReadonlyArray1<'_, f64>,
+    control_x: PyReadonlyArray1<'_, f64>,
+    a_i: f64,
+    a_s: f64,
+    b_s: f64,
+) -> PyResult<(
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+    Py<PyArray2<f64>>,
+)> {
+    let cx = cow_slice(&case_x);
+    let nx = cow_slice(&control_x);
+    let n_c = cx.len();
+    let n_n = nx.len();
+
+    let (ric, rin, rsc, rsn) = py.detach(|| {
+        let mut ric = vec![0.0_f64; 3 * n_c];
+        let mut rsc = vec![0.0_f64; 6 * n_c];
+        let mut rin = vec![0.0_f64; 3 * n_n];
+        let mut rsn = vec![0.0_f64; 6 * n_n];
+
+        let (ic0, rest) = ric.split_at_mut(n_c);
+        let (ic1, ic2) = rest.split_at_mut(n_c);
+        let (sc0, rest) = rsc.split_at_mut(n_c);
+        let (sc1, rest) = rest.split_at_mut(n_c);
+        let (sc2, rest) = rest.split_at_mut(n_c);
+        let (sc3, rest) = rest.split_at_mut(n_c);
+        let (sc4, sc5) = rest.split_at_mut(n_c);
+        for j in 0..n_c {
+            let xj = cx[j];
+            let mu_i = (a_i + xj).clamp(-700.0, 5.0).exp();
+            let em1_i = mu_i.exp_m1();
+            ic0[j] = em1_i.ln() - mu_i;
+            ic1[j] = mu_i / em1_i;
+            ic2[j] = case_info(mu_i, em1_i);
+
+            let mu_s = (a_s + b_s * xj).clamp(-700.0, 5.0).exp();
+            let em1_s = mu_s.exp_m1();
+            let score = mu_s / em1_s;
+            let info = case_info(mu_s, em1_s);
+            let ix = info * xj;
+            sc0[j] = em1_s.ln() - mu_s;
+            sc1[j] = score;
+            sc2[j] = score * xj;
+            sc3[j] = info;
+            sc4[j] = ix;
+            sc5[j] = ix * xj;
+        }
+
+        let (in0, rest) = rin.split_at_mut(n_n);
+        let (in1, in2) = rest.split_at_mut(n_n);
+        let (sn0, rest) = rsn.split_at_mut(n_n);
+        let (sn1, rest) = rest.split_at_mut(n_n);
+        let (sn2, rest) = rest.split_at_mut(n_n);
+        let (sn3, rest) = rest.split_at_mut(n_n);
+        let (sn4, sn5) = rest.split_at_mut(n_n);
+        for j in 0..n_n {
+            let xj = nx[j];
+            let mu_i = (a_i + xj).clamp(-700.0, 100.0).exp();
+            in0[j] = -mu_i;
+            in1[j] = -mu_i;
+            in2[j] = mu_i;
+
+            let mu_s = (a_s + b_s * xj).clamp(-700.0, 100.0).exp();
+            let mx = mu_s * xj;
+            sn0[j] = -mu_s;
+            sn1[j] = -mu_s;
+            sn2[j] = -mx;
+            sn3[j] = mu_s;
+            sn4[j] = mx;
+            sn5[j] = mx * xj;
+        }
+        (ric, rin, rsc, rsn)
+    });
+
+    Ok((
+        PyArray2::from_owned_array(
+            py,
+            Array2::from_shape_vec((3, n_c), ric)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        )
+        .unbind(),
+        PyArray2::from_owned_array(
+            py,
+            Array2::from_shape_vec((3, n_n), rin)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        )
+        .unbind(),
+        PyArray2::from_owned_array(
+            py,
+            Array2::from_shape_vec((6, n_c), rsc)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        )
+        .unbind(),
+        PyArray2::from_owned_array(
+            py,
+            Array2::from_shape_vec((6, n_n), rsn)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        )
+        .unbind(),
+    ))
+}
+
+type SurvivalPointOut<'py> = (
+    Py<PyArray1<f64>>,
+    Py<PyArray1<u8>>,
+    i64,
+    Py<PyArray2<f64>>,
+    Vec<(bool, f64, f64, f64)>,
+);
+
+/// Fast SIMD point-estimate (`counts=None`) battery for `SurvivalKernel.metrics(None)`.
+/// Computes all survival metrics, curves, and fitted cloglog coefficients at `POINT_TOLERANCE`
+/// without allocating `_rows` caches unless bootstrap is later invoked.
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn survival_point_metrics<'py>(
+    py: Python<'py>,
+    person: Bound<'_, PyAny>,
+    day: PyReadonlyArray1<'_, i64>,
+    event: PyReadonlyArray1<'_, bool>,
+    event_idx: PyReadonlyArray1<'_, i64>,
+    event_day: PyReadonlyArray1<'_, i64>,
+    size: usize,
+    horizons: Vec<i64>,
+    last_risk: PyReadonlyArray1<'_, f64>,
+    conc_key: Bound<'_, PyAny>,
+    conc_events: PyReadonlyArray1<'_, i64>,
+    conc_event_key: Bound<'_, PyAny>,
+    conc_n_keys: usize,
+    conc_levels: Vec<ConcLevelTuple<'_>>,
+    max_later: usize,
+    grid: Vec<i64>,
+    grid_case: PyReadonlyArray2<'_, f64>,
+    grid_control: PyReadonlyArray2<'_, f64>,
+    h_scalars: Vec<(i64, bool, usize, f64, f64, f64)>,
+    h_arrays: Vec<HorizonArraysTuple<'_>>,
+    h_smooth: Option<Vec<SmoothTuple<'_>>>,
+    smoothed: bool,
+    curve_grid: PyReadonlyArray1<'_, f64>,
+) -> PyResult<SurvivalPointOut<'py>> {
+    let _ = detect_simd_tier();
+    let curve_grid_s = cow_slice(&curve_grid);
+    let n_grid = curve_grid_s.len();
+    let holder = extract_survival_holder(
+        &person,
+        day,
+        event,
+        event_idx,
+        event_day,
+        size,
+        horizons,
+        last_risk,
+        &conc_key,
+        conc_events,
+        &conc_event_key,
+        conc_n_keys,
+        conc_levels,
+        max_later,
+        grid,
+        grid_case,
+        grid_control,
+        h_scalars,
+        h_arrays,
+        h_smooth,
+        smoothed,
+        n_grid,
+    )?;
+    let sv = holder.view();
+    let n_h = sv.horizons.len();
+    let n_metrics = holder.n_metrics();
+
+    let (values, codes, missing_day, curves, fits) = py.detach(|| {
+        let per = 7usize;
+        let smoothed_base = 3 + n_h * per;
+        let mut values = vec![f64::NAN; n_metrics];
+        let mut codes = vec![0_u8; n_metrics];
+        let mut curves = vec![f64::NAN; n_h * n_grid];
+        let mut fits: Vec<(bool, f64, f64, f64)> = vec![(false, 0.0, 0.0, 1.0); n_h];
+        let mut missing_day = 0_i64;
+        let n = sv.day.len();
+        if n == 0 {
+            codes.fill(1);
+            return (values, codes, missing_day, curves, fits);
+        }
+        let total = n as f64;
+
+        // 1. KM & reverse-KM censoring curves (`w = 1` for every row).
+        let mut ev_cnt = vec![0_u32; sv.size];
+        let mut tot_cnt = vec![0_u32; sv.size];
+        for &ed in sv.event_day.iter() {
+            ev_cnt[ed as usize] += 1;
+        }
+        for &d in sv.day[..n].iter() {
+            tot_cnt[d as usize] += 1;
+        }
+        let mut at_risk = vec![0.0_f64; sv.size];
+        let mut run = 0_u64;
+        for d in (0..sv.size).rev() {
+            run += u64::from(tot_cnt[d]);
+            at_risk[d] = run as f64;
+        }
+        let mut survival = vec![0.0_f64; sv.size];
+        let mut censoring = vec![0.0_f64; sv.size];
+        let mut inv_censoring = vec![0.0_f64; sv.size];
+        let mut inv_censoring_sq = vec![0.0_f64; sv.size];
+        censoring[0] = 1.0;
+        let mut surv_p = 1.0_f64;
+        let mut cen_p = 1.0_f64;
+        for d in 0..sv.size {
+            let ar = at_risk[d];
+            let ev = f64::from(ev_cnt[d]);
+            let haz = if ar > 0.0 { ev / ar } else { 0.0 };
+            surv_p *= 1.0 - haz;
+            survival[d] = surv_p;
+            let c = censoring[d];
+            if c > 0.0 {
+                inv_censoring[d] = 1.0 / c;
+                inv_censoring_sq[d] = 1.0 / (c * c);
+            }
+            if d + 1 < sv.size {
+                let free = ar - ev;
+                let chaz = if free > 0.0 {
+                    (f64::from(tot_cnt[d]) - ev) / free
+                } else {
+                    0.0
+                };
+                cen_p *= 1.0 - chaz;
+                censoring[d + 1] = cen_p;
+            }
+        }
+
+        // 2. Concordance (w = 1 -> `cum[k] = k` directly! No per-row lookup needed!).
+        let first_r = sv.last_risk[0];
+        let same_last_risk = !first_r.is_nan()
+            && sv.last_risk[..n]
+                .iter()
+                .all(|&r| r.is_nan() || r == first_r);
+        let ne = sv.conc_events.len();
+        let mut c_why = 0_u8;
+        if same_last_risk {
+            c_why = 14;
+        } else if ne == 0 {
+            c_why = 15;
+        } else {
+            // Since every row has weight 1, `cum[idx] == idx`!
+            let mut lower_2x = vec![0_u64; ne];
+            for lv in &sv.level_views {
+                let na = lv.t_st.len();
+                match (&lv.t_st, &lv.t_en, &lv.b_st, &lv.active) {
+                    (
+                        IntSlice::I32(t_st),
+                        Some(IntSlice::I32(t_en)),
+                        Some(IntSlice::I32(b_st)),
+                        Some(IntSlice::I32(act)),
+                    ) => {
+                        for (((&ts, &te), &bs), &a) in t_st[..na]
+                            .iter()
+                            .zip(t_en[..na].iter())
+                            .zip(b_st[..na].iter())
+                            .zip(act[..na].iter())
+                        {
+                            lower_2x[a as usize] += ((ts - bs) + (te - bs)) as u64;
+                        }
+                    }
+                    (
+                        IntSlice::I32(t_st),
+                        None,
+                        Some(IntSlice::I32(b_st)),
+                        Some(IntSlice::I32(act)),
+                    ) => {
+                        for ((&ts, &bs), &a) in t_st[..na]
+                            .iter()
+                            .zip(b_st[..na].iter())
+                            .zip(act[..na].iter())
+                        {
+                            lower_2x[a as usize] += ((ts - bs) as u64) << 1;
+                        }
+                    }
+                    (
+                        IntSlice::I32(t_st),
+                        Some(IntSlice::I32(t_en)),
+                        None,
+                        Some(IntSlice::I32(act)),
+                    ) => {
+                        for ((&ts, &te), &a) in t_st[..na]
+                            .iter()
+                            .zip(t_en[..na].iter())
+                            .zip(act[..na].iter())
+                        {
+                            lower_2x[a as usize] += (ts + te) as u64;
+                        }
+                    }
+                    (IntSlice::I32(t_st), None, None, Some(IntSlice::I32(act))) => {
+                        for (&ts, &a) in t_st[..na].iter().zip(act[..na].iter()) {
+                            lower_2x[a as usize] += (ts as u64) << 1;
+                        }
+                    }
+                    (
+                        IntSlice::I32(t_st),
+                        Some(IntSlice::I32(t_en)),
+                        Some(IntSlice::I32(b_st)),
+                        None,
+                    ) => {
+                        for (((&ts, &te), &bs), dst) in t_st[..na]
+                            .iter()
+                            .zip(t_en[..na].iter())
+                            .zip(b_st[..na].iter())
+                            .zip(lower_2x[..na].iter_mut())
+                        {
+                            *dst += ((ts - bs) + (te - bs)) as u64;
+                        }
+                    }
+                    (IntSlice::I32(t_st), None, Some(IntSlice::I32(b_st)), None) => {
+                        for ((&ts, &bs), dst) in t_st[..na]
+                            .iter()
+                            .zip(b_st[..na].iter())
+                            .zip(lower_2x[..na].iter_mut())
+                        {
+                            *dst += ((ts - bs) as u64) << 1;
+                        }
+                    }
+                    (IntSlice::I32(t_st), Some(IntSlice::I32(t_en)), None, None) => {
+                        for ((&ts, &te), dst) in t_st[..na]
+                            .iter()
+                            .zip(t_en[..na].iter())
+                            .zip(lower_2x[..na].iter_mut())
+                        {
+                            *dst += (ts + te) as u64;
+                        }
+                    }
+                    (IntSlice::I32(t_st), None, None, None) => {
+                        for (&ts, dst) in t_st[..na].iter().zip(lower_2x[..na].iter_mut()) {
+                            *dst += (ts as u64) << 1;
+                        }
+                    }
+                    _ => {
+                        for j in 0..na {
+                            let ts = lv.t_st.get_usize(j) as u64;
+                            let mut val2 = match &lv.t_en {
+                                Some(t_en) => ts + (t_en.get_usize(j) as u64),
+                                None => ts << 1,
+                            };
+                            if let Some(b_st) = &lv.b_st {
+                                val2 -= (b_st.get_usize(j) as u64) << 1;
+                            }
+                            let dst = match &lv.active {
+                                Some(act) => act.get_usize(j),
+                                None => j,
+                            };
+                            lower_2x[dst] += val2;
+                        }
+                    }
+                }
+            }
+            let mut by_key = vec![0_u64; sv.conc_n_keys];
+            match &sv.conc_key {
+                IntSlice::I32(keys) => {
+                    for &k in &keys[..n] {
+                        by_key[k as usize] += 1;
+                    }
+                }
+                IntSlice::I64(keys) => {
+                    for &k in &keys[..n] {
+                        by_key[k as usize] += 1;
+                    }
+                }
+            }
+            let mut later_key = vec![0_u64; sv.conc_n_keys];
+            let mut r_lat = 0_u64;
+            for k in (0..sv.conc_n_keys).rev() {
+                later_key[k] = r_lat;
+                r_lat += by_key[k];
+            }
+            let mut num_h2 = 0_u64;
+            let mut den_h = 0_u64;
+            let mut num_u2 = 0.0_f64;
+            let mut den_u = 0.0_f64;
+            for j in 0..ne {
+                let ei = sv.conc_events[j] as usize;
+                let lat = later_key[sv.conc_event_key.get_usize(j)];
+                let lo2 = lower_2x[j];
+                num_h2 += lo2;
+                den_h += lat;
+                let v = inv_censoring_sq[sv.day[ei] as usize];
+                num_u2 += v * (lo2 as f64);
+                den_u += v * (lat as f64);
+            }
+            if den_h == 0 {
+                c_why = 16;
+            } else {
+                values[0] = (0.5 * (num_h2 as f64)) / (den_h as f64);
+                values[1] = (0.5 * num_u2) / den_u;
+            }
+        }
+        if c_why != 0 {
+            codes[0] = c_why;
+            codes[1] = c_why;
+        }
+
+        // 3. Integrated Brier (w = 1)
+        if sv.grid.is_empty() {
+            codes[2] = 17;
+        } else if sv.grid.len() < 2 {
+            codes[2] = 18;
+        } else {
+            let mut unfollowed = None;
+            for &g in sv.grid {
+                let gu = g as usize;
+                if (survival[gu] > 0.0 || not_gt(censoring[gu], 0.0)) && not_gt(at_risk[gu], 0.0) {
+                    unfollowed = Some(g);
+                    break;
+                }
+            }
+            if let Some(ug) = unfollowed {
+                codes[2] = 19;
+                missing_day = ug;
+            } else {
+                let u_ev: Vec<f64> = sv
+                    .event_day
+                    .iter()
+                    .map(|&ed| inv_censoring[ed as usize])
+                    .collect();
+                let ng = sv.grid.len();
+                let mut scores = Vec::with_capacity(ng);
+                for gi in 0..ng {
+                    let row_gc = &sv.gc_slice[gi * sv.ne_grid..(gi + 1) * sv.ne_grid];
+                    let sum_c = dot_f64_simd(row_gc, &u_ev);
+                    let row_gctrl = &sv.gctrl_slice[gi * n..(gi + 1) * n];
+                    let sum_ctrl: f64 = row_gctrl.iter().copied().sum();
+                    let c_g = censoring[sv.grid[gi] as usize];
+                    scores.push((sum_c + sum_ctrl / c_g) / total);
+                }
+                let mut area = 0.0_f64;
+                for gi in 0..(ng - 1) {
+                    area += 0.5 * (scores[gi + 1] + scores[gi]) * ((sv.grid[gi + 1] - sv.grid[gi]) as f64);
+                }
+                values[2] = area / ((sv.grid[ng - 1] - sv.grid[0]) as f64);
+            }
+        }
+
+        // 4. Per-horizon metrics + precise point cloglog fits + LOESS smoothed calibration
+        let mut smooth_scratch = SmoothScratch::default();
+        let mut wc_buf = Vec::new();
+        let mut wn_buf = Vec::new();
+        let mut day_tags = Vec::new();
+
+        for k in 0..n_h {
+            let (h_i, has_ties, extreme, _, _, _) = sv.h_scalars[k];
+            let h = h_i as usize;
+            let base = 3 + k * per;
+            if (survival[h] > 0.0 || not_gt(censoring[h], 0.0)) && not_gt(at_risk[h], 0.0) {
+                for j in 0..per {
+                    codes[base + j] = 20;
+                }
+                if sv.smoothed {
+                    for j in 0..3 {
+                        codes[smoothed_base + 3 * k + j] = 20;
+                    }
+                }
+                continue;
+            }
+            let hv = &sv.h_arr_views[k];
+            let inv_c_h = inv_censoring[h];
+            let f_km = 1.0 - survival[h];
+
+            // Horizon AUC directly on `hv.order` (w = 1, L1 `inv_censoring`)
+            let mut cases = 0.0_f64;
+            let mut below_u64 = 0_u64;
+            let mut auc_num = 0.0_f64;
+            let mut occupied = 0usize;
+            if !has_ties {
+                for i in 0..n {
+                    let r = hv.order.get_usize(i);
+                    let is_c = hv.case[r] != 0.0;
+                    let is_n = hv.control[r] != 0.0;
+                    if is_c {
+                        let pg = inv_censoring[sv.day[r] as usize];
+                        if pg > 0.0 {
+                            occupied += 1;
+                            cases += pg;
+                            auc_num += pg * (below_u64 as f64);
+                        }
+                    } else if is_n && inv_c_h > 0.0 {
+                        occupied += 1;
+                        below_u64 += 1;
+                    }
+                }
+            } else {
+                let g_len = hv.starts.len();
+                for g in 0..g_len {
+                    let s0 = hv.starts.get_usize(g);
+                    let s1 = if g + 1 < g_len {
+                        hv.starts.get_usize(g + 1)
+                    } else {
+                        n
+                    };
+                    let mut pg = 0.0_f64;
+                    let mut ng_u64 = 0_u64;
+                    for i in s0..s1 {
+                        let r = hv.order.get_usize(i);
+                        if hv.case[r] != 0.0 {
+                            pg += inv_censoring[sv.day[r] as usize];
+                        } else if hv.control[r] != 0.0 && inv_c_h > 0.0 {
+                            ng_u64 += 1;
+                        }
+                    }
+                    if pg > 0.0 || ng_u64 > 0 {
+                        occupied += 1;
+                        cases += pg;
+                        auc_num += pg * ((below_u64 as f64) + 0.5 * (ng_u64 as f64));
+                        below_u64 += ng_u64;
+                    }
+                }
+            }
+            let controls = below_u64 as f64;
+            let one_class = if not_gt(cases, 0.0) {
+                2_u8
+            } else if not_gt(controls, 0.0) {
+                3_u8
+            } else {
+                0_u8
+            };
+            let constant = occupied < 2;
+            if one_class != 0 {
+                codes[base] = one_class;
+            } else if constant {
+                codes[base] = 4;
+            } else {
+                values[base] = auc_num / (cases * controls);
+            }
+
+            // Brier + expected
+            let n_c = hv.case_rows.len();
+            let n_n = hv.control_rows.len();
+            wc_buf.clear();
+            wc_buf.reserve(n_c);
+            let mut brier_cases = 0.0_f64;
+            for j in 0..n_c {
+                let r = hv.case_rows.get_usize(j);
+                let wj = inv_censoring[sv.day[r] as usize];
+                wc_buf.push(wj);
+                let omr = 1.0 - hv.risk[r];
+                brier_cases += wj * omr * omr;
+            }
+            let mut brier_ctrl_raw = 0.0_f64;
+            for j in 0..n_n {
+                let r = hv.control_rows.get_usize(j);
+                let rv = hv.risk[r];
+                brier_ctrl_raw += rv * rv;
+            }
+            let brier = (brier_cases + inv_c_h * brier_ctrl_raw) / total;
+            values[base + 1] = brier;
+            let ref_b = f_km * (1.0 - f_km);
+            if ref_b > 0.0 {
+                values[base + 2] = 1.0 - brier / ref_b;
+            } else {
+                codes[base + 2] = 7;
+            }
+            let expected: f64 = hv.risk[..n].iter().copied().sum();
+            values[base + 3] = f_km - expected / total;
+            if expected > 0.0 {
+                values[base + 6] = f_km * total / expected;
+            } else {
+                codes[base + 6] = 6;
+            }
+
+            // Cloglog intercept & slope point fits at POINT_TOLERANCE (1e-10)
+            if one_class != 0 {
+                codes[base + 4] = 8;
+                codes[base + 5] = 8;
+            } else if extreme > 0 {
+                let ec = if extreme == hv.known_rows.len() {
+                    10
+                } else {
+                    9
+                };
+                codes[base + 4] = ec;
+                codes[base + 5] = ec;
+            } else {
+                let xc = &hv.case_x[..n_c];
+                let xn = &hv.control_x[..n_n];
+                wn_buf.clear();
+                wn_buf.resize(n_n, inv_c_h);
+                let wc = &wc_buf[..n_c];
+                let wn = &wn_buf[..n_n];
+
+                // Start intercept from log(cases / hazard)
+                let (hc, _, _) = cloglog_controls_direct_simd::<false>(xc, wc, 0.0, 1.0);
+                let (hn, _, _) = cloglog_controls_direct_simd::<false>(xn, wn, 0.0, 1.0);
+                let hazard = hc + hn;
+                let start_i = if hazard > 0.0 {
+                    (cases / hazard).ln()
+                } else {
+                    0.0
+                };
+
+                let intercept_eval = |a_val: f64| -> (f64, f64, f64) {
+                    let (ll_c, g_c, _, h_c, _, _) = cloglog_cases_simd::<false>(xc, wc, a_val, 1.0);
+                    let (vn, _, _) = cloglog_controls_direct_simd::<false>(xn, wn, a_val, 1.0);
+                    (ll_c - vn, g_c - vn, h_c + vn)
+                };
+
+                let mut a = start_i;
+                let (mut ll, mut g0, mut h00) = intercept_eval(a);
+                let mut fit_i = 0.0_f64;
+                let mut int_ok = false;
+                for _ in 0..MAX_ITERATIONS {
+                    if not_gt(h00, 0.0) {
+                        break;
+                    }
+                    let mut da = g0 / h00;
+                    if da.abs() < POINT_TOLERANCE * (2.0 + a.abs()) {
+                        fit_i = a + da;
+                        values[base + 4] = fit_i;
+                        int_ok = true;
+                        break;
+                    }
+                    let mut next = None;
+                    for _ in 0..MAX_HALVINGS {
+                        let st = intercept_eval(a + da);
+                        if st.0 >= ll - 1e-12 * ll.abs() {
+                            next = Some(st);
+                            break;
+                        }
+                        da *= 0.5;
+                    }
+                    let Some(st) = next else {
+                        break;
+                    };
+                    a += da;
+                    ll = st.0;
+                    g0 = st.1;
+                    h00 = st.2;
+                    if not_lt(a.abs(), MAX_COEFFICIENT) {
+                        break;
+                    }
+                }
+                if !int_ok {
+                    codes[base + 4] = 11;
+                }
+
+                let mut fit_sa = 0.0_f64;
+                let mut fit_sb = 1.0_f64;
+                if constant {
+                    codes[base + 5] = 5;
+                } else {
+                    let mut min_xp = f64::INFINITY;
+                    let mut max_xp = f64::NEG_INFINITY;
+                    for (&xi, &wi) in xc.iter().zip(wc.iter()) {
+                        if wi > 0.0 {
+                            min_xp = fast_min_f64(min_xp, xi);
+                            max_xp = fast_max_f64(max_xp, xi);
+                        }
+                    }
+                    let mut min_xn = f64::INFINITY;
+                    let mut max_xn = f64::NEG_INFINITY;
+                    if inv_c_h > 0.0 {
+                        for &xi in xn.iter() {
+                            min_xn = fast_min_f64(min_xn, xi);
+                            max_xn = fast_max_f64(max_xn, xi);
+                        }
+                    }
+                    let a0 = if int_ok { fit_i } else { 0.0 };
+                    fit_sa = a0;
+                    fit_sb = 1.0;
+                    if max_xn <= min_xp || max_xp <= min_xn {
+                        codes[base + 5] = 12;
+                    } else {
+                        let slope_eval = |av: f64, bv: f64| -> (f64, f64, f64, f64, f64, f64) {
+                            let (lc, g0c, g1c, h00c, h01c, h11c) =
+                                cloglog_cases_simd::<true>(xc, wc, av, bv);
+                            let (vn, vnx, vnx2) =
+                                cloglog_controls_direct_simd::<true>(xn, wn, av, bv);
+                            (lc - vn, g0c - vn, g1c - vnx, h00c + vn, h01c + vnx, h11c + vnx2)
+                        };
+                        let mut sa = a0;
+                        let mut sb = 1.0_f64;
+                        let (mut sll, mut sg0, mut sg1, mut sh00, mut sh01, mut sh11) =
+                            slope_eval(sa, sb);
+                        let mut slope_ok = false;
+                        for _ in 0..MAX_ITERATIONS {
+                            let det = sh00 * sh11 - sh01 * sh01;
+                            if not_gt(det, 1e-300) {
+                                break;
+                            }
+                            let mut da = (sh11 * sg0 - sh01 * sg1) / det;
+                            let mut db = (sh00 * sg1 - sh01 * sg0) / det;
+                            if da.abs() + db.abs()
+                                < POINT_TOLERANCE * (1.0 + sa.abs() + sb.abs())
+                            {
+                                fit_sa = sa + da;
+                                fit_sb = sb + db;
+                                values[base + 5] = fit_sb;
+                                slope_ok = true;
+                                break;
+                            }
+                            let mut next = None;
+                            for _ in 0..MAX_HALVINGS {
+                                let st = slope_eval(sa + da, sb + db);
+                                if st.0 >= sll - 1e-12 * sll.abs() {
+                                    next = Some(st);
+                                    break;
+                                }
+                                da *= 0.5;
+                                db *= 0.5;
+                            }
+                            let Some(st) = next else {
+                                break;
+                            };
+                            sa += da;
+                            sb += db;
+                            sll = st.0;
+                            sg0 = st.1;
+                            sg1 = st.2;
+                            sh00 = st.3;
+                            sh01 = st.4;
+                            sh11 = st.5;
+                            if !(sa.abs() < MAX_COEFFICIENT && sb.abs() < MAX_COEFFICIENT) {
+                                break;
+                            }
+                        }
+                        if !slope_ok {
+                            codes[base + 5] = 13;
+                        }
+                    }
+                }
+                fits[k] = (true, if int_ok { fit_i } else { 0.0 }, fit_sa, fit_sb);
+            }
+
+            // Smoothed calibration via direct L1 `day_tags` (unit counts -> zero OpenBLAS wakeups!)
+            if sv.smoothed {
+                if let Some(svs) = &sv.smooth_views {
+                    let sm = &svs[k];
+                    if let Some(sm_ord) = &sm.order {
+                        let m = sm.risk.len();
+                        day_tags.clear();
+                        day_tags.reserve(m);
+                        for i in 0..m {
+                            let r = hv.known_rows.get_usize(sm_ord.get_usize(i));
+                            if hv.case[r] != 0.0 {
+                                day_tags.push(sv.day[r] as u32);
+                            } else {
+                                day_tags.push(h as u32);
+                            }
+                        }
+                        let (sm_m, sm_st) = smoothed_calibration_inner::<u8>(
+                            None,
+                            None,
+                            Some((&day_tags, &inv_censoring)),
+                            sm,
+                            &curve_grid_s,
+                            &mut smooth_scratch,
+                            &mut curves[k * n_grid..(k + 1) * n_grid],
+                        );
+                        let sb = smoothed_base + 3 * k;
+                        for j in 0..3 {
+                            values[sb + j] = sm_m[j];
+                            if sm_st != 0 {
+                                codes[sb + j] = sm_st;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (values, codes, missing_day, curves, fits)
+    });
+
+    let arr_curves = Array2::from_shape_vec((n_h, n_grid), curves)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        PyArray1::from_vec(py, values).unbind(),
+        PyArray1::from_vec(py, codes).unbind(),
+        missing_day,
+        PyArray2::from_owned_array(py, arr_curves).unbind(),
+        fits,
+    ))
+}
+
+type SurvivalDecileOut<'py> = (
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<i64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<f64>>,
+    Py<PyArray1<i64>>,
+);
+
+/// Single-pass L1-cached decile binning + per-decile Kaplan-Meier & Greenwood variance.
+/// Eliminates redundant quantiles, 10 boolean-mask copies, and 10 Python `kaplan_meier_risk` calls.
+#[pyfunction]
+pub(crate) fn survival_decile_calibration<'py>(
+    py: Python<'py>,
+    risk: PyReadonlyArray1<'_, f64>,
+    day: PyReadonlyArray1<'_, i64>,
+    event: PyReadonlyArray1<'_, bool>,
+    horizon: i64,
+    cuts: PyReadonlyArray1<'_, f64>,
+) -> PyResult<SurvivalDecileOut<'py>> {
+    let risk_s = cow_slice(&risk);
+    let day_s = cow_slice(&day);
+    let ev_s = cow_slice(&event);
+    let cuts_s = cow_slice(&cuts);
+    let n = risk_s.len();
+    if day_s.len() != n || ev_s.len() != n {
+        return Err(PyValueError::new_err("risk, day, and event must have the same length"));
+    }
+    let n_cuts = cuts_s.len();
+    let n_bins = n_cuts + 1;
+    let h = horizon.max(0) as usize;
+    let stride = h + 2;
+
+    let (n_g, out_g, cen_g, rsum_g, min_g, max_g, obs_g, var_g, known_g) = py.detach(|| {
+        let mut n_g = vec![0_i64; n_bins];
+        let mut out_g = vec![0_i64; n_bins];
+        let mut cen_g = vec![0_i64; n_bins];
+        let mut known_g = vec![0_i64; n_bins];
+        let mut rsum_g = vec![0.0_f64; n_bins];
+        let mut min_g = vec![f64::INFINITY; n_bins];
+        let mut max_g = vec![f64::NEG_INFINITY; n_bins];
+        let mut obs_g = vec![f64::NAN; n_bins];
+        let mut var_g = vec![f64::NAN; n_bins];
+
+        let mut tot_hist = vec![0_u32; n_bins * stride];
+        let mut ev_hist = vec![0_u32; n_bins * stride];
+
+        if n_cuts == 9 {
+            let c0 = cuts_s[0];
+            let c1 = cuts_s[1];
+            let c2 = cuts_s[2];
+            let c3 = cuts_s[3];
+            let c4 = cuts_s[4];
+            let c5 = cuts_s[5];
+            let c6 = cuts_s[6];
+            let c7 = cuts_s[7];
+            let c8 = cuts_s[8];
+            for i in 0..n {
+                let r = risk_s[i];
+                let g = usize::from(r > c0)
+                    + usize::from(r > c1)
+                    + usize::from(r > c2)
+                    + usize::from(r > c3)
+                    + usize::from(r > c4)
+                    + usize::from(r > c5)
+                    + usize::from(r > c6)
+                    + usize::from(r > c7)
+                    + usize::from(r > c8);
+                n_g[g] += 1;
+                rsum_g[g] += r;
+                min_g[g] = fast_min_f64(min_g[g], r);
+                max_g[g] = fast_max_f64(max_g[g], r);
+                let d = day_s[i];
+                let ev = ev_s[i];
+                let is_case = ev && d <= horizon;
+                out_g[g] += i64::from(is_case);
+                cen_g[g] += i64::from(!ev && d < horizon);
+                known_g[g] += i64::from(is_case || d >= horizon);
+                let base = g * stride;
+                if d > horizon {
+                    tot_hist[base + h + 1] += 1;
+                } else {
+                    let du = d.max(0) as usize;
+                    tot_hist[base + du] += 1;
+                    if ev {
+                        ev_hist[base + du] += 1;
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let r = risk_s[i];
+                let mut g = 0usize;
+                while g < n_cuts && r > cuts_s[g] {
+                    g += 1;
+                }
+                n_g[g] += 1;
+                rsum_g[g] += r;
+                min_g[g] = fast_min_f64(min_g[g], r);
+                max_g[g] = fast_max_f64(max_g[g], r);
+                let d = day_s[i];
+                let ev = ev_s[i];
+                let is_case = ev && d <= horizon;
+                out_g[g] += i64::from(is_case);
+                cen_g[g] += i64::from(!ev && d < horizon);
+                known_g[g] += i64::from(is_case || d >= horizon);
+                let base = g * stride;
+                if d > horizon {
+                    tot_hist[base + h + 1] += 1;
+                } else {
+                    let du = d.max(0) as usize;
+                    tot_hist[base + du] += 1;
+                    if ev {
+                        ev_hist[base + du] += 1;
+                    }
+                }
+            }
+        }
+
+        for g in 0..n_bins {
+            if n_g[g] == 0 {
+                continue;
+            }
+            let base = g * stride;
+            let any_ge_h = tot_hist[base + h] + tot_hist[base + h + 1] > 0;
+            let mut ar = tot_hist[base + h + 1] as f64;
+            let mut surv = 1.0_f64;
+            let mut terms = 0.0_f64;
+            for d in (1..=h).rev() {
+                ar += f64::from(tot_hist[base + d]);
+                let ev = f64::from(ev_hist[base + d]);
+                if ar > 0.0 {
+                    surv *= 1.0 - ev / ar;
+                    let free = ar - ev;
+                    if free > 0.0 {
+                        terms += ev / (ar * free);
+                    }
+                }
+            }
+            if surv <= 0.0 || any_ge_h {
+                obs_g[g] = 1.0 - surv;
+                var_g[g] = surv * surv * terms;
+            }
+        }
+
+        (n_g, out_g, cen_g, rsum_g, min_g, max_g, obs_g, var_g, known_g)
+    });
+
+    Ok((
+        PyArray1::from_vec(py, n_g).unbind(),
+        PyArray1::from_vec(py, out_g).unbind(),
+        PyArray1::from_vec(py, cen_g).unbind(),
+        PyArray1::from_vec(py, rsum_g).unbind(),
+        PyArray1::from_vec(py, min_g).unbind(),
+        PyArray1::from_vec(py, max_g).unbind(),
+        PyArray1::from_vec(py, obs_g).unbind(),
+        PyArray1::from_vec(py, var_g).unbind(),
+        PyArray1::from_vec(py, known_g).unbind(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8894,5 +11103,146 @@ mod tests {
         assert_close(got_c.0, ref_c.0, 1e-13, 1e-13, "ctrl_u8.s0");
         assert_close(got_c.1, ref_c.1, 1e-13, 1e-13, "ctrl_u8.s1");
         assert_close(got_c.2, ref_c.2, 1e-13, 1e-13, "ctrl_u8.s2");
+    }
+
+    #[test]
+    fn target9_point_simd_and_sort_key_match_reference() {
+        let _ = detect_simd_tier();
+
+        // 1. f64_sort_key order: -inf < negative < -0.0 == +0.0 < subnormal < positive < +inf < NaN
+        let ordered_vals = [
+            f64::NEG_INFINITY,
+            -1e100,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.0,
+            1e100,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        assert_eq!(f64_sort_key(-0.0), f64_sort_key(0.0));
+        for w in ordered_vals.windows(2) {
+            if w[0] == 0.0 && w[1] == 0.0 {
+                assert_eq!(f64_sort_key(w[0]), f64_sort_key(w[1]));
+            } else {
+                assert!(
+                    f64_sort_key(w[0]) < f64_sort_key(w[1]),
+                    "order failed for {:?} < {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+
+        // 2. logistic_state_simd & cloglog_controls_direct_simd vs scalar
+        let mut x_g = Vec::new();
+        let mut n_g = Vec::new();
+        let mut pos_g = Vec::new();
+        let mut wn = Vec::new();
+        for i in 0..273 {
+            let x = match i {
+                0 => -800.0,
+                1 => -708.0,
+                2 => -20.0,
+                3 => -1e-4,
+                4 => 0.0,
+                5 => 1e-4,
+                6 => 20.0,
+                7 => 708.0,
+                8 => 800.0,
+                _ => -14.0 + 28.0 * (i as f64) / 272.0,
+            };
+            x_g.push(x);
+            let ni = 1.0 + (i % 5) as f64;
+            n_g.push(ni);
+            pos_g.push(if i % 4 == 0 { ni } else { (i % 3) as f64 * 0.5 });
+            wn.push(0.25 + (i % 7) as f64 * 0.5);
+        }
+
+        for &(a, b) in &[(0.15_f64, 1.0_f64), (-0.6, 0.85), (0.9, 1.25)] {
+            let r_i = logistic_state_scalar::<false>(&n_g, &pos_g, &x_g, a, 1.0);
+            let s_i = logistic_state_simd::<false>(&n_g, &pos_g, &x_g, a, 1.0);
+            assert_close(s_i.0, r_i.0, 1e-12, 1e-11, "log_i.ll");
+            assert_close(s_i.1, r_i.1, 1e-12, 1e-11, "log_i.g0");
+            assert_close(s_i.3, r_i.3, 1e-12, 1e-11, "log_i.h00");
+
+            let r_s = logistic_state_scalar::<true>(&n_g, &pos_g, &x_g, a, b);
+            let s_s = logistic_state_simd::<true>(&n_g, &pos_g, &x_g, a, b);
+            assert_close(s_s.0, r_s.0, 1e-12, 1e-11, "log_s.ll");
+            assert_close(s_s.1, r_s.1, 1e-12, 1e-11, "log_s.g0");
+            assert_close(s_s.2, r_s.2, 1e-12, 1e-11, "log_s.g1");
+            assert_close(s_s.3, r_s.3, 1e-12, 1e-11, "log_s.h00");
+            assert_close(s_s.4, r_s.4, 1e-12, 1e-11, "log_s.h01");
+            assert_close(s_s.5, r_s.5, 1e-12, 1e-11, "log_s.h11");
+
+            // Avoid extreme +800 for cloglog controls test since exp(100) dominates lower terms
+            let x_cl: Vec<f64> = x_g.iter().map(|&v| v.clamp(-25.0, 12.0)).collect();
+            let rc_i = cloglog_controls_direct_scalar::<false>(&x_cl, &wn, a, 1.0);
+            let sc_i = cloglog_controls_direct_simd::<false>(&x_cl, &wn, a, 1.0);
+            assert_close(sc_i.0, rc_i.0, 1e-13, 1e-12, "cl_ctrl_i.s0");
+
+            let rc_s = cloglog_controls_direct_scalar::<true>(&x_cl, &wn, a, b);
+            let sc_s = cloglog_controls_direct_simd::<true>(&x_cl, &wn, a, b);
+            assert_close(sc_s.0, rc_s.0, 1e-13, 1e-12, "cl_ctrl_s.s0");
+            assert_close(sc_s.1, rc_s.1, 1e-13, 1e-12, "cl_ctrl_s.s1");
+            assert_close(sc_s.2, rc_s.2, 1e-13, 1e-12, "cl_ctrl_s.s2");
+        }
+
+        // 3. fill_binary_step0 matches scalar log1pexp_and_sigmoid
+        let n = x_g.len();
+        let mut li = vec![0.0; n];
+        let mut pi = vec![0.0; n];
+        let mut ls = vec![0.0; n];
+        let mut ps = vec![0.0; n];
+        #[cfg(target_arch = "x86_64")]
+        {
+            match active_simd_tier() {
+                #[cfg(has_avx512)]
+                SimdTier::Avx512 => unsafe {
+                    avx512::fill_binary_step0_avx512(
+                        &x_g, -0.3, 0.2, 0.93, &mut li, &mut pi, &mut ls, &mut ps,
+                    );
+                },
+                SimdTier::Avx2Fma => unsafe {
+                    avx2::fill_binary_step0_avx2(
+                        &x_g, -0.3, 0.2, 0.93, &mut li, &mut pi, &mut ls, &mut ps,
+                    );
+                },
+                SimdTier::Scalar => {
+                    for i in 0..n {
+                        let (a1, b1) = log1pexp_and_sigmoid(-0.3 + x_g[i]);
+                        let (a2, b2) = log1pexp_and_sigmoid(0.2 + 0.93 * x_g[i]);
+                        li[i] = a1;
+                        pi[i] = b1;
+                        ls[i] = a2;
+                        ps[i] = b2;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            for i in 0..n {
+                let (a1, b1) = log1pexp_and_sigmoid(-0.3 + x_g[i]);
+                let (a2, b2) = log1pexp_and_sigmoid(0.2 + 0.93 * x_g[i]);
+                li[i] = a1;
+                pi[i] = b1;
+                ls[i] = a2;
+                ps[i] = b2;
+            }
+        }
+        for i in 0..n {
+            let (rl1, rp1) = log1pexp_and_sigmoid(-0.3 + x_g[i]);
+            let (rl2, rp2) = log1pexp_and_sigmoid(0.2 + 0.93 * x_g[i]);
+            assert_close(li[i], rl1, 1e-13, 1e-13, "step0.li");
+            assert_close(pi[i], rp1, 1e-13, 1e-13, "step0.pi");
+            assert_close(ls[i], rl2, 1e-13, 1e-13, "step0.ls");
+            assert_close(ps[i], rp2, 1e-13, 1e-13, "step0.ps");
+        }
     }
 }
