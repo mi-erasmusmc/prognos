@@ -358,6 +358,7 @@ pub(crate) fn finish_csr_output_typed(
 
 pub(crate) trait CsrIndex: Copy + Ord + Default + Send + Sync {
     fn from_i32(v: i32) -> Self;
+    fn from_usize(v: usize) -> Self;
     fn to_usize(self) -> usize;
 }
 
@@ -365,6 +366,11 @@ impl CsrIndex for i32 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v
+    }
+
+    #[inline(always)]
+    fn from_usize(v: usize) -> Self {
+        v as i32
     }
 
     #[inline(always)]
@@ -377,6 +383,11 @@ impl CsrIndex for i64 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         i64::from(v)
+    }
+
+    #[inline(always)]
+    fn from_usize(v: usize) -> Self {
+        v as i64
     }
 
     #[inline(always)]
@@ -1454,9 +1465,9 @@ fn count_one_seg_atomic(
 
     macro_rules! scan_rows {
         ($rs:expr, $to_i64:expr) => {
-            if all_cols_known || seg.cols.is_none() {
-                for &raw_v in &$rs[seg.start..seg.end] {
-                    let raw_r = $to_i64(raw_v);
+            if let Some(cv) = seg.cols.filter(|_| !all_cols_known) {
+                for pos in seg.start..seg.end {
+                    let raw_r = $to_i64($rs[pos]);
                     let rp = if has_last_r && raw_r == last_raw_r {
                         last_rp
                     } else {
@@ -1466,7 +1477,7 @@ fn count_one_seg_atomic(
                         last_rp = found;
                         found
                     };
-                    if rp < 0 {
+                    if rp < 0 || col_lookup.get(cv.get_i64(pos)) < 0 {
                         continue;
                     }
                     if rp == run_row {
@@ -1487,9 +1498,8 @@ fn count_one_seg_atomic(
                     kept += 1;
                 }
             } else {
-                let cv = seg.cols.expect("checked is_some");
-                for pos in seg.start..seg.end {
-                    let raw_r = $to_i64($rs[pos]);
+                for &raw_v in &$rs[seg.start..seg.end] {
+                    let raw_r = $to_i64(raw_v);
                     let rp = if has_last_r && raw_r == last_raw_r {
                         last_rp
                     } else {
@@ -1499,7 +1509,7 @@ fn count_one_seg_atomic(
                         last_rp = found;
                         found
                     };
-                    if rp < 0 || col_lookup.get(cv.get_i64(pos)) < 0 {
+                    if rp < 0 {
                         continue;
                     }
                     if rp == run_row {
@@ -1596,32 +1606,7 @@ fn count_one_seg_local_u32(
 
     macro_rules! scan_rows {
         ($rs:expr, $to_i64:expr) => {
-            if all_cols_known || seg.cols.is_none() {
-                for &raw_v in &$rs[seg.start..seg.end] {
-                    let raw_r = $to_i64(raw_v);
-                    let rp = if has_last_r && raw_r == last_raw_r {
-                        last_rp
-                    } else {
-                        let found = row_lookup.get(raw_r);
-                        has_last_r = true;
-                        last_raw_r = raw_r;
-                        last_rp = found;
-                        found
-                    };
-                    if rp < 0 {
-                        continue;
-                    }
-                    local[rp as usize] += 1;
-                    if kept == 0 {
-                        first = rp;
-                    } else if rp < prev {
-                        mono = false;
-                    }
-                    prev = rp;
-                    kept += 1;
-                }
-            } else {
-                let cv = seg.cols.expect("checked is_some");
+            if let Some(cv) = seg.cols.filter(|_| !all_cols_known) {
                 for pos in seg.start..seg.end {
                     let raw_r = $to_i64($rs[pos]);
                     let rp = if has_last_r && raw_r == last_raw_r {
@@ -1634,6 +1619,30 @@ fn count_one_seg_local_u32(
                         found
                     };
                     if rp < 0 || col_lookup.get(cv.get_i64(pos)) < 0 {
+                        continue;
+                    }
+                    local[rp as usize] += 1;
+                    if kept == 0 {
+                        first = rp;
+                    } else if rp < prev {
+                        mono = false;
+                    }
+                    prev = rp;
+                    kept += 1;
+                }
+            } else {
+                for &raw_v in &$rs[seg.start..seg.end] {
+                    let raw_r = $to_i64(raw_v);
+                    let rp = if has_last_r && raw_r == last_raw_r {
+                        last_rp
+                    } else {
+                        let found = row_lookup.get(raw_r);
+                        has_last_r = true;
+                        last_raw_r = raw_r;
+                        last_rp = found;
+                        found
+                    };
+                    if rp < 0 {
                         continue;
                     }
                     local[rp as usize] += 1;
@@ -2593,6 +2602,324 @@ pub(crate) fn prepare_csr_dense_zeros(
     Ok((py_indptr, py_indices, py_data))
 }
 
+/// Find the smallest row index `r` in `[lo, hi]` with `indptr[r] >= target`.
+#[inline]
+pub(crate) fn indptr_lower_bound(indptr: &IntSlice<'_>, lo: usize, hi: usize, target: usize) -> usize {
+    let mut l = lo;
+    let mut r = hi;
+    while l < r {
+        let mid = l + (r - l) / 2;
+        if indptr.get_usize(mid) < target {
+            l = mid + 1;
+        } else {
+            r = mid;
+        }
+    }
+    l
+}
+
+/// Wave-bounded 64-bucket cache-blocked parallel CSR -> CSC scatter.
+/// Preserves strictly ascending row order per column when `inv_ref.is_none()` (zero sort needed).
+#[allow(clippy::too_many_arguments)]
+fn scatter_csr_to_csc_typed<R: CsrIndex>(
+    indptr_v: &IntSlice<'_>,
+    indices_v: &IntSlice<'_>,
+    data_v: &ValSlice<'_>,
+    n_rows: usize,
+    first_col: usize,
+    last_col: usize,
+    inv_ref: Option<&[i32]>,
+    csc_indptr: &[usize],
+    out_r: &mut [R],
+    out_data: &mut [f64],
+) {
+    let width = last_col - first_col;
+    let nnz = data_v.len();
+    let chunk_nnz = out_data.len();
+    if chunk_nnz == 0 || width == 0 || n_rows == 0 {
+        return;
+    }
+
+    if nnz < PARALLEL_THRESHOLD || width <= 1 || n_rows <= 1 {
+        let mut fill = csc_indptr[..width].to_vec();
+        macro_rules! serial_scatter {
+            ($ind:expr, $idx:expr, $dat:expr, $val_to_f64:expr) => {
+                for r in 0..n_rows {
+                    let dest_row = match inv_ref {
+                        Some(inv) => R::from_i32(inv[r]),
+                        None => R::from_usize(r),
+                    };
+                    let p0 = $ind[r] as usize;
+                    let p1 = $ind[r + 1] as usize;
+                    for pos in p0..p1 {
+                        let c = $idx[pos] as usize;
+                        if c >= first_col && c < last_col {
+                            let local_c = c - first_col;
+                            let dst = fill[local_c];
+                            fill[local_c] = dst + 1;
+                            out_r[dst] = dest_row;
+                            out_data[dst] = $val_to_f64($dat[pos]);
+                        }
+                    }
+                }
+            };
+        }
+        match (indptr_v, indices_v, data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(ix), ValSlice::F32(dt)) => {
+                serial_scatter!(ip, ix, dt, f64::from)
+            }
+            (IntSlice::I32(ip), IntSlice::I32(ix), ValSlice::F64(dt)) => {
+                serial_scatter!(ip, ix, dt, |v| v)
+            }
+            (IntSlice::I64(ip), IntSlice::I32(ix), ValSlice::F32(dt)) => {
+                serial_scatter!(ip, ix, dt, f64::from)
+            }
+            (IntSlice::I64(ip), IntSlice::I32(ix), ValSlice::F64(dt)) => {
+                serial_scatter!(ip, ix, dt, |v| v)
+            }
+            (IntSlice::I32(ip), IntSlice::I64(ix), ValSlice::F32(dt)) => {
+                serial_scatter!(ip, ix, dt, f64::from)
+            }
+            (IntSlice::I32(ip), IntSlice::I64(ix), ValSlice::F64(dt)) => {
+                serial_scatter!(ip, ix, dt, |v| v)
+            }
+            (IntSlice::I64(ip), IntSlice::I64(ix), ValSlice::F32(dt)) => {
+                serial_scatter!(ip, ix, dt, f64::from)
+            }
+            (IntSlice::I64(ip), IntSlice::I64(ix), ValSlice::F64(dt)) => {
+                serial_scatter!(ip, ix, dt, |v| v)
+            }
+        }
+        return;
+    }
+
+    const WAVE_NNZ: usize = 4_000_000;
+    let target = 64usize.min(width);
+    let cols_per_bucket = width.div_ceil(target).next_power_of_two();
+    let shift = cols_per_bucket.trailing_zeros();
+    let n_buckets = ((width - 1) >> shift) + 1;
+    let max_workers = crate::simd::mem_bound_workers(32);
+
+    let mut fill_cursors = csc_indptr[..width].to_vec();
+    let mut w_row_start = 0usize;
+    while w_row_start < n_rows {
+        let base_nnz = indptr_v.get_usize(w_row_start);
+        if base_nnz == nnz {
+            break;
+        }
+        let limit_nnz = base_nnz.saturating_add(WAVE_NNZ).min(nnz);
+        let mut w_row_end = indptr_lower_bound(indptr_v, w_row_start + 1, n_rows, limit_nnz);
+        if w_row_end > w_row_start + 1 && indptr_v.get_usize(w_row_end) > limit_nnz {
+            w_row_end -= 1;
+        }
+        let wave_nnz = indptr_v.get_usize(w_row_end) - base_nnz;
+        if wave_nnz == 0 {
+            w_row_start = w_row_end;
+            continue;
+        }
+
+        let n_workers = max_workers.min(w_row_end - w_row_start).max(1);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_workers);
+        let mut r_cur = w_row_start;
+        for w in 0..n_workers {
+            let r_next = if w + 1 == n_workers {
+                w_row_end
+            } else {
+                let target_nnz = base_nnz + (wave_nnz * (w + 1)) / n_workers;
+                indptr_lower_bound(indptr_v, r_cur, w_row_end, target_nnz)
+            };
+            if r_next > r_cur {
+                ranges.push((r_cur, r_next));
+                r_cur = r_next;
+            }
+        }
+        let actual_workers = ranges.len().max(1);
+        let est_wave_kept = ((wave_nnz as u128 * chunk_nnz as u128) / (nnz.max(1) as u128)) as usize;
+        let mean = est_wave_kept / (actual_workers * n_buckets);
+        let est_per_bucket = mean + mean / 6 + 32;
+
+        // Stage 1: Parallel row-block scan into 64 L1-DTLB-friendly sequential column buckets.
+        type WorkerCols<RR> = Vec<Vec<(u32, RR, f64)>>;
+        let worker_buckets: Vec<WorkerCols<R>> = ranges
+            .into_par_iter()
+            .map(|(r0, r1)| {
+                let mut buckets: WorkerCols<R> = (0..n_buckets)
+                    .map(|_| Vec::with_capacity(est_per_bucket))
+                    .collect();
+                macro_rules! part_rows {
+                    ($ind:expr, $idx:expr, $dat:expr, $val_to_f64:expr) => {
+                        for r in r0..r1 {
+                            let dest_row = match inv_ref {
+                                Some(inv) => R::from_i32(inv[r]),
+                                None => R::from_usize(r),
+                            };
+                            let p0 = $ind[r] as usize;
+                            let p1 = $ind[r + 1] as usize;
+                            for pos in p0..p1 {
+                                let c = $idx[pos] as usize;
+                                if c >= first_col && c < last_col {
+                                    let local_c = c - first_col;
+                                    let b = local_c >> shift;
+                                    buckets[b].push((local_c as u32, dest_row, $val_to_f64($dat[pos])));
+                                }
+                            }
+                        }
+                    };
+                }
+                match (indptr_v, indices_v, data_v) {
+                    (IntSlice::I32(ip), IntSlice::I32(ix), ValSlice::F32(dt)) => {
+                        part_rows!(ip, ix, dt, f64::from)
+                    }
+                    (IntSlice::I32(ip), IntSlice::I32(ix), ValSlice::F64(dt)) => {
+                        part_rows!(ip, ix, dt, |v| v)
+                    }
+                    (IntSlice::I64(ip), IntSlice::I32(ix), ValSlice::F32(dt)) => {
+                        part_rows!(ip, ix, dt, f64::from)
+                    }
+                    (IntSlice::I64(ip), IntSlice::I32(ix), ValSlice::F64(dt)) => {
+                        part_rows!(ip, ix, dt, |v| v)
+                    }
+                    (IntSlice::I32(ip), IntSlice::I64(ix), ValSlice::F32(dt)) => {
+                        part_rows!(ip, ix, dt, f64::from)
+                    }
+                    (IntSlice::I32(ip), IntSlice::I64(ix), ValSlice::F64(dt)) => {
+                        part_rows!(ip, ix, dt, |v| v)
+                    }
+                    (IntSlice::I64(ip), IntSlice::I64(ix), ValSlice::F32(dt)) => {
+                        part_rows!(ip, ix, dt, f64::from)
+                    }
+                    (IntSlice::I64(ip), IntSlice::I64(ix), ValSlice::F64(dt)) => {
+                        part_rows!(ip, ix, dt, |v| v)
+                    }
+                }
+                buckets
+            })
+            .collect();
+
+        // Stage 2: Parallel L2-resident scatter into disjoint column-bucket slices.
+        // Iterating `worker_buckets` in ascending worker order preserves ascending row order.
+        type ColBucketTask<'a, RR> = (usize, usize, &'a mut [usize], &'a mut [RR], &'a mut [f64]);
+        let mut tasks: Vec<ColBucketTask<'_, R>> = Vec::with_capacity(n_buckets);
+        let mut rem_f: &mut [usize] = &mut fill_cursors;
+        let mut rem_r: &mut [R] = out_r;
+        let mut rem_d: &mut [f64] = out_data;
+        for b in 0..n_buckets {
+            let c0 = b << shift;
+            let c1 = ((b + 1) << shift).min(width);
+            let span = csc_indptr[c1] - csc_indptr[c0];
+            let (hf, tf) = rem_f.split_at_mut(c1 - c0);
+            let (hr, tr) = rem_r.split_at_mut(span);
+            let (hd, td) = rem_d.split_at_mut(span);
+            rem_f = tf;
+            rem_r = tr;
+            rem_d = td;
+            tasks.push((b, c0, hf, hr, hd));
+        }
+
+        tasks.into_par_iter().for_each(|(b, c0, fill_s, r_s, d_s)| {
+            let base_off = csc_indptr[c0];
+            for wb in &worker_buckets {
+                for &(lc_u32, dest_row, val) in &wb[b] {
+                    let c_loc = (lc_u32 as usize) - c0;
+                    let dst = fill_s[c_loc];
+                    fill_s[c_loc] = dst + 1;
+                    let off = dst - base_off;
+                    r_s[off] = dest_row;
+                    d_s[off] = val;
+                }
+            }
+        });
+
+        w_row_start = w_row_end;
+    }
+}
+
+/// Zero-malloc parallel per-column row sort (used only when Cox `inv_order` permutes rows).
+fn sort_csc_columns_typed<R: CsrIndex>(
+    csc_indptr: &[usize],
+    out_r: &mut [R],
+    out_data: &mut [f64],
+) {
+    let width = csc_indptr.len().saturating_sub(1);
+    let total_nnz = out_data.len();
+    if width == 0 || total_nnz <= 1 {
+        return;
+    }
+    let block_cols = (width / 128).max(32);
+    let mut tasks: Vec<(usize, usize, &mut [R], &mut [f64])> = Vec::new();
+    let mut rem_r = out_r;
+    let mut rem_d = out_data;
+    let mut c0 = 0usize;
+    while c0 < width {
+        let c1 = (c0 + block_cols).min(width);
+        let span = csc_indptr[c1] - csc_indptr[c0];
+        let (hr, tr) = rem_r.split_at_mut(span);
+        let (hd, td) = rem_d.split_at_mut(span);
+        rem_r = tr;
+        rem_d = td;
+        tasks.push((c0, c1, hr, hd));
+        c0 = c1;
+    }
+
+    let sort_block = |scratch: &mut Vec<(R, f64)>,
+                      (c0, c1, blk_r, blk_d): (usize, usize, &mut [R], &mut [f64])| {
+        let base = csc_indptr[c0];
+        for c in c0..c1 {
+            let l0 = csc_indptr[c] - base;
+            let l1 = csc_indptr[c + 1] - base;
+            let m = l1 - l0;
+            if m <= 1 {
+                continue;
+            }
+            let rows = &mut blk_r[l0..l1];
+            let vals = &mut blk_d[l0..l1];
+            let mut sorted = true;
+            for i in 1..m {
+                if rows[i] < rows[i - 1] {
+                    sorted = false;
+                    break;
+                }
+            }
+            if sorted {
+                continue;
+            }
+            if m <= 24 {
+                for i in 1..m {
+                    let kr = rows[i];
+                    let kv = vals[i];
+                    let mut j = i;
+                    while j > 0 && rows[j - 1] > kr {
+                        rows[j] = rows[j - 1];
+                        vals[j] = vals[j - 1];
+                        j -= 1;
+                    }
+                    rows[j] = kr;
+                    vals[j] = kv;
+                }
+            } else {
+                scratch.clear();
+                scratch.extend(rows.iter().copied().zip(vals.iter().copied()));
+                scratch.sort_unstable_by_key(|&(r, _)| r);
+                for (i, &(r, v)) in scratch.iter().enumerate() {
+                    rows[i] = r;
+                    vals[i] = v;
+                }
+            }
+        }
+    };
+
+    if total_nnz >= PARALLEL_THRESHOLD && tasks.len() > 1 {
+        tasks
+            .into_par_iter()
+            .for_each_init(|| Vec::with_capacity(256), sort_block);
+    } else {
+        let mut scratch = Vec::with_capacity(256);
+        for task in tasks {
+            sort_block(&mut scratch, task);
+        }
+    }
+}
+
 #[pyfunction]
 pub(crate) fn csr_to_csc_chunk(
     py: Python<'_>,
@@ -2616,178 +2943,172 @@ pub(crate) fn csr_to_csc_chunk(
     let width = last_col.saturating_sub(first_col);
     if let Some(inv) = inv_ref {
         if inv.len() != n_rows {
-            return Err(PyValueError::new_err("inv_order length does not match n_rows"));
+            return Err(PyValueError::new_err(
+                "inv_order length does not match n_rows",
+            ));
         }
     }
     if width == 0 || n_rows == 0 || data_v.is_empty() {
         return Ok((
-            PyArray1::from_vec(py, vec![0_i32; width + 1]).into_any().unbind(),
-            PyArray1::from_vec(py, Vec::<i32>::new()).into_any().unbind(),
-            PyArray1::from_vec(py, Vec::<f64>::new()).into_any().unbind(),
+            PyArray1::from_vec(py, vec![0_i32; width + 1])
+                .into_any()
+                .unbind(),
+            PyArray1::from_vec(py, Vec::<i32>::new())
+                .into_any()
+                .unbind(),
+            PyArray1::from_vec(py, Vec::<f64>::new())
+                .into_any()
+                .unbind(),
         ));
     }
 
     let nnz = data_v.len();
     let (use_i32, csc_indptr, out_r32, out_r64, out_data) = py.detach(|| {
-        let mut counts = if nnz >= 200_000 {
-            let n_threads = rayon::current_num_threads().clamp(1, 8);
-            let step = (nnz / n_threads).max(32_768);
-            let parts: Vec<Vec<usize>> = (0..nnz)
-                .into_par_iter()
-                .step_by(step)
-                .map(|start| {
-                    let end = (start + step).min(nnz);
-                    let mut local = vec![0usize; width];
-                    for pos in start..end {
-                        let c = indices_v.get_usize(pos);
-                        if c >= first_col && c < last_col {
-                            local[c - first_col] += 1;
+        // Pass 1: Lock-free parallel column counting with 4-byte u32 histograms (32 MB budget)
+        // or AtomicUsize fallback for >524k-column bands.
+        let mut counts: Vec<AtomicUsize> = (0..width).map(|_| AtomicUsize::new(0)).collect();
+        if nnz >= PARALLEL_THRESHOLD && width > 1 {
+            let max_hist_workers = local_hist_workers(width).min(crate::simd::mem_bound_workers(32));
+            let use_local = max_hist_workers >= 2
+                && nnz <= u32::MAX as usize
+                && (width <= 65_536 || nnz >= width * 2);
+            if use_local {
+                let step = nnz.div_ceil(max_hist_workers);
+                let chunks: Vec<(usize, usize)> = (0..nnz)
+                    .step_by(step)
+                    .map(|s| (s, (s + step).min(nnz)))
+                    .collect();
+                let partials: Vec<Vec<u32>> = chunks
+                    .into_par_iter()
+                    .map(|(start, end)| {
+                        let mut local = vec![0u32; width];
+                        match &indices_v {
+                            IntSlice::I32(ix) => {
+                                for &raw in &ix[start..end] {
+                                    let c = raw as usize;
+                                    if c >= first_col && c < last_col {
+                                        local[c - first_col] += 1;
+                                    }
+                                }
+                            }
+                            IntSlice::I64(ix) => {
+                                for &raw in &ix[start..end] {
+                                    let c = raw as usize;
+                                    if c >= first_col && c < last_col {
+                                        local[c - first_col] += 1;
+                                    }
+                                }
+                            }
+                        }
+                        local
+                    })
+                    .collect();
+                reduce_u32_histograms_into(&partials, &mut counts);
+            } else {
+                let n_workers = crate::simd::mem_bound_workers(32);
+                let step = nnz.div_ceil(n_workers).max(32_768);
+                let chunks: Vec<(usize, usize)> = (0..nnz)
+                    .step_by(step)
+                    .map(|s| (s, (s + step).min(nnz)))
+                    .collect();
+                let counts_ref: &[AtomicUsize] = &counts;
+                chunks.into_par_iter().for_each(|(start, end)| match &indices_v {
+                    IntSlice::I32(ix) => {
+                        for &raw in &ix[start..end] {
+                            let c = raw as usize;
+                            if c >= first_col && c < last_col {
+                                counts_ref[c - first_col].fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
-                    local
-                })
-                .collect();
-            let mut merged = vec![0usize; width];
-            for p in parts {
-                for j in 0..width {
-                    merged[j] += p[j];
-                }
+                    IntSlice::I64(ix) => {
+                        for &raw in &ix[start..end] {
+                            let c = raw as usize;
+                            if c >= first_col && c < last_col {
+                                counts_ref[c - first_col].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
             }
-            merged
         } else {
-            let mut local = vec![0usize; width];
-            for pos in 0..nnz {
-                let c = indices_v.get_usize(pos);
-                if c >= first_col && c < last_col {
-                    local[c - first_col] += 1;
+            match &indices_v {
+                IntSlice::I32(ix) => {
+                    for &raw in ix.iter() {
+                        let c = raw as usize;
+                        if c >= first_col && c < last_col {
+                            *counts[c - first_col].get_mut() += 1;
+                        }
+                    }
+                }
+                IntSlice::I64(ix) => {
+                    for &raw in ix.iter() {
+                        let c = raw as usize;
+                        if c >= first_col && c < last_col {
+                            *counts[c - first_col].get_mut() += 1;
+                        }
+                    }
                 }
             }
-            local
-        };
+        }
 
         let mut csc_indptr = vec![0usize; width + 1];
         let mut acc = 0usize;
-        for (j, c) in counts.drain(..).enumerate() {
-            acc += c;
+        for (j, slot) in counts.iter_mut().enumerate() {
+            acc += *slot.get_mut();
             csc_indptr[j + 1] = acc;
         }
+        drop(counts);
         let chunk_nnz = acc;
         let use_i32 = chunk_nnz.max(n_rows).max(width) <= i32::MAX as usize;
-        let mut out_data = vec![0.0_f64; chunk_nnz];
-        let mut out_r32 = if use_i32 { vec![0_i32; chunk_nnz] } else { Vec::new() };
-        let mut out_r64 = if use_i32 { Vec::new() } else { vec![0_i64; chunk_nnz] };
-
-        let mut fill = csc_indptr[..width].to_vec();
-        if use_i32 {
-            for r in 0..n_rows {
-                let dest_row = match inv_ref {
-                    Some(inv) => inv[r],
-                    None => r as i32,
-                };
-                let p0 = indptr_v.get_usize(r);
-                let p1 = indptr_v.get_usize(r + 1);
-                for pos in p0..p1 {
-                    let c = indices_v.get_usize(pos);
-                    if c >= first_col && c < last_col {
-                        let local_c = c - first_col;
-                        let dst = fill[local_c];
-                        fill[local_c] = dst + 1;
-                        out_r32[dst] = dest_row;
-                        out_data[dst] = data_v.get_f64(pos);
-                    }
-                }
-            }
-        } else {
-            for r in 0..n_rows {
-                let dest_row = match inv_ref {
-                    Some(inv) => i64::from(inv[r]),
-                    None => r as i64,
-                };
-                let p0 = indptr_v.get_usize(r);
-                let p1 = indptr_v.get_usize(r + 1);
-                for pos in p0..p1 {
-                    let c = indices_v.get_usize(pos);
-                    if c >= first_col && c < last_col {
-                        let local_c = c - first_col;
-                        let dst = fill[local_c];
-                        fill[local_c] = dst + 1;
-                        out_r64[dst] = dest_row;
-                        out_data[dst] = data_v.get_f64(pos);
-                    }
-                }
-            }
+        if chunk_nnz == 0 {
+            return (use_i32, csc_indptr, Vec::new(), Vec::new(), Vec::new());
         }
 
-        // When Cox inv_order permutes rows, sort row indices inside each column.
-        if inv_ref.is_some() {
-            if use_i32 {
-                let mut col_slices = Vec::with_capacity(width);
-                let mut rem_r = out_r32.as_mut_slice();
-                let mut rem_d = out_data.as_mut_slice();
-                for c in 0..width {
-                    let len = csc_indptr[c + 1] - csc_indptr[c];
-                    let (hr, tr) = rem_r.split_at_mut(len);
-                    let (hd, td) = rem_d.split_at_mut(len);
-                    rem_r = tr;
-                    rem_d = td;
-                    if len > 1 {
-                        col_slices.push((hr, hd));
-                    }
-                }
-                col_slices.into_par_iter().for_each(|(rows, vals)| {
-                    let m = rows.len();
-                    if m <= 32 {
-                        for i in 1..m {
-                            let kr = rows[i];
-                            let kv = vals[i];
-                            let mut j = i;
-                            while j > 0 && rows[j - 1] > kr {
-                                rows[j] = rows[j - 1];
-                                vals[j] = vals[j - 1];
-                                j -= 1;
-                            }
-                            rows[j] = kr;
-                            vals[j] = kv;
-                        }
-                    } else {
-                        let mut pairs: Vec<(i32, f64)> = rows
-                            .iter()
-                            .copied()
-                            .zip(vals.iter().copied())
-                            .collect();
-                        pairs.sort_unstable_by_key(|&(r, _)| r);
-                        for (i, (r, v)) in pairs.into_iter().enumerate() {
-                            rows[i] = r;
-                            vals[i] = v;
-                        }
-                    }
-                });
-            } else {
-                let mut col_slices = Vec::with_capacity(width);
-                let mut rem_r = out_r64.as_mut_slice();
-                let mut rem_d = out_data.as_mut_slice();
-                for c in 0..width {
-                    let len = csc_indptr[c + 1] - csc_indptr[c];
-                    let (hr, tr) = rem_r.split_at_mut(len);
-                    let (hd, td) = rem_d.split_at_mut(len);
-                    rem_r = tr;
-                    rem_d = td;
-                    if len > 1 {
-                        col_slices.push((hr, hd));
-                    }
-                }
-                col_slices.into_par_iter().for_each(|(rows, vals)| {
-                    let mut pairs: Vec<(i64, f64)> = rows
-                        .iter()
-                        .copied()
-                        .zip(vals.iter().copied())
-                        .collect();
-                    pairs.sort_unstable_by_key(|&(r, _)| r);
-                    for (i, (r, v)) in pairs.into_iter().enumerate() {
-                        rows[i] = r;
-                        vals[i] = v;
-                    }
-                });
+        let mut out_data = vec![0.0_f64; chunk_nnz];
+        let mut out_r32 = if use_i32 {
+            vec![0_i32; chunk_nnz]
+        } else {
+            Vec::new()
+        };
+        let mut out_r64 = if use_i32 {
+            Vec::new()
+        } else {
+            vec![0_i64; chunk_nnz]
+        };
+
+        // Pass 2: Wave-bounded 64-bucket cache-blocked parallel transpose.
+        if use_i32 {
+            scatter_csr_to_csc_typed(
+                &indptr_v,
+                &indices_v,
+                &data_v,
+                n_rows,
+                first_col,
+                last_col,
+                inv_ref,
+                &csc_indptr,
+                &mut out_r32,
+                &mut out_data,
+            );
+            if inv_ref.is_some() {
+                sort_csc_columns_typed(&csc_indptr, &mut out_r32, &mut out_data);
+            }
+        } else {
+            scatter_csr_to_csc_typed(
+                &indptr_v,
+                &indices_v,
+                &data_v,
+                n_rows,
+                first_col,
+                last_col,
+                inv_ref,
+                &csc_indptr,
+                &mut out_r64,
+                &mut out_data,
+            );
+            if inv_ref.is_some() {
+                sort_csc_columns_typed(&csc_indptr, &mut out_r64, &mut out_data);
             }
         }
 

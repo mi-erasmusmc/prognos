@@ -2197,3 +2197,103 @@ def test_parallel_csr_table_stream_and_parquet_parity(
         ),
     )
     _assert_csr_equal(nat_one, py_one)
+
+
+def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parallel csr_to_csc_chunk (full/sliced, with/without Cox inv_order) and mixed-precision
+    SIMD SpMV (csr_matvec, csr_rmatvec, fused present_offset, PROGNOS_SIMD tiers) match SciPy."""
+    from scipy.sparse import csc_matrix
+
+    from prognos._engine.native import csr_matvec, csr_rmatvec
+
+    rng = np.random.default_rng(31415)
+    n_rows, n_cols = 2_400, 500
+    # Include varied row lengths (0, 1, 3, 4, 7, 8, 15, 16, 17, 65+) and trailing empty rows.
+    row_lens = rng.integers(40, 90, size=n_rows)
+    row_lens[:20] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 0]
+    row_lens[-30:] = 0
+    indptr32 = np.zeros(n_rows + 1, dtype=np.int32)
+    np.cumsum(row_lens, out=indptr32[1:])
+    nnz = int(indptr32[-1])
+    assert nnz > 100_000
+
+    # Unique sorted column indices per row
+    indices_list = [
+        np.sort(rng.choice(n_cols, size=int(ln), replace=False)).astype(np.int32) for ln in row_lens
+    ]
+    indices32 = np.concatenate(indices_list)
+    data32 = rng.normal(size=nnz).astype(np.float32)
+    data64 = data32.astype(np.float64)
+
+    x_f32 = csr_matrix((data32, indices32, indptr32), shape=(n_rows, n_cols))
+    x_f64 = csr_matrix((data64, indices32, indptr32), shape=(n_rows, n_cols))
+    x_i64 = csr_matrix(
+        (data32, indices32.astype(np.int64), indptr32.astype(np.int64)), shape=(n_rows, n_cols)
+    )
+
+    native = native_module()
+    assert native is not None
+    assert native.simd_tier() in ("avx512", "avx2", "neon", "scalar")
+
+    # 1) Parallel csr_to_csc_chunk: full band, sliced band, empty band, with/without inv_order
+    inv_order = rng.permutation(n_rows).astype(np.int32)
+    for mat in (x_f32, x_f64, x_i64):
+        for lo, hi in ((0, n_cols), (111, 387)):
+            sub_csc = csc_matrix(mat[:, lo:hi], dtype=np.float64)
+            sub_csc.sort_indices()
+            ip, ix, dt = native.csr_to_csc_chunk(mat.indptr, mat.indices, mat.data, lo, hi, None)
+            assert np.array_equal(ip, sub_csc.indptr)
+            assert np.array_equal(ix, sub_csc.indices)
+            assert np.allclose(dt, sub_csc.data, rtol=0.0, atol=1e-12)
+
+            # Cox permuted rows
+            perm_rows = inv_order[mat.tocoo().row]
+            coo = mat[:, lo:hi].tocoo()
+            perm_csc = csc_matrix(
+                (coo.data.astype(np.float64), (inv_order[coo.row], coo.col)),
+                shape=(n_rows, hi - lo),
+            )
+            perm_csc.sort_indices()
+            _ = perm_rows
+            ip_p, ix_p, dt_p = native.csr_to_csc_chunk(
+                mat.indptr, mat.indices, mat.data, lo, hi, inv_order
+            )
+            assert np.array_equal(ip_p, perm_csc.indptr)
+            assert np.array_equal(ix_p, perm_csc.indices)
+            assert np.allclose(dt_p, perm_csc.data, rtol=0.0, atol=1e-12)
+
+    # 2) Mixed-precision SIMD SpMV (csr_matvec + fused present_offset + csr_rmatvec)
+    w = rng.normal(size=n_cols).astype(np.float64)
+    offset = rng.normal(size=n_cols).astype(np.float64)
+    offset[rng.random(n_cols) < 0.7] = 0.0
+    r_vec = rng.normal(size=n_rows).astype(np.float64)
+    r_vec[rng.random(n_rows) < 0.5] = 0.0
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            if tier_env == "scalar":
+                assert native.simd_tier() in ("scalar", "neon")
+            for mat in (x_f32, x_f64, x_i64):
+                nat_mv, py_mv = _both(mp, lambda m=mat: csr_matvec(m, w, intercept=-0.37))
+                assert np.allclose(nat_mv, py_mv, rtol=1e-12, atol=1e-12)
+
+                nat_off, py_off = _both(
+                    mp,
+                    lambda m=mat: csr_matvec(m, w, intercept=1.25, present_offset=offset),
+                )
+                assert np.allclose(nat_off, py_off, rtol=1e-12, atol=1e-12)
+
+                nat_rmv, py_rmv = _both(mp, lambda m=mat: csr_rmatvec(m, r_vec))
+                assert np.allclose(nat_rmv, py_rmv, rtol=1e-12, atol=1e-12)
+
+    # 3) Bounds safety on out-of-range / negative indices (must raise ValueError cleanly)
+    bad_ip = np.array([0, 4], dtype=np.int32)
+    bad_ix_hi = np.array([0, 1, 5, 2], dtype=np.int32)
+    bad_ix_neg = np.array([0, -1, 1, 2], dtype=np.int32)
+    bad_dt = np.ones(4, dtype=np.float32)
+    for bad_ix in (bad_ix_hi, bad_ix_neg):
+        with pytest.raises(ValueError, match="out of bounds"):
+            native.csr_matvec_f64(bad_ip, bad_ix, bad_dt, np.ones(4, dtype=np.float64), 0.0, None)
+        with pytest.raises(ValueError, match="out of bounds"):
+            native.csr_rmatvec_f64(bad_ip, bad_ix, bad_dt, np.ones(1, dtype=np.float64), 4)

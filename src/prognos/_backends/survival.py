@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from prognos._engine.native import csr_matvec
 from prognos._engine.parquet import read_parquet, write_parquet
 from prognos._errors import DataError, SpecError, check_format, message
 from prognos.extend import Features, FittedEstimator, LinearWeights
@@ -399,8 +400,7 @@ def linear_predictor(
                 )
             )
         weights[order[position[found]]] = coefficients[found]
-    linear = features.to_csr() @ weights
-    return np.asarray(linear, dtype=np.float64)
+    return csr_matvec(features.to_csr(), weights)
 
 
 class CoxFitted(FittedEstimator):
