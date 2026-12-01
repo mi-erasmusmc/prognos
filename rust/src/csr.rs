@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-const PARALLEL_THRESHOLD: usize = 100_000;
+pub(crate) const PARALLEL_THRESHOLD: usize = 100_000;
 const SEG_SIZE: usize = 262_144;
 
 pub(crate) enum IntArray<'py> {
@@ -74,7 +74,7 @@ pub(crate) enum ValArray<'py> {
 }
 
 impl<'py> ValArray<'py> {
-    fn extract(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+    pub(crate) fn extract(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
         if let Ok(a) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
             return Ok(Self::F32(a));
         }
@@ -86,7 +86,7 @@ impl<'py> ValArray<'py> {
         )))
     }
 
-    fn view(&self) -> ValSlice<'_> {
+    pub(crate) fn view(&self) -> ValSlice<'_> {
         match self {
             Self::F32(a) => ValSlice::F32(cow_slice(a)),
             Self::F64(a) => ValSlice::F64(cow_slice(a)),
@@ -94,14 +94,14 @@ impl<'py> ValArray<'py> {
     }
 }
 
-enum ValSlice<'a> {
+pub(crate) enum ValSlice<'a> {
     F32(Cow<'a, [f32]>),
     F64(Cow<'a, [f64]>),
 }
 
 impl ValSlice<'_> {
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::F32(s) => s.len(),
             Self::F64(s) => s.len(),
@@ -109,7 +109,7 @@ impl ValSlice<'_> {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 

@@ -3,6 +3,7 @@
 mod csr;
 mod metrics;
 mod parquet_fast;
+mod preprocess;
 
 use pyo3::prelude::*;
 
@@ -42,5 +43,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metrics::smoothed_calibration_weighted, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_metrics_weighted, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_bootstrap_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::remove_redundant_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::robust_scale_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::impute_csr, m)?)?;
     Ok(())
 }

@@ -417,14 +417,51 @@ class FittedRobustScaling(FittedStep):
                 self._medians[matched] != 0.0
             )
         matrix = features.to_csr()
+        events = getattr(features, "_events", None)
+        n_rows, n_cols = matrix.shape
+        if not bool(np.any(listed)):
+            return features
+        fill_cols = (
+            np.flatnonzero(fill_zero_mask).astype(np.int64, copy=False)
+            if n_rows > 0 and bool(np.any(fill_zero_mask))
+            else np.empty(0, dtype=np.int64)
+        )
+        native = native_module()
+        if native is not None and (fill_cols.size == 0 or matrix.has_sorted_indices):
+            if fill_cols.size:
+                z0 = -median[fill_cols] / iqr[fill_cols]
+                fill_vals = np.asarray(z0 / np.sqrt(1.0 + (z0 / 3.0) ** 2), dtype=np.float64)
+            else:
+                fill_vals = np.empty(0, dtype=np.float64)
+            out_indptr, out_indices, out_data = native.robust_scale_csr(
+                matrix.indptr,
+                matrix.indices,
+                matrix.data,
+                listed,
+                median,
+                iqr,
+                fill_cols,
+                fill_vals,
+                n_cols,
+            )
+            scaled = canonical_csr(
+                matrix.indptr if out_indptr is None else out_indptr,
+                matrix.indices if out_indices is None else out_indices,
+                out_data,
+                matrix.shape,
+            )
+            return Features._from_canonical_csr(
+                scaled,
+                features.reference,
+                row_ids=features.row_ids,
+                events=None if events is None else events.robust_scale_values(listed, median, iqr),
+            )
         columns = matrix.indices
         z = (matrix.data - median[columns]) / iqr[columns]
         data = np.where(listed[columns], z / np.sqrt(1.0 + (z / 3.0) ** 2), matrix.data)
         data.flags.writeable = False
         scaled = csr_matrix((data, matrix.indices, matrix.indptr), shape=matrix.shape, copy=False)
-        n_rows = matrix.shape[0]
-        if n_rows > 0 and bool(np.any(fill_zero_mask)):
-            fill_cols = np.flatnonzero(fill_zero_mask)
+        if n_rows > 0 and fill_cols.size:
             by_column = _filter_csr_columns(matrix, fill_cols).tocsc()
             fill_rows: list[NDArray[np.int64]] = []
             fill_columns: list[NDArray[np.int64]] = []
@@ -454,7 +491,6 @@ class FittedRobustScaling(FittedStep):
                     ),
                     shape=matrix.shape,
                 ).tocsr()
-        events = getattr(features, "_events", None)
         return Features.from_csr(
             scaled,
             features.reference,
@@ -588,6 +624,57 @@ def fit_remove_redundant(features: Features) -> FittedRemoval:
     matrix = features.to_csr()
     n_rows, n_cols = matrix.shape
     ids = _covariate_ids(features)
+    reference = features.reference
+    native = native_module()
+    if native is not None:
+        has_unknown = "missing_means_zero" in reference.column_names
+        unk = _absence_is_unknown(features) if has_unknown else None
+        if unk is not None and not bool(np.any(unk)):
+            unk = None
+        col_group: NDArray[np.int32] | None = None
+        n_groups = 0
+        if n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
+            import pyarrow as pa
+
+            analysis_col = reference.column("analysis")
+            bin_col = reference.column("is_binary").combine_chunks()
+            bin_arr = np.asarray(
+                bin_col.fill_null(False).to_numpy(zero_copy_only=False),
+                dtype=np.bool_,
+            )
+            enc = analysis_col.combine_chunks().dictionary_encode()
+            n_groups = len(enc.dictionary)
+            if n_groups > 0 and bool(np.any(bin_arr)):
+                grp_idx = np.asarray(
+                    enc.indices.fill_null(pa.scalar(-1, type=enc.indices.type)).to_numpy(
+                        zero_copy_only=False
+                    ),
+                    dtype=np.int32,
+                )
+                col_group = np.where(bin_arr, grp_idx, -1).astype(np.int32, copy=False)
+                if not bool(np.any(col_group >= 0)):
+                    col_group = None
+                    n_groups = 0
+            else:
+                n_groups = 0
+        constant, counts, group_all_one = native.remove_redundant_csr(
+            matrix.indptr,
+            matrix.indices,
+            matrix.data,
+            unk,
+            col_group,
+            n_rows,
+            n_cols,
+            n_groups,
+        )
+        removed = set(ids[constant].tolist())
+        if col_group is not None and bool(np.any(group_all_one)):
+            for g_idx in np.flatnonzero(group_all_one).tolist():
+                cols_g = np.flatnonzero((col_group == g_idx) & ~constant)
+                if cols_g.size:
+                    best = max(cols_g.tolist(), key=lambda j: (int(counts[j]), -int(ids[j])))
+                    removed.add(int(ids[best]))
+        return FittedRemoval(sorted(removed))
     counts = _present_counts(features)
     stored = np.bincount(matrix.indices, minlength=n_cols)
     low = np.full(n_cols, np.inf)
@@ -598,7 +685,6 @@ def fit_remove_redundant(features: Features) -> FittedRemoval:
     constant = (counts == 0) | ((stored == n_rows) & (low == high))
     removed = set(ids[constant].tolist())
 
-    reference = features.reference
     if n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
         analysis = reference.column("analysis").to_pylist()
         binary = [bool(b) for b in reference.column("is_binary").to_pylist()]
@@ -651,17 +737,70 @@ class FittedImputation(FittedStep):
         ids = _covariate_ids(features)
         position = {int(i): j for j, i in enumerate(ids.tolist())}
         matrix = features.to_csr()
-        by_column = matrix.tocsc()
-        n_rows = matrix.shape[0]
-        fill_rows: list[NDArray[np.int64]] = []
-        fill_columns: list[NDArray[np.int64]] = []
-        fill_values: list[NDArray[np.float64]] = []
-        missing_by_source: dict[int, NDArray[np.int64]] = {}
+        n_rows, n_cols = matrix.shape
+        pairs: list[tuple[int, int, float]] = []
+        present_source_ids: set[int] = set()
         for raw_cid, value in zip(self._ids.tolist(), self._values.tolist(), strict=True):
             covariate_id = int(raw_cid)
             j = position.get(covariate_id)
             if j is None:
                 continue
+            pairs.append((j, covariate_id, float(value)))
+            present_source_ids.add(covariate_id)
+        if not pairs:
+            return features
+        reference = features.reference
+        added = [
+            row
+            for row in self._indicators
+            if int(row["source_covariate_id"]) in present_source_ids
+            and int(row["covariate_id"]) not in position
+        ]
+        ind_by_source = {
+            int(row["source_covariate_id"]): n_cols + offset for offset, row in enumerate(added)
+        }
+        native = native_module()
+        if (
+            native is not None
+            and matrix.has_sorted_indices
+            and len(present_source_ids) == len(pairs)
+            and len(ind_by_source) == len(added)
+        ):
+            pairs.sort(key=lambda item: item[0])
+            fill_cols = np.array([j for j, _, _ in pairs], dtype=np.int64)
+            fill_vals = np.array([v for _, _, v in pairs], dtype=np.float64)
+            ind_cols = np.array([ind_by_source.get(cid, -1) for _, cid, _ in pairs], dtype=np.int64)
+            n_out_cols = n_cols + len(added)
+            out_indptr, out_indices, out_data = native.impute_csr(
+                matrix.indptr,
+                matrix.indices,
+                matrix.data,
+                fill_cols,
+                fill_vals,
+                ind_cols,
+                n_cols,
+                n_out_cols,
+            )
+            filled = canonical_csr(out_indptr, out_indices, out_data, (n_rows, n_out_cols))
+            if added:
+                rows = [
+                    {k: v for k, v in row.items() if k != "source_covariate_id"} for row in added
+                ]
+                reference = pa.concat_tables(
+                    [reference, pa.Table.from_pylist(rows, reference.schema)]
+                )
+            events = getattr(features, "_events", None)
+            if events is not None and added:
+                events = events.append_static_columns(len(added))
+            return Features._from_canonical_csr(
+                filled, reference, row_ids=features.row_ids, events=events
+            )
+        by_column = matrix.tocsc()
+        fill_rows: list[NDArray[np.int64]] = []
+        fill_columns: list[NDArray[np.int64]] = []
+        fill_values: list[NDArray[np.float64]] = []
+        missing_by_source: dict[int, NDArray[np.int64]] = {}
+        for j, covariate_id, value in pairs:
             start, end = by_column.indptr[j], by_column.indptr[j + 1]
             # Every stored entry is a recorded value, also an exact 0.
             present = by_column.indices[start:end].astype(np.int64, copy=False)
@@ -672,8 +811,6 @@ class FittedImputation(FittedStep):
             fill_rows.append(missing)
             fill_columns.append(np.full(missing.size, j, dtype=np.int64))
             fill_values.append(np.full(missing.size, value, dtype=np.float64))
-        if not fill_rows:
-            return features
         # The filled cells are absent from the matrix, so the entries are joined rather than
         # added: adding sparse matrices would drop the stored zeros.
         stored = matrix.tocoo()
@@ -687,13 +824,6 @@ class FittedImputation(FittedStep):
             ),
             shape=matrix.shape,
         ).tocsr()
-        reference = features.reference
-        added = [
-            row
-            for row in self._indicators
-            if int(row["source_covariate_id"]) in missing_by_source
-            and int(row["covariate_id"]) not in position
-        ]
         if added:
             blocks = []
             for row in added:
