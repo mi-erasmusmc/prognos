@@ -11,6 +11,7 @@ use std::io::{self, Read};
 use std::path::Path;
 #[cfg(not(unix))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -27,8 +28,10 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 use crate::csr::{
-    canonical_cell_f32, canonical_cell_f64, cell_is_present, cow_slice, CscBandStreamer,
-    EncodedCell, FastLookup, PendingCell,
+    canonical_cell_f32, canonical_cell_f64, canonicalize_csr_buffers, cell_is_present, cow_slice,
+    finish_csr_empty, finish_csr_output_typed, local_hist_workers, reduce_u32_histograms_into,
+    CscBandStreamer, CsrData, CsrIndex, CsrIndices, CsrVal, EncodedCell, FastLookup, PendingCell,
+    SegMeta,
 };
 
 const RG_BATCH: usize = 65_536;
@@ -486,6 +489,76 @@ impl ValColReader {
                     return None;
                 }
                 out.extend_from_slice(raw);
+                Some(recs)
+            }
+        }
+    }
+
+    fn read_batch_f32(&mut self, out: &mut Vec<f32>) -> Option<usize> {
+        out.clear();
+        match self {
+            Self::I32 {
+                reader,
+                raw,
+                defs,
+                nullable,
+            } => {
+                raw.clear();
+                defs.clear();
+                let def_opt = if *nullable { Some(defs) } else { None };
+                let (recs, vals, _lvls) = reader.read_records(RG_BATCH, def_opt, None, raw).ok()?;
+                if vals != recs {
+                    return None;
+                }
+                out.extend(raw.iter().map(|&x| x as f32));
+                Some(recs)
+            }
+            Self::I64 {
+                reader,
+                raw,
+                defs,
+                nullable,
+            } => {
+                raw.clear();
+                defs.clear();
+                let def_opt = if *nullable { Some(defs) } else { None };
+                let (recs, vals, _lvls) = reader.read_records(RG_BATCH, def_opt, None, raw).ok()?;
+                if vals != recs {
+                    return None;
+                }
+                out.extend(raw.iter().map(|&x| x as f32));
+                Some(recs)
+            }
+            Self::F32 {
+                reader,
+                raw,
+                defs,
+                nullable,
+            } => {
+                raw.clear();
+                defs.clear();
+                let def_opt = if *nullable { Some(defs) } else { None };
+                let (recs, vals, _lvls) = reader.read_records(RG_BATCH, def_opt, None, raw).ok()?;
+                if vals != recs {
+                    return None;
+                }
+                out.extend_from_slice(raw);
+                Some(recs)
+            }
+            Self::F64 {
+                reader,
+                raw,
+                defs,
+                nullable,
+            } => {
+                raw.clear();
+                defs.clear();
+                let def_opt = if *nullable { Some(defs) } else { None };
+                let (recs, vals, _lvls) = reader.read_records(RG_BATCH, def_opt, None, raw).ok()?;
+                if vals != recs {
+                    return None;
+                }
+                out.extend(raw.iter().map(|&x| x as f32));
                 Some(recs)
             }
         }
@@ -1767,4 +1840,818 @@ pub(crate) fn parquet_linear_dot<'py>(
     });
 
     Ok(result.map(|v| PyArray1::from_vec(py, v)))
+}
+
+trait ParquetVal: CsrVal {
+    fn read_val_batch(reader: &mut ValColReader, out: &mut Vec<Self>) -> Option<usize>;
+}
+
+impl ParquetVal for f32 {
+    #[inline]
+    fn read_val_batch(reader: &mut ValColReader, out: &mut Vec<Self>) -> Option<usize> {
+        reader.read_batch_f32(out)
+    }
+}
+
+impl ParquetVal for f64 {
+    #[inline]
+    fn read_val_batch(reader: &mut ValColReader, out: &mut Vec<Self>) -> Option<usize> {
+        reader.read_batch(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_rg_local_u32(
+    reader: &SerializedFileReader<ConcurrentFile>,
+    rg_idx: usize,
+    cols: ParquetCols,
+    row_lookup: &FastLookup,
+    col_lookup: &FastLookup,
+    all_cols_known: bool,
+    local: &mut [u32],
+    r_buf: &mut Vec<i64>,
+    c_buf: &mut Vec<i64>,
+) -> Option<SegMeta> {
+    let rg = reader.get_row_group(rg_idx).ok()?;
+    let mut r_col = IntColReader::from_reader(
+        rg.get_column_reader(cols.row_idx).ok()?,
+        cols.row_nullable,
+    )?;
+    let mut c_col = if all_cols_known {
+        None
+    } else {
+        Some(IntColReader::from_reader(
+            rg.get_column_reader(cols.col_idx).ok()?,
+            cols.col_nullable,
+        )?)
+    };
+
+    let mut prev = -1_i32;
+    let mut first = -1_i32;
+    let mut mono = true;
+    let mut kept = 0usize;
+    let mut has_last_r = false;
+    let mut last_raw_r = 0_i64;
+    let mut last_rp = -1_i32;
+
+    loop {
+        let rn = r_col.read_batch(r_buf)?;
+        if let Some(ref mut cc) = c_col {
+            let cn = cc.read_batch(c_buf)?;
+            if rn != cn {
+                return None;
+            }
+        }
+        if rn == 0 {
+            break;
+        }
+        if c_col.is_none() {
+            for &raw_r in &r_buf[..rn] {
+                let rp = if has_last_r && raw_r == last_raw_r {
+                    last_rp
+                } else {
+                    let found = row_lookup.get(raw_r);
+                    has_last_r = true;
+                    last_raw_r = raw_r;
+                    last_rp = found;
+                    found
+                };
+                if rp < 0 {
+                    continue;
+                }
+                local[rp as usize] += 1;
+                if kept == 0 {
+                    first = rp;
+                } else if rp < prev {
+                    mono = false;
+                }
+                prev = rp;
+                kept += 1;
+            }
+        } else {
+            for i in 0..rn {
+                let raw_r = r_buf[i];
+                let rp = if has_last_r && raw_r == last_raw_r {
+                    last_rp
+                } else {
+                    let found = row_lookup.get(raw_r);
+                    has_last_r = true;
+                    last_raw_r = raw_r;
+                    last_rp = found;
+                    found
+                };
+                if rp < 0 || col_lookup.get(c_buf[i]) < 0 {
+                    continue;
+                }
+                local[rp as usize] += 1;
+                if kept == 0 {
+                    first = rp;
+                } else if rp < prev {
+                    mono = false;
+                }
+                prev = rp;
+                kept += 1;
+            }
+        }
+    }
+
+    Some(SegMeta {
+        kept,
+        monotone: mono,
+        first_row: first,
+        last_row: prev,
+    })
+}
+
+fn count_rg_atomic(
+    reader: &SerializedFileReader<ConcurrentFile>,
+    rg_idx: usize,
+    cols: ParquetCols,
+    row_lookup: &FastLookup,
+    col_lookup: &FastLookup,
+    all_cols_known: bool,
+    counts: &[AtomicUsize],
+) -> Option<SegMeta> {
+    let rg = reader.get_row_group(rg_idx).ok()?;
+    let mut r_col = IntColReader::from_reader(
+        rg.get_column_reader(cols.row_idx).ok()?,
+        cols.row_nullable,
+    )?;
+    let mut c_col = if all_cols_known {
+        None
+    } else {
+        Some(IntColReader::from_reader(
+            rg.get_column_reader(cols.col_idx).ok()?,
+            cols.col_nullable,
+        )?)
+    };
+
+    let mut r_buf = Vec::with_capacity(RG_BATCH);
+    let mut c_buf = if all_cols_known {
+        Vec::new()
+    } else {
+        Vec::with_capacity(RG_BATCH)
+    };
+    let mut prev = -1_i32;
+    let mut first = -1_i32;
+    let mut mono = true;
+    let mut kept = 0usize;
+    let mut run_row = -1_i32;
+    let mut run_cnt = 0usize;
+    let mut has_last_r = false;
+    let mut last_raw_r = 0_i64;
+    let mut last_rp = -1_i32;
+
+    loop {
+        let rn = r_col.read_batch(&mut r_buf)?;
+        if let Some(ref mut cc) = c_col {
+            let cn = cc.read_batch(&mut c_buf)?;
+            if rn != cn {
+                return None;
+            }
+        }
+        if rn == 0 {
+            break;
+        }
+        if c_col.is_none() {
+            for &raw_r in &r_buf[..rn] {
+                let rp = if has_last_r && raw_r == last_raw_r {
+                    last_rp
+                } else {
+                    let found = row_lookup.get(raw_r);
+                    has_last_r = true;
+                    last_raw_r = raw_r;
+                    last_rp = found;
+                    found
+                };
+                if rp < 0 {
+                    continue;
+                }
+                if rp == run_row {
+                    run_cnt += 1;
+                } else {
+                    if run_cnt > 0 {
+                        counts[run_row as usize].fetch_add(run_cnt, Ordering::Relaxed);
+                    }
+                    run_row = rp;
+                    run_cnt = 1;
+                }
+                if kept == 0 {
+                    first = rp;
+                } else if rp < prev {
+                    mono = false;
+                }
+                prev = rp;
+                kept += 1;
+            }
+        } else {
+            for i in 0..rn {
+                let raw_r = r_buf[i];
+                let rp = if has_last_r && raw_r == last_raw_r {
+                    last_rp
+                } else {
+                    let found = row_lookup.get(raw_r);
+                    has_last_r = true;
+                    last_raw_r = raw_r;
+                    last_rp = found;
+                    found
+                };
+                if rp < 0 || col_lookup.get(c_buf[i]) < 0 {
+                    continue;
+                }
+                if rp == run_row {
+                    run_cnt += 1;
+                } else {
+                    if run_cnt > 0 {
+                        counts[run_row as usize].fetch_add(run_cnt, Ordering::Relaxed);
+                    }
+                    run_row = rp;
+                    run_cnt = 1;
+                }
+                if kept == 0 {
+                    first = rp;
+                } else if rp < prev {
+                    mono = false;
+                }
+                prev = rp;
+                kept += 1;
+            }
+        }
+    }
+    if run_cnt > 0 {
+        counts[run_row as usize].fetch_add(run_cnt, Ordering::Relaxed);
+    }
+
+    Some(SegMeta {
+        kept,
+        monotone: mono,
+        first_row: first,
+        last_row: prev,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parquet_fill_mono_typed<I: CsrIndex, V: ParquetVal>(
+    reader: &SerializedFileReader<ConcurrentFile>,
+    active_rgs: &[usize],
+    metas: &[SegMeta],
+    cols: ParquetCols,
+    row_lookup: &FastLookup,
+    col_lookup: &FastLookup,
+    out_i: &mut [I],
+    out_d: &mut [V],
+) -> Option<()> {
+    let mut tasks: Vec<(usize, &mut [I], &mut [V])> = Vec::with_capacity(active_rgs.len());
+    let mut rem_i = out_i;
+    let mut rem_d = out_d;
+    for (&rg_idx, meta) in active_rgs.iter().zip(metas.iter()) {
+        let (hi, ti) = rem_i.split_at_mut(meta.kept);
+        let (hd, td) = rem_d.split_at_mut(meta.kept);
+        rem_i = ti;
+        rem_d = td;
+        tasks.push((rg_idx, hi, hd));
+    }
+
+    tasks
+        .into_par_iter()
+        .try_for_each(|(rg_idx, slice_i, slice_d)| -> Result<(), ()> {
+            let rg = reader.get_row_group(rg_idx).map_err(|_| ())?;
+            let mut r_col = IntColReader::from_reader(
+                rg.get_column_reader(cols.row_idx).map_err(|_| ())?,
+                cols.row_nullable,
+            )
+            .ok_or(())?;
+            let mut c_col = IntColReader::from_reader(
+                rg.get_column_reader(cols.col_idx).map_err(|_| ())?,
+                cols.col_nullable,
+            )
+            .ok_or(())?;
+            let mut v_col = ValColReader::from_reader(
+                rg.get_column_reader(cols.val_idx).map_err(|_| ())?,
+                cols.val_nullable,
+            )
+            .ok_or(())?;
+
+            let mut r_buf = Vec::with_capacity(RG_BATCH);
+            let mut c_buf = Vec::with_capacity(RG_BATCH);
+            let mut v_buf: Vec<V> = Vec::with_capacity(RG_BATCH);
+            let mut dst = 0usize;
+            let mut has_last_r = false;
+            let mut last_raw_r = 0_i64;
+            let mut last_rp = -1_i32;
+
+            loop {
+                let rn = r_col.read_batch(&mut r_buf).ok_or(())?;
+                let cn = c_col.read_batch(&mut c_buf).ok_or(())?;
+                let vn = V::read_val_batch(&mut v_col, &mut v_buf).ok_or(())?;
+                if rn != cn || cn != vn {
+                    return Err(());
+                }
+                if rn == 0 {
+                    break;
+                }
+                for i in 0..rn {
+                    let raw_r = r_buf[i];
+                    let rp = if has_last_r && raw_r == last_raw_r {
+                        last_rp
+                    } else {
+                        let found = row_lookup.get(raw_r);
+                        has_last_r = true;
+                        last_raw_r = raw_r;
+                        last_rp = found;
+                        found
+                    };
+                    if rp < 0 {
+                        continue;
+                    }
+                    let cp = col_lookup.get(c_buf[i]);
+                    if cp < 0 {
+                        continue;
+                    }
+                    if dst >= slice_i.len() {
+                        return Err(());
+                    }
+                    slice_i[dst] = I::from_i32(cp);
+                    slice_d[dst] = v_buf[i];
+                    dst += 1;
+                }
+            }
+            if dst != slice_i.len() {
+                return Err(());
+            }
+            Ok(())
+        })
+        .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parquet_fill_unsorted_typed<I: CsrIndex, V: ParquetVal>(
+    reader: &SerializedFileReader<ConcurrentFile>,
+    active_rgs: &[usize],
+    metas: &[SegMeta],
+    cols: ParquetCols,
+    row_lookup: &FastLookup,
+    col_lookup: &FastLookup,
+    indptr: &[usize],
+    out_i: &mut [I],
+    out_d: &mut [V],
+) -> Option<()> {
+    let n_rows = indptr.len().saturating_sub(1);
+    if n_rows == 0 || active_rgs.is_empty() {
+        return Some(());
+    }
+    let mut fill_cursors = indptr[..n_rows].to_vec();
+
+    const WAVE_RECORDS: usize = 4_000_000;
+    let target = 64usize.min(n_rows);
+    let rows_per_bucket = n_rows.div_ceil(target).next_power_of_two();
+    let shift = rows_per_bucket.trailing_zeros();
+    let n_buckets = ((n_rows - 1) >> shift) + 1;
+
+    let mut w_start = 0usize;
+    while w_start < active_rgs.len() {
+        let mut w_end = w_start;
+        let mut w_kept = 0usize;
+        while w_end < active_rgs.len()
+            && (w_end == w_start || w_kept + metas[w_end].kept <= WAVE_RECORDS)
+        {
+            w_kept += metas[w_end].kept;
+            w_end += 1;
+        }
+        let wave_rgs = &active_rgs[w_start..w_end];
+        let n_workers = rayon::current_num_threads().min(wave_rgs.len()).max(1);
+        let rgs_per_worker = wave_rgs.len().div_ceil(n_workers);
+        let mean = w_kept / (n_workers * n_buckets);
+        let est_per_bucket = mean + mean / 6 + 32;
+
+        // Stage 1: Parallel row-group decode & L1 DTLB-friendly 64-bucket partition.
+        type WorkerBuckets<II, VV> = Vec<Vec<(u32, II, VV)>>;
+        let worker_chunks: Vec<&[usize]> = wave_rgs.chunks(rgs_per_worker).collect();
+        let worker_buckets_res: Result<Vec<WorkerBuckets<I, V>>, ()> = worker_chunks
+            .into_par_iter()
+            .map(|wrgs| -> Result<WorkerBuckets<I, V>, ()> {
+                let mut buckets: WorkerBuckets<I, V> = (0..n_buckets)
+                    .map(|_| Vec::with_capacity(est_per_bucket))
+                    .collect();
+                let mut r_buf = Vec::with_capacity(RG_BATCH);
+                let mut c_buf = Vec::with_capacity(RG_BATCH);
+                let mut v_buf: Vec<V> = Vec::with_capacity(RG_BATCH);
+
+                for &rg_idx in wrgs {
+                    let rg = reader.get_row_group(rg_idx).map_err(|_| ())?;
+                    let mut r_col = IntColReader::from_reader(
+                        rg.get_column_reader(cols.row_idx).map_err(|_| ())?,
+                        cols.row_nullable,
+                    )
+                    .ok_or(())?;
+                    let mut c_col = IntColReader::from_reader(
+                        rg.get_column_reader(cols.col_idx).map_err(|_| ())?,
+                        cols.col_nullable,
+                    )
+                    .ok_or(())?;
+                    let mut v_col = ValColReader::from_reader(
+                        rg.get_column_reader(cols.val_idx).map_err(|_| ())?,
+                        cols.val_nullable,
+                    )
+                    .ok_or(())?;
+
+                    loop {
+                        let rn = r_col.read_batch(&mut r_buf).ok_or(())?;
+                        let cn = c_col.read_batch(&mut c_buf).ok_or(())?;
+                        let vn = V::read_val_batch(&mut v_col, &mut v_buf).ok_or(())?;
+                        if rn != cn || cn != vn {
+                            return Err(());
+                        }
+                        if rn == 0 {
+                            break;
+                        }
+                        for i in 0..rn {
+                            let rp = row_lookup.get(r_buf[i]);
+                            if rp < 0 {
+                                continue;
+                            }
+                            let cp = col_lookup.get(c_buf[i]);
+                            if cp < 0 {
+                                continue;
+                            }
+                            let b = (rp as usize) >> shift;
+                            buckets[b].push((rp as u32, I::from_i32(cp), v_buf[i]));
+                        }
+                    }
+                }
+                Ok(buckets)
+            })
+            .collect();
+        let worker_buckets = worker_buckets_res.ok()?;
+
+        // Stage 2: Parallel L2-resident scatter into disjoint row-bucket output slices.
+        type BucketTask<'a, II, VV> = (usize, usize, &'a mut [usize], &'a mut [II], &'a mut [VV]);
+        let mut tasks: Vec<BucketTask<'_, I, V>> = Vec::with_capacity(n_buckets);
+        let mut rem_f: &mut [usize] = &mut fill_cursors;
+        let mut rem_i: &mut [I] = out_i;
+        let mut rem_d: &mut [V] = out_d;
+        for b in 0..n_buckets {
+            let r0 = b << shift;
+            let r1 = ((b + 1) << shift).min(n_rows);
+            let span = indptr[r1] - indptr[r0];
+            let (hf, tf) = rem_f.split_at_mut(r1 - r0);
+            let (hi, ti) = rem_i.split_at_mut(span);
+            let (hd, td) = rem_d.split_at_mut(span);
+            rem_f = tf;
+            rem_i = ti;
+            rem_d = td;
+            tasks.push((b, r0, hf, hi, hd));
+        }
+
+        tasks
+            .into_par_iter()
+            .try_for_each(|(b, r0, fill_s, idx_s, dat_s)| -> Result<(), ()> {
+                let base_off = indptr[r0];
+                for wb in &worker_buckets {
+                    for &(rp_u32, cp, val) in &wb[b] {
+                        let rp = rp_u32 as usize;
+                        let r_loc = rp - r0;
+                        let dst = fill_s[r_loc];
+                        if dst >= indptr[rp + 1] {
+                            return Err(());
+                        }
+                        fill_s[r_loc] = dst + 1;
+                        let off = dst - base_off;
+                        idx_s[off] = cp;
+                        dat_s[off] = val;
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+
+        w_start = w_end;
+    }
+
+    // Verify exact fill count (guards against invalid `all_cols_known=True` claims).
+    for r in 0..n_rows {
+        if fill_cursors[r] != indptr[r + 1] {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Parallel zero-PyArrow Rust Parquet -> canonical CSR builder.
+///
+/// Decodes Parquet row groups concurrently via lock-free `pread` (Unix) or independent handles
+/// (Windows), prunes non-overlapping row groups using statistics, and uses zero-lock local
+/// histograms + 64-bucket cache-blocked parallel scatter + zero-malloc in-place canonicalization.
+/// Returns `None` cleanly on any unsupported schema, null value, directory dataset, or error
+/// so Python falls back to `CsrStreamBuilder` / PyArrow.
+#[pyfunction]
+#[pyo3(signature = (path, row_ids, covariate_ids, is_binary, all_cols_known, as_float32 = false))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn parquet_build_csr(
+    py: Python<'_>,
+    path: &str,
+    row_ids: PyReadonlyArray1<'_, i64>,
+    covariate_ids: PyReadonlyArray1<'_, i64>,
+    is_binary: PyReadonlyArray1<'_, bool>,
+    all_cols_known: bool,
+    as_float32: bool,
+) -> PyResult<Option<(Py<PyAny>, Py<PyAny>, Py<PyAny>)>> {
+    let row_ids_s = cow_slice(&row_ids);
+    let col_ids_s = cow_slice(&covariate_ids);
+    let is_binary_s = cow_slice(&is_binary);
+    let n_rows = row_ids_s.len();
+    let n_cols = col_ids_s.len();
+    if is_binary_s.len() != n_cols {
+        return Err(PyValueError::new_err(
+            "is_binary length does not match covariate_ids",
+        ));
+    }
+
+    let path_owned = path.to_string();
+    let built = py.detach(|| -> Option<(Vec<usize>, CsrIndices, CsrData, bool)> {
+        let (reader, cols) = open_covariate_parquet(&path_owned)?;
+        let meta = reader.metadata();
+        let file_rows = meta.file_metadata().num_rows();
+        if file_rows < 0 || file_rows as usize > i64::MAX as usize {
+            return None;
+        }
+        if n_rows == 0 || n_cols == 0 || file_rows == 0 {
+            let use_i32 = n_cols <= i32::MAX as usize;
+            return Some((
+                vec![0usize; n_rows + 1],
+                CsrIndices::new(use_i32, 0),
+                CsrData::new(as_float32, 0),
+                use_i32,
+            ));
+        }
+
+        let mut min_row = i64::MAX;
+        let mut max_row = i64::MIN;
+        for &r in row_ids_s.iter() {
+            if r < min_row {
+                min_row = r;
+            }
+            if r > max_row {
+                max_row = r;
+            }
+        }
+        let n_rg = meta.num_row_groups();
+        let active_rgs: Vec<usize> = (0..n_rg)
+            .filter(|&g| {
+                let col_meta = meta.row_group(g).column(cols.row_idx);
+                if cols.row_nullable {
+                    match col_meta.statistics().and_then(|s| s.null_count_opt()) {
+                        Some(0) => {}
+                        _ => return true,
+                    }
+                }
+                row_group_overlaps(meta, g, cols.row_idx, min_row, max_row)
+            })
+            .collect();
+
+        if active_rgs.is_empty() {
+            let use_i32 = n_cols <= i32::MAX as usize;
+            return Some((
+                vec![0usize; n_rows + 1],
+                CsrIndices::new(use_i32, 0),
+                CsrData::new(as_float32, 0),
+                use_i32,
+            ));
+        }
+
+        let active_rows: usize = active_rgs
+            .iter()
+            .map(|&g| meta.row_group(g).num_rows().max(0) as usize)
+            .sum();
+
+        let row_lookup = FastLookup::from_ids(&row_ids_s);
+        let col_lookup = FastLookup::from_ids(&col_ids_s);
+
+        let mut counts: Vec<AtomicUsize> = (0..n_rows).map(|_| AtomicUsize::new(0)).collect();
+        let max_hist_workers = local_hist_workers(n_rows);
+        let use_local = max_hist_workers >= 2
+            && active_rgs.len() >= 2
+            && active_rows <= u32::MAX as usize
+            && (n_rows <= 65_536 || active_rows >= n_rows * 2);
+
+        let metas: Vec<SegMeta> = if use_local {
+            let n_workers = max_hist_workers.min(active_rgs.len());
+            let rgs_per = active_rgs.len().div_ceil(n_workers);
+            let chunks: Vec<&[usize]> = active_rgs.chunks(rgs_per).collect();
+            let results: Result<Vec<(Vec<u32>, Vec<SegMeta>)>, ()> = chunks
+                .into_par_iter()
+                .map(|rg_slice| -> Result<(Vec<u32>, Vec<SegMeta>), ()> {
+                    let mut local = vec![0u32; n_rows];
+                    let mut r_buf = Vec::with_capacity(RG_BATCH);
+                    let mut c_buf = if all_cols_known {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(RG_BATCH)
+                    };
+                    let mut chunk_metas = Vec::with_capacity(rg_slice.len());
+                    for &g in rg_slice {
+                        let m = count_rg_local_u32(
+                            &reader,
+                            g,
+                            cols,
+                            &row_lookup,
+                            &col_lookup,
+                            all_cols_known,
+                            &mut local,
+                            &mut r_buf,
+                            &mut c_buf,
+                        )
+                        .ok_or(())?;
+                        chunk_metas.push(m);
+                    }
+                    Ok((local, chunk_metas))
+                })
+                .collect();
+            let pairs = results.ok()?;
+            let mut partials: Vec<Vec<u32>> = Vec::with_capacity(pairs.len());
+            let mut all_metas: Vec<SegMeta> = Vec::with_capacity(active_rgs.len());
+            for (p, ms) in pairs {
+                partials.push(p);
+                all_metas.extend(ms);
+            }
+            reduce_u32_histograms_into(&partials, &mut counts);
+            all_metas
+        } else if active_rgs.len() > 1 {
+            let counts_ref: &[AtomicUsize] = &counts;
+            let res: Result<Vec<SegMeta>, ()> = active_rgs
+                .par_iter()
+                .map(|&g| {
+                    count_rg_atomic(
+                        &reader,
+                        g,
+                        cols,
+                        &row_lookup,
+                        &col_lookup,
+                        all_cols_known,
+                        counts_ref,
+                    )
+                    .ok_or(())
+                })
+                .collect();
+            res.ok()?
+        } else {
+            let counts_ref: &[AtomicUsize] = &counts;
+            let m = count_rg_atomic(
+                &reader,
+                active_rgs[0],
+                cols,
+                &row_lookup,
+                &col_lookup,
+                all_cols_known,
+                counts_ref,
+            )?;
+            vec![m]
+        };
+
+        let mut global_mono = true;
+        let mut prev_last = -1_i32;
+        for m in &metas {
+            if m.kept == 0 {
+                continue;
+            }
+            if !m.monotone || m.first_row < prev_last {
+                global_mono = false;
+                break;
+            }
+            prev_last = m.last_row;
+        }
+
+        let mut indptr = vec![0usize; n_rows + 1];
+        let mut acc = 0usize;
+        for (r, slot) in counts.iter_mut().enumerate() {
+            acc += *slot.get_mut();
+            indptr[r + 1] = acc;
+        }
+        drop(counts);
+        let nnz = acc;
+        if nnz > i64::MAX as usize {
+            return None;
+        }
+        let use_i32 = nnz.max(n_cols) <= i32::MAX as usize;
+        if nnz == 0 {
+            return Some((
+                indptr,
+                CsrIndices::new(use_i32, 0),
+                CsrData::new(as_float32, 0),
+                use_i32,
+            ));
+        }
+
+        let mut indices = CsrIndices::new(use_i32, nnz);
+        let mut data = CsrData::new(as_float32, nnz);
+
+        if global_mono {
+            match (&mut indices, &mut data) {
+                (CsrIndices::I32(iv), CsrData::F32(dv)) => parquet_fill_mono_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    iv,
+                    dv,
+                )?,
+                (CsrIndices::I32(iv), CsrData::F64(dv)) => parquet_fill_mono_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    iv,
+                    dv,
+                )?,
+                (CsrIndices::I64(iv), CsrData::F32(dv)) => parquet_fill_mono_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    iv,
+                    dv,
+                )?,
+                (CsrIndices::I64(iv), CsrData::F64(dv)) => parquet_fill_mono_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    iv,
+                    dv,
+                )?,
+            }
+        } else {
+            match (&mut indices, &mut data) {
+                (CsrIndices::I32(iv), CsrData::F32(dv)) => parquet_fill_unsorted_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    &indptr,
+                    iv,
+                    dv,
+                )?,
+                (CsrIndices::I32(iv), CsrData::F64(dv)) => parquet_fill_unsorted_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    &indptr,
+                    iv,
+                    dv,
+                )?,
+                (CsrIndices::I64(iv), CsrData::F32(dv)) => parquet_fill_unsorted_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    &indptr,
+                    iv,
+                    dv,
+                )?,
+                (CsrIndices::I64(iv), CsrData::F64(dv)) => parquet_fill_unsorted_typed(
+                    &reader,
+                    &active_rgs,
+                    &metas,
+                    cols,
+                    &row_lookup,
+                    &col_lookup,
+                    &indptr,
+                    iv,
+                    dv,
+                )?,
+            }
+        }
+
+        let (new_indptr, new_indices, new_data) =
+            canonicalize_csr_buffers(indptr, indices, data, &is_binary_s, use_i32);
+        Some((new_indptr, new_indices, new_data, use_i32))
+    });
+
+    match built {
+        Some((indptr, indices, data, use_i32)) => {
+            if data.is_empty() {
+                Ok(Some(finish_csr_empty(py, n_rows, n_cols, as_float32)))
+            } else {
+                Ok(Some(finish_csr_output_typed(
+                    py, indptr, indices, data, use_i32,
+                )))
+            }
+        }
+        None => Ok(None),
+    }
 }

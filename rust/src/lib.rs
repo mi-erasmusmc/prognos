@@ -21,6 +21,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parquet_fast::parquet_multi_fold_stats, m)?)?;
     m.add_function(wrap_pyfunction!(parquet_fast::parquet_stream_csc_bands, m)?)?;
     m.add_function(wrap_pyfunction!(parquet_fast::parquet_linear_dot, m)?)?;
+    m.add_function(wrap_pyfunction!(parquet_fast::parquet_build_csr, m)?)?;
     m.add_function(wrap_pyfunction!(csr::filter_csr_columns, m)?)?;
     m.add_function(wrap_pyfunction!(csr::take_csr_rows, m)?)?;
     m.add_function(wrap_pyfunction!(csr::scale_csr_data, m)?)?;

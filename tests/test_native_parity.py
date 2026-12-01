@@ -1987,3 +1987,213 @@ def test_pcg64_bootstrap_and_tiled_ibs_parity(monkeypatch: pytest.MonkeyPatch) -
                 ),
             )
             assert_eval_close(ev_nat, ev_py)
+
+
+def test_parallel_csr_table_stream_and_parquet_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Parallel histogram/atomic Pass 1, 64-bucket unsorted scatter, zero-malloc canonicalize,
+    and zero-PyArrow parquet_build_csr match pure Python bit-for-bit across all regimes."""
+    rng = np.random.default_rng(2026)
+
+    # 1) Unsorted COO > PARALLEL_THRESHOLD (150k recs) with duplicates (binary + continuous),
+    # explicit zeros, dropped rows/cols, and realistic 64-bit OMOP covariate IDs -> exercises
+    # local u32 histogram, 64-bucket parallel scatter, and parallel compaction canonicalize.
+    n_rows = 3_000
+    n_cols = 400
+    n_rec = 150_000
+    row_ids = (np.arange(n_rows, dtype=np.int64) * 3 + 10)[rng.permutation(n_rows)]
+    cov_ids = rng.choice(50_000, size=n_cols, replace=False).astype(np.int64) * 1000 + 210
+    binary = rng.random(n_cols) < 0.5
+
+    r_idx = rng.integers(0, n_rows + 50, size=n_rec)
+    raw_r = np.where(r_idx < n_rows, row_ids[np.minimum(r_idx, n_rows - 1)], -999_999).astype(
+        np.int64
+    )
+    c_idx = rng.integers(0, n_cols + 20, size=n_rec)
+    raw_c = np.where(c_idx < n_cols, cov_ids[np.minimum(c_idx, n_cols - 1)], -888_888).astype(
+        np.int64
+    )
+    raw_v = rng.choice(np.array([0.0, 0.0, 1.0, 2.5, -1.25], dtype=np.float32), size=n_rec)
+
+    chunk_sz = 30_000
+    tbl_unsorted = pa.table(
+        {
+            "row_id": pa.chunked_array(
+                [pa.array(raw_r[i : i + chunk_sz], pa.int64()) for i in range(0, n_rec, chunk_sz)]
+            ),
+            "covariate_id": pa.chunked_array(
+                [pa.array(raw_c[i : i + chunk_sz], pa.int64()) for i in range(0, n_rec, chunk_sz)]
+            ),
+            "value": pa.chunked_array(
+                [pa.array(raw_v[i : i + chunk_sz], pa.float32()) for i in range(0, n_rec, chunk_sz)]
+            ),
+        }
+    )
+    pq_unsorted = tmp_path / "unsorted.parquet"
+    pq.write_table(tbl_unsorted, pq_unsorted, row_group_size=25_000)
+
+    # Row-monotone (with unsorted cols and duplicates)
+    order_r = np.argsort(
+        np.where(r_idx < n_rows, r_idx, n_rows),
+        kind="stable",
+    )
+    tbl_rowmono = pa.table(
+        {
+            "row_id": pa.array(raw_r[order_r], pa.int64()),
+            "covariate_id": pa.array(raw_c[order_r], pa.int64()),
+            "value": pa.array(raw_v[order_r], pa.float32()),
+        }
+    )
+    pq_rowmono = tmp_path / "rowmono.parquet"
+    pq.write_table(tbl_rowmono, pq_rowmono, row_group_size=25_000)
+
+    for dtype in ("float32", "float64"):
+        for tbl, pq_path in ((tbl_unsorted, pq_unsorted), (tbl_rowmono, pq_rowmono)):
+            nat_t, py_t = _both(
+                monkeypatch,
+                lambda t=tbl, dt=dtype: csr_from_table(
+                    t,
+                    row_ids=row_ids,
+                    covariate_ids=cov_ids,
+                    binary=binary,
+                    all_cols_known=False,
+                    dtype=dt,
+                ),
+            )
+            _assert_csr_equal(nat_t, py_t)
+            assert nat_t.dtype == np.dtype(dtype)
+
+            # Fast zero-PyArrow parquet_build_csr path
+            nat_p, py_p = _both(
+                monkeypatch,
+                lambda p=pq_path, dt=dtype: csr_from_parquet(
+                    p,
+                    row_ids=row_ids,
+                    covariate_ids=cov_ids,
+                    binary=binary,
+                    batch_rows=35_000,
+                    all_cols_known=False,
+                    dtype=dt,
+                ),
+            )
+            _assert_csr_equal(nat_p, py_p)
+            _assert_csr_equal(nat_p, nat_t)
+
+            # Also verify CsrStreamBuilder fallback path explicitly by bypassing parquet_build_csr
+            native = native_module()
+            assert native is not None
+            with monkeypatch.context() as mp:
+                mp.setattr(native, "parquet_build_csr", lambda *a, **kw: None)
+                stream_p = csr_from_parquet(
+                    pq_path,
+                    row_ids=row_ids,
+                    covariate_ids=cov_ids,
+                    binary=binary,
+                    batch_rows=35_000,
+                    all_cols_known=False,
+                    dtype=dtype,
+                )
+            _assert_csr_equal(stream_p, nat_t)
+
+    # 2) Subsetted row_ids (exercises Parquet row-group statistics pruning on sorted file)
+    sub_rows = np.sort(row_ids[:300])
+    nat_sub, py_sub = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_rowmono, row_ids=sub_rows, covariate_ids=cov_ids, binary=binary
+        ),
+    )
+    _assert_csr_equal(nat_sub, py_sub)
+
+    # 3) Atomic Pass 1 path (n_rows > LOCAL_HIST_MAX_ROWS = 524_288) with unsorted >100k recs
+    # and no duplicates (exercises zero-copy in-place canonicalize return).
+    big_n_rows = 540_000
+    big_row_ids = np.arange(big_n_rows, dtype=np.int64)
+    big_cov_ids = np.arange(50, dtype=np.int64) * 10 + 1
+    big_rec = 120_000
+    # Unique (row, col) pairs in random order
+    big_r = rng.permutation(big_n_rows)[:big_rec].astype(np.int32)
+    big_c = big_cov_ids[rng.integers(0, 50, size=big_rec)].astype(np.int64)
+    big_v = rng.normal(size=big_rec).astype(np.float64)
+    tbl_big = pa.table({"row_id": big_r, "covariate_id": big_c, "value": big_v})
+    pq_big = tmp_path / "big_atomic.parquet"
+    pq.write_table(tbl_big, pq_big, row_group_size=30_000)
+
+    nat_big_t, py_big_t = _both(
+        monkeypatch,
+        lambda: csr_from_table(
+            tbl_big, row_ids=big_row_ids, covariate_ids=big_cov_ids, all_cols_known=True
+        ),
+    )
+    _assert_csr_equal(nat_big_t, py_big_t)
+
+    nat_big_p, py_big_p = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_big, row_ids=big_row_ids, covariate_ids=big_cov_ids, all_cols_known=True
+        ),
+    )
+    _assert_csr_equal(nat_big_p, py_big_p)
+    _assert_csr_equal(nat_big_p, nat_big_t)
+
+    # 4) CsrStreamBuilder unsorted parallel overflow check (> PARALLEL_THRESHOLD)
+    native = native_module()
+    assert native is not None
+    b = native.CsrStreamBuilder(
+        np.arange(10, dtype=np.int64),
+        np.arange(5, dtype=np.int64),
+        np.zeros(5, dtype=np.bool_),
+        True,
+        True,
+    )
+    b.count_batch(np.array([2, 1], dtype=np.int64), None)
+    b.prepare_fill()
+    over_r = rng.integers(0, 10, size=110_000, dtype=np.int64)
+    over_c = rng.integers(0, 5, size=110_000, dtype=np.int64)
+    over_v = np.ones(110_000, dtype=np.float32)
+    with pytest.raises(ValueError, match="more entries"):
+        b.fill_batch(over_r, over_c, over_v)
+
+    # 5) Null value in Parquet cleanly falls back from parquet_build_csr to Python with parity,
+    # and disjoint row_ids (pruned row groups -> nnz == 0) + single-row matrices match exactly.
+    tbl_null = pa.table(
+        {
+            "row_id": pa.array([0, 1, 0], pa.int64()),
+            "covariate_id": pa.array([10, 20, 20], pa.int64()),
+            "value": pa.array([1.0, None, 2.0], pa.float64()),
+        }
+    )
+    pq_null = tmp_path / "null_val.parquet"
+    pq.write_table(tbl_null, pq_null)
+    nat_n, py_n = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_null,
+            row_ids=np.array([0, 1], dtype=np.int64),
+            covariate_ids=np.array([10, 20], dtype=np.int64),
+        ),
+    )
+    _assert_csr_equal(nat_n, py_n)
+
+    nat_empty, py_empty = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_rowmono,
+            row_ids=np.array([999_999_991, 999_999_992], dtype=np.int64),
+            covariate_ids=cov_ids,
+        ),
+    )
+    _assert_csr_equal(nat_empty, py_empty)
+    assert nat_empty.nnz == 0
+
+    nat_one, py_one = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_unsorted,
+            row_ids=row_ids[:1],
+            covariate_ids=cov_ids,
+            binary=binary,
+        ),
+    )
+    _assert_csr_equal(nat_one, py_one)
