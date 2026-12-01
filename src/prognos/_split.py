@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime as _dt
 import html
 import logging
 import re
@@ -14,7 +15,14 @@ import numpy as np
 
 from prognos._data import PredictionData
 from prognos._db.population import sample_persons_outcome_aware
-from prognos._errors import DataError, SpecError, expect, expect_count, message
+from prognos._errors import (
+    DataError,
+    SpecError,
+    check_optional_date,
+    expect,
+    expect_count,
+    message,
+)
 from prognos._progress import safe_log_count, safe_outcome_count
 from prognos._seeds import derive_seed, hash_uniform
 
@@ -49,6 +57,12 @@ class Split:
             into the test period are left out (``"unused"``): an entry is used for
             training only if its index date plus ``gap_days`` is before the split date.
             ``None`` uses the last day of the time-at-risk.
+        split_date: For ``"temporal"``: optional explicit calendar cutoff date (ISO
+            ``"YYYY-MM-DD"`` or `datetime.date`). When given, people with any entry on
+            or after ``split_date`` form the test set (their earlier entries become
+            ``"unused"``), and people whose latest index date is before ``split_date``
+            are eligible for training (subject to ``gap_days``). Overrides
+            ``test_fraction``.
         stratify: For ``"random"``: keep the share of people with the outcome the same
             in every part. When false, each person is assigned from a hash of their
             ``person_id`` and the seed, so the same people are in the test set across
@@ -88,6 +102,7 @@ class Split:
     folds: int = 3
     method: Literal["random", "temporal"] = "random"
     gap_days: int | None = None
+    split_date: str | _dt.date | None = field(default=None, metadata={"omit_if_default": True})
     stratify: bool = True
     max_training_outcomes: int | None = None
     max_training_persons: int | None = field(default=None, metadata={"omit_if_default": True})
@@ -148,6 +163,29 @@ class Split:
                         gap,
                     )
                 )
+        resolved_split_date = check_optional_date("Split", "split_date", self.split_date)
+        if resolved_split_date is not None:
+            if self.method != "temporal":
+                raise SpecError(
+                    message(
+                        "split_date is set but method is 'random'.",
+                        "A fixed calendar cutoff only applies to temporal splits.",
+                        "Use method='temporal', or leave split_date as None.",
+                        resolved_split_date,
+                    )
+                )
+            if tf != 0.25:
+                raise SpecError(
+                    message(
+                        "split_date cannot be combined with a custom test_fraction.",
+                        "split_date determines the held-out test set from that date onward, so "
+                        "test_fraction would be ignored.",
+                        "Leave test_fraction at its default when using split_date, or omit "
+                        "split_date.",
+                        {"split_date": resolved_split_date, "test_fraction": tf},
+                    )
+                )
+        object.__setattr__(self, "split_date", resolved_split_date)
         if not isinstance(self.stratify, bool):
             raise SpecError(
                 message(
@@ -1358,25 +1396,69 @@ def _partition(population: pa.Table, split: Split, *, seed: int, tar_end: int) -
                     f"{safe_log_count(days.null_count)} missing index dates",
                 )
             )
-        if pa.types.is_date(days.type):
-            days = pc.cast(days, pa.int32())
+        if not pa.types.is_integer(days.type):
+            days = pc.cast(pc.cast(days, pa.date32(), safe=False), pa.int32())
         day = np.asarray(days.to_numpy(zero_copy_only=False), np.int64)
         latest = np.full(n_persons, np.iinfo(np.int64).min, dtype=np.int64)
         np.maximum.at(latest, inverse, day)
-        n_test = int(np.floor(tf * n_persons + 0.5))
-        by_date = np.lexsort((persons, latest))
-        eligible = np.ones(n_persons, np.bool_)
-        eligible[by_date[n_persons - n_test :]] = False
-        if n_test:
-            # The split date is the earliest latest index date among the test people.
-            cutoff = int(np.min(latest[~eligible]))
+        if split.split_date is not None:
+            cutoff_date = (
+                split.split_date
+                if isinstance(split.split_date, _dt.date)
+                else _dt.date.fromisoformat(split.split_date)
+            )
+            cutoff = (cutoff_date - _dt.date(1970, 1, 1)).days
+            eligible = latest < cutoff
+            if bool(np.all(eligible)):
+                raise DataError(
+                    message(
+                        f"Temporal split_date={split.split_date!r} leaves no entries in the "
+                        "test set.",
+                        "No person has an index date on or after split_date.",
+                        "Choose an earlier split_date inside the cohort's date range.",
+                        str(split.split_date),
+                    )
+                )
+            if not bool(np.any(eligible)):
+                raise DataError(
+                    message(
+                        f"Temporal split_date={split.split_date!r} leaves no entries for training.",
+                        "Every person has an index date on or after split_date.",
+                        "Choose a later split_date inside the cohort's date range.",
+                        str(split.split_date),
+                    )
+                )
             gap = tar_end if split.gap_days is None else split.gap_days
             in_test = ~eligible[inverse]
-            # Training entries whose time-at-risk reaches the split date, and test people's
-            # entries before it, are left out; the test set holds only entries from it on.
             unused = (~in_test & (day + gap >= cutoff)) | (in_test & (day < cutoff))
+        else:
+            n_test = int(np.floor(tf * n_persons + 0.5))
+            by_date = np.lexsort((persons, latest))
+            eligible = np.ones(n_persons, np.bool_)
+            eligible[by_date[n_persons - n_test :]] = False
+            if n_test:
+                # The split date is the earliest latest index date among the test people.
+                cutoff = int(np.min(latest[~eligible]))
+                gap = tar_end if split.gap_days is None else split.gap_days
+                in_test = ~eligible[inverse]
+                # Training entries whose time-at-risk reaches the split date, and test people's
+                # entries before it, are left out; the test set holds only entries from it on.
+                unused = (~in_test & (day + gap >= cutoff)) | (in_test & (day < cutoff))
         elig_row = ~unused & eligible[inverse]
         elig_person_entries = np.bincount(inverse[elig_row], minlength=n_persons)
+        if bool(np.any(eligible)) and int(elig_person_entries.sum()) == 0:
+            gap_used = tar_end if split.gap_days is None else split.gap_days
+            raise DataError(
+                message(
+                    "The temporal split leaves no training entries (and no outcomes) after "
+                    "applying gap_days.",
+                    f"Every pre-cutoff entry falls within the {gap_used}-day temporal leakage "
+                    "gap before the test period.",
+                    "Choose a later split_date, a smaller test_fraction, or an explicit smaller "
+                    "gap_days.",
+                    {"split_date": split.split_date, "gap_days": gap_used},
+                )
+            )
         elig_person_outcomes = np.bincount(
             inverse[elig_row], weights=outcome[elig_row], minlength=n_persons
         ).astype(np.int64)
@@ -1408,7 +1490,11 @@ def _partition(population: pa.Table, split: Split, *, seed: int, tar_end: int) -
                 safe_log_count(int(elig_persons.size)),
             )
         elif split.stratify:
-            fold = _stratified(has_outcome, eligible, 0.0, k, np.random.default_rng(step_seed))
+            train_mask = eligible & (elig_person_entries > 0)
+            fold = _stratified(
+                elig_person_outcomes > 0, train_mask, 0.0, k, np.random.default_rng(step_seed)
+            )
+            fold = np.where(~eligible, _TEST, np.where(train_mask, fold, _UNUSED))
         else:
             u = hash_uniform(persons, step_seed)
             fold = np.where(eligible, np.minimum((u * k).astype(np.int64), k - 1), _TEST)

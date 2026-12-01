@@ -22,10 +22,12 @@ import numpy as np
 from prognos import _persistence
 from prognos._codec import spec_hash as codec_hash
 from prognos._coefficients import (
+    CoefficientKey,
     coefficients_link,
     is_from_coefficients,
     no_development,
     resolve_coefficients,
+    resolve_defaults,
     score_table,
 )
 from prognos._data import Attrition, CovariateData, PredictionData, _check_windows
@@ -990,6 +992,14 @@ class Model:
         if self.outcome_type == "survival":
             shown = ", ".join(str(h) for h in self._horizons) or "(none: give them to predict)"
             lines.append(("Horizons", f"{shown} days at risk"))
+        if self.defaults:
+            noun = "value" if len(self.defaults) == 1 else "values"
+            lines.append(
+                (
+                    "Defaults",
+                    f"{len(self.defaults)} fixed fallback {noun} for unrecorded measurements",
+                )
+            )
         adjustment = self._adjustment
         if adjustment is not None:
             where = adjustment.source.name if adjustment.source else "(unknown)"
@@ -1056,6 +1066,24 @@ class Model:
     def estimator(self) -> Estimator:
         """The model specification, with the hyperparameters that were selected."""
         return self._estimator
+
+    @property
+    def defaults(self) -> dict[str, float]:
+        """Fixed missing-value defaults by covariate name for ``Model.from_coefficients`` models.
+
+        Returns an empty dict for fitted models or coefficient models without defaults.
+        """
+        raw_defaults = getattr(self._fitted_estimator, "defaults", None)
+        if not raw_defaults:
+            return {}
+        name_by_id = {
+            int(row["covariate_id"]): str(row["name"] or f"covariate {row['covariate_id']}")
+            for row in self._input_reference.select(["covariate_id", "name"]).to_pylist()
+        }
+        return {
+            name_by_id.get(int(cid), f"covariate {cid}"): float(val)
+            for cid, val in raw_defaults.items()
+        }
 
     @property
     def fitted_estimator(self) -> FittedEstimator:
@@ -1173,12 +1201,13 @@ class Model:
         problem: Problem,
         covariates: Covariates,
         *,
-        coefficients: Mapping[str | tuple[str, int | str], float],
+        coefficients: Mapping[CoefficientKey, float],
         intercept: float = 0.0,
         link: Literal["logistic", "identity", "cox"] = "logistic",
         risk_by_score: Mapping[int, float] | None = None,
         baseline_hazard: Mapping[int, float] | None = None,
         horizons: Sequence[int] | None = None,
+        defaults: Mapping[CoefficientKey, float] | None = None,
     ) -> Model:
         """Build a model from published coefficients or a points score, without fitting.
 
@@ -1187,19 +1216,22 @@ class Model:
             covariates: The covariates the model uses.
             coefficients: Weight or points per covariate. A key is the name of an
                 analysis in ``covariates`` (for an analysis that gives one covariate,
-                such as a single cohort or a score), or a pair of analysis name and a
-                subkey. Keys can be checked without a database. An unnamed analysis
-                goes by its default label. For ``CohortPresence``, the subkey may be a
-                cohort id or a cohort name. For ``Demographics``, the subkey may be a
-                readable string (``"age"``, ``"age:<lo>-<hi>"``, ``"sex:female"``,
-                ``"sex:male"``, ``"month:<m>"``, ``"year:<y>"``,
-                ``"race:<concept_id>"``, ``"ethnicity:<concept_id>"``) or its integer
-                key (-1 for age in years, ``-(100 + g)`` for 5-year age group, 8507 or
-                8532 for sex, ``-(200 + m)`` for index month, ``-year`` for index year,
-                or a race/ethnicity concept id). ``MeasurementValues`` covariates cannot
-                be named: they are also keyed by a unit, which only a database can tell. A
-                covariate the model names that a database lacks is zero for everyone
-                there.
+                such as a single cohort or a score), a pair of analysis name and a
+                subkey, or for ``MeasurementValues`` a 3-tuple
+                ``(analysis, concept_id, unit_concept_id)`` (or 4-tuple
+                ``(analysis, concept_id, unit_concept_id, "below" | "within" | "above")``
+                when ``as_range_groups=True``; use ``unit_concept_id=0`` when unrecorded).
+                Keys can be checked without a database. An unnamed analysis goes by its
+                default label. For ``CohortPresence``, the subkey may be a cohort id or a
+                cohort name. For ``Demographics``, the subkey may be a readable string
+                (``"age"``, ``"age:<lo>-<hi>"``, ``"sex:female"``, ``"sex:male"``,
+                ``"month:<m>"``, ``"year:<y>"``, ``"race:<concept_id>"``,
+                ``"ethnicity:<concept_id>"``) or its integer key (-1 for age in years,
+                ``-(100 + g)`` for 5-year age group, 8507 or 8532 for sex,
+                ``-(200 + m)`` for index month, ``-year`` for index year, or a
+                race/ethnicity concept id). A covariate the model names that a database
+                lacks is zero for everyone there unless a value is supplied in
+                ``defaults``.
             intercept: The intercept. For a points score it is added to the total.
             link: ``"logistic"`` turns the linear predictor into a risk with the logistic
                 function. ``"identity"`` uses it as it is. ``"cox"`` combines it with
@@ -1220,6 +1252,11 @@ class Model:
             horizons: Default reporting horizons (in days at risk) for ``link="cox"``.
                 When omitted, uses the fixed time-at-risk length (if fixed). Binary
                 links allow only ``None`` or the fixed time-at-risk horizon.
+            defaults: Optional fallback values per covariate key for covariates whose
+                absence does not mean zero (such as numeric ``MeasurementValues``).
+                When a person has no recorded measurement (or the validation database
+                lacks that measurement), the fallback value is substituted in the linear
+                predictor while recorded zeros are preserved.
 
         Returns:
             The model. It has no preprocessing and no tuning. Its development summary
@@ -1234,8 +1271,9 @@ class Model:
                 ``risk_by_score`` is combined with another ``link``, if ``"cox"`` is
                 given without ``baseline_hazard`` or with one whose days are not positive
                 whole numbers or whose hazard is negative or falls, if ``link="cox"``
-                uses ``incomplete_follow_up != "keep"``, if ``horizons`` is invalid, or
-                if a covariate window overlaps the time-at-risk.
+                uses ``incomplete_follow_up != "keep"``, if ``horizons`` is invalid, if
+                ``defaults`` names a key not in ``coefficients`` or whose absence already
+                means zero, or if a covariate window overlaps the time-at-risk.
             DataError: If a requested horizon lies outside a fixed time-at-risk or beyond
                 the last day of ``baseline_hazard``.
 
@@ -1284,13 +1322,17 @@ class Model:
                 )
             )
         reference, weights = resolve_coefficients(covariates, coefficients)
+        ids = np.asarray(reference.column("covariate_id").to_numpy(), dtype=np.int64)
+        coef_by_id = dict(zip(ids.tolist(), weights.tolist(), strict=True))
+        resolved_defaults = resolve_defaults(
+            covariates, reference, defaults, coefficients_by_id=coef_by_id
+        )
         from prognos._backends.coefficients import CoefficientsFitted
         from prognos.models import _FromCoefficients, _FromCoxCoefficients
 
         estimator = (
             _FromCoxCoefficients(link="cox") if kind == "cox" else _FromCoefficients(link=kind)
         )
-        ids = np.asarray(reference.column("covariate_id").to_numpy(), dtype=np.int64)
         fitted = CoefficientsFitted(
             link=kind,
             intercept=float(intercept),
@@ -1298,6 +1340,7 @@ class Model:
             coefficients=weights,
             risk_by_score=table,
             baseline=baseline,
+            defaults=resolved_defaults or None,
         )
         hashed: dict[str, object] = {
             "problem": problem,
@@ -1308,6 +1351,10 @@ class Model:
             "coefficients": [[int(i), float(w)] for i, w in zip(ids, weights, strict=True)],
             "risk_by_score": None if table is None else [list(r) for r in table],
         }
+        if resolved_defaults:
+            hashed["defaults"] = [
+                [int(cid), float(val)] for cid, val in sorted(resolved_defaults.items())
+            ]
         if baseline is not None:
             hashed["baseline_hazard"] = [
                 [int(d), float(h)] for d, h in zip(baseline.days, baseline.cumulative, strict=True)
@@ -1799,14 +1846,14 @@ def fit(
         and covariate_data._table is None
         and len(steps) > 0
         and type(steps[0]) is RemoveRareCovariates
-        and float(steps[0].min_fraction) > 0.0
+        and (float(steps[0].min_fraction) > 0.0 or (steps[0].min_count or 0) > 0)
         and not has_dated
     ):
         fold_sizes = [len(rows) - len(f) for f in folds] if len(folds) >= 2 else [len(rows)]
         min_n = min(fold_sizes)
         streamed_counts = covariate_data._try_stream_present_counts(row_ids=rows)
         if streamed_counts is not None:
-            kept_mask = streamed_counts >= float(steps[0].min_fraction) * min_n
+            kept_mask = streamed_counts >= steps[0].threshold(min_n)
             if not bool(np.all(kept_mask)):
                 import pyarrow as pa
 
@@ -2666,8 +2713,11 @@ def _predict_new(
         covariate_groups=[covariate_cohorts(model.covariates)],
         what="the model",
     )
+    # Prospective prediction does not inherit the development cohort's historical
+    # accrual window (start_date / end_date); the target cohort itself defines who to score.
+    scoring_problem = dataclasses.replace(own, start_date=None, end_date=None)
     people = extract_new(
-        model.problem,
+        scoring_problem,
         cdm,
         model.covariates,
         target=target,

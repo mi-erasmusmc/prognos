@@ -162,8 +162,10 @@ class AttritionStep:
 class Attrition:
     """How the population shrank, one row per step, in the order the steps ran.
 
-    Every step is listed even if it removed nobody, so two attrition tables can be
-    compared row by row.
+    Every standard step is listed even if it removed nobody, so two attrition tables
+    with the same optional filters can be compared row by row. Optional steps (such as
+    ``"study_period"`` when `Problem.start_date` or `Problem.end_date` is set) are
+    included only when configured.
     """
 
     __slots__ = ("_steps",)
@@ -3148,6 +3150,16 @@ def extract_with_cohorts(
             cov_warning_argument=argument,
             max_persons=max_persons,
             max_outcomes=max_outcomes,
+            sample_start_date=(
+                str(problem.start_date)
+                if max_persons is not None and problem.start_date is not None
+                else None
+            ),
+            sample_end_date=(
+                str(problem.end_date)
+                if max_persons is not None and problem.end_date is not None
+                else None
+            ),
             problem_for_cache=problem if max_outcomes is not None else None,
             outcome_fingerprint_target=(
                 (outcome, outcome_table) if max_outcomes is not None else None
@@ -3754,6 +3766,8 @@ def _rows_and_covariates(
     cov_warning_argument: str | None = None,
     select_fn: Callable[[pa.Table, pa.Table | None], Labelled] | None = None,
     max_outcomes: int | None = None,
+    sample_start_date: str | None = None,
+    sample_end_date: str | None = None,
     problem_for_cache: Problem | None = None,
     outcome_fingerprint_target: tuple[_ResolvedCohort, str | None] | None = None,
 ) -> _RawExtraction:
@@ -3828,6 +3842,10 @@ def _rows_and_covariates(
             "max_persons": max_persons,
             "seed": seed if (max_persons is not None or max_outcomes is not None) else None,
         }
+        if max_persons is not None and (
+            sample_start_date is not None or sample_end_date is not None
+        ):
+            key["study_period"] = [sample_start_date, sample_end_date]
         if max_outcomes is not None:
             key["max_outcomes"] = max_outcomes
             key["problem"] = problem_for_cache
@@ -4000,7 +4018,15 @@ def _rows_and_covariates(
         else:
             sample_table = None
             if max_persons is not None:
-                persons = adapter.fetch_arrow(cohort_persons_sql(d, target_table, target_id))
+                persons = adapter.fetch_arrow(
+                    cohort_persons_sql(
+                        d,
+                        target_table,
+                        target_id,
+                        start_date=sample_start_date,
+                        end_date=sample_end_date,
+                    )
+                )
                 ids = np.asarray(persons.column("person_id").to_numpy(zero_copy_only=False))
                 chosen = sample_persons(
                     ids.astype(np.int64), max_persons, derive_seed(seed, "extract.sample")
@@ -4636,14 +4662,29 @@ def _join_outcomes_in_memory(rows_tbl: pa.Table, outcome_dates: pa.Table) -> pa.
     )
 
 
-def _sample_rows_in_memory(rows_tbl: pa.Table, max_persons: int, seed: int) -> pa.Table:
+def _sample_rows_in_memory(
+    rows_tbl: pa.Table,
+    max_persons: int,
+    seed: int,
+    *,
+    problem: Problem | None = None,
+) -> pa.Table:
     """Filter ``rows_tbl`` to ``sample_persons`` and renumber ``row_id`` to ``0..k-1``."""
     import pyarrow as pa
+
+    from prognos._db.population import _date_days_column, _study_period_mask
 
     if rows_tbl.num_rows == 0:
         return rows_tbl
     pids = np.asarray(rows_tbl.column("person_id").to_numpy(zero_copy_only=False), dtype=np.int64)
-    chosen = sample_persons(pids, max_persons, seed)
+    eligible_pids = pids
+    if problem is not None and (problem.start_date is not None or problem.end_date is not None):
+        index_days, index_valid = _date_days_column(rows_tbl, "index_date")
+        in_period = _study_period_mask(index_days, index_valid, problem)
+        eligible_pids = pids[in_period]
+    if eligible_pids.size == 0:
+        return rows_tbl.slice(0, 0)
+    chosen = sample_persons(eligible_pids, max_persons, seed)
     if chosen.size == np.unique(pids).size:
         return rows_tbl
     mask = np.isin(pids, chosen)
@@ -4801,8 +4842,6 @@ def count_population(
             rows_tbl = cdm._adapter.fetch_arrow(
                 cohort_rows_sql(d, cdm.cdm_schema, tbl_ref, rt.read_id)
             )
-            if max_persons is not None and rows_tbl.num_rows > 0:
-                rows_tbl = _sample_rows_in_memory(rows_tbl, max_persons, seed)
             target_cache[tkey] = rows_tbl
             return rows_tbl
         except Exception as err:
@@ -4835,6 +4874,8 @@ def count_population(
     for p, (rt, ro) in zip(problem_list, resolved_pairs, strict=True):
         try:
             rows_tbl = _get_target_rows(rt)
+            if max_persons is not None and rows_tbl.num_rows > 0:
+                rows_tbl = _sample_rows_in_memory(rows_tbl, max_persons, seed, problem=p)
             if rows_tbl.num_rows == 0:
                 empty_step = AttritionStep(
                     step="target_cohort",

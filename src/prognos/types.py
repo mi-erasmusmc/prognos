@@ -10,6 +10,7 @@ advanced benchmark/HPC runtime types (`PreparedSplit`, `PreparedTestSet`,
 from __future__ import annotations
 
 from prognos._analysis import Execution, LedgerStorage
+from prognos._coefficients import CoefficientKey
 from prognos._data import AttritionStep, PopulationSummary
 from prognos._database import Connection, DialectName
 from prognos._diagnostics import Check
@@ -38,6 +39,7 @@ __all__ = [
     "AttritionStep",
     "Check",
     "CiMethod",
+    "CoefficientKey",
     "Connection",
     "DevelopmentSummary",
     "DialectName",

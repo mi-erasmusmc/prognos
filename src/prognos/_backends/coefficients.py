@@ -70,6 +70,7 @@ class CoefficientsFitted(FittedEstimator):
         coefficients: NDArray[np.float64],
         risk_by_score: Sequence[tuple[float, float]] | None = None,
         baseline: BaselineHazard | None = None,
+        defaults: Mapping[int, float] | None = None,
     ) -> None:
         order = np.argsort(covariate_ids, kind="stable")
         self._link: Link = link
@@ -84,6 +85,20 @@ class CoefficientsFitted(FittedEstimator):
             else tuple(sorted((float(k), float(v)) for k, v in risk_by_score))
         )
         self._baseline = baseline
+        if defaults:
+            items = sorted((int(k), float(v)) for k, v in defaults.items())
+            self._default_ids = np.asarray([k for k, _ in items], dtype=np.int64)
+            self._default_values = np.asarray([v for _, v in items], dtype=np.float64)
+        else:
+            self._default_ids = np.empty(0, dtype=np.int64)
+            self._default_values = np.empty(0, dtype=np.float64)
+        self._default_ids.flags.writeable = False
+        self._default_values.flags.writeable = False
+
+    @property
+    def defaults(self) -> dict[int, float]:
+        """Fallback values by ``covariate_id`` for absent non-zero-meaning covariates."""
+        return dict(zip(self._default_ids.tolist(), self._default_values.tolist(), strict=True))
 
     @property
     def baseline(self) -> BaselineHazard | None:
@@ -125,13 +140,49 @@ class CoefficientsFitted(FittedEstimator):
     def linear_predictor(self, features: Features) -> NDArray[np.float64]:
         """Return the intercept plus the weighted sum of the covariates, for each row.
 
-        A covariate of the model that the features lack counts as zero: a database
-        without it has nobody with it.
+        A covariate of the model that the features lack counts as zero unless a missing-value
+        default was given for it, in which case absent entries use that default.
         """
-        linear = linear_predictor(
-            features, self._covariate_ids, self._coefficients, require_all=False
+        linear = np.asarray(
+            self._intercept
+            + linear_predictor(
+                features, self._covariate_ids, self._coefficients, require_all=False
+            ),
+            dtype=np.float64,
         )
-        return np.asarray(self._intercept + linear, dtype=np.float64)
+        if self._default_ids.size and linear.size:
+            coef_by_id = dict(
+                zip(self._covariate_ids.tolist(), self._coefficients.tolist(), strict=True)
+            )
+            feat_ids = np.asarray(
+                features.reference.column("covariate_id").to_numpy(), dtype=np.int64
+            )
+            col_by_id = {int(cid): idx for idx, cid in enumerate(feat_ids.tolist())}
+            col_contrib = np.zeros(feat_ids.size, dtype=np.float64)
+            total_offset = 0.0
+            has_present_cols = False
+            for raw_cid, default_val in zip(
+                self._default_ids.tolist(), self._default_values.tolist(), strict=True
+            ):
+                contribution = coef_by_id.get(int(raw_cid), 0.0) * float(default_val)
+                if contribution == 0.0:
+                    continue
+                total_offset += contribution
+                col = col_by_id.get(int(raw_cid))
+                if col is not None:
+                    col_contrib[col] = contribution
+                    has_present_cols = True
+            if total_offset != 0.0:
+                linear += total_offset
+            if has_present_cols:
+                matrix = features.to_csr()
+                if matrix.nnz:
+                    entry_contrib = col_contrib[matrix.indices]
+                    nz = np.flatnonzero(entry_contrib != 0.0)
+                    if nz.size:
+                        rows_with_val = np.searchsorted(matrix.indptr, nz, side="right") - 1
+                        np.add.at(linear, rows_with_val, -entry_contrib[nz])
+        return linear
 
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
@@ -188,17 +239,20 @@ class CoefficientsFitted(FittedEstimator):
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         table = None if self._risk_by_score is None else [list(row) for row in self._risk_by_score]
-        (target / "estimator.json").write_text(
-            json.dumps(
-                {
-                    "format": _FORMAT,
-                    "link": self._link,
-                    "intercept": self._intercept,
-                    "risk_by_score": table,
-                },
-                indent=2,
-            )
-        )
+        header_doc: dict[str, object] = {
+            "format": _FORMAT,
+            "link": self._link,
+            "intercept": self._intercept,
+            "risk_by_score": table,
+        }
+        if self._default_ids.size:
+            header_doc["defaults"] = [
+                [int(cid), float(val)]
+                for cid, val in zip(
+                    self._default_ids.tolist(), self._default_values.tolist(), strict=True
+                )
+            ]
+        (target / "estimator.json").write_text(json.dumps(header_doc, indent=2))
         write_parquet(
             pa.table(
                 {
@@ -262,6 +316,24 @@ def load_coefficients(directory: str | os.PathLike[str]) -> CoefficientsFitted:
         baseline = None
         if link == "cox":
             baseline = BaselineHazard.from_arrow(read_parquet(source / "baseline_hazard.parquet"))
+        raw_defaults = header.get("defaults")
+        defaults: dict[int, float] | None = None
+        if raw_defaults is not None:
+            if not isinstance(raw_defaults, list):
+                raise ValueError("defaults must be a list of [covariate_id, value] pairs")
+            defaults = {}
+            for pair in raw_defaults:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError("each defaults entry must be [covariate_id, value]")
+                raw_id, raw_val = pair
+                if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                    raise ValueError("defaults covariate_id must be an int")
+                if isinstance(raw_val, bool) or not isinstance(raw_val, int | float):
+                    raise ValueError("defaults value must be a number")
+                val = float(raw_val)
+                if not np.isfinite(val):
+                    raise ValueError("defaults values must be finite")
+                defaults[int(raw_id)] = val
         return CoefficientsFitted(
             link=link,
             intercept=intercept,
@@ -269,6 +341,7 @@ def load_coefficients(directory: str | os.PathLike[str]) -> CoefficientsFitted:
             coefficients=coefficients,
             risk_by_score=score_table,
             baseline=baseline,
+            defaults=defaults,
         )
     except (OSError, KeyError, TypeError, ValueError, DataError, pa.ArrowInvalid) as error:
         raise DataError(

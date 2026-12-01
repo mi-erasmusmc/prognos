@@ -201,7 +201,7 @@ def test_a_total_that_sums_to_a_whole_number_takes_its_row() -> None:
         ({("charlson", 4): 1.0}, "with key 0"),
         ({"nsaid": 1.0, ("nsaid", 4): 2.0}, "name the same covariate"),
         ({("nsaid", "4"): 1.0}, "has no cohort named '4'"),
-        ({("nsaid", 1.5): 1.0}, "neither a name nor a pair"),
+        ({("nsaid", 1.5): 1.0}, "not a recognised covariate key"),
         ({"nsaid": float("nan")}, "not a finite number"),
     ],
 )

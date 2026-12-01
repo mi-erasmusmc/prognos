@@ -88,7 +88,7 @@ from prognos._validation import ValidationResult
 from prognos.covariates import CohortPresence, Covariates
 
 if TYPE_CHECKING:
-    pass
+    from prognos._evaluation import Evaluation
 
 
 _MODULE_NAME = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$")
@@ -499,6 +499,23 @@ def _run_advanced(
     exec_cfg: Execution,
 ) -> StudyResult:
     """Execute a study using LedgerStorage, two-phase HPC modes, sharding, or spawn workers."""
+    if study.validations and (
+        exec_cfg.shard is not None or exec_cfg.mode in ("extract_only", "cache_only")
+    ):
+        raise SpecError(
+            message(
+                "Studies with validations cannot run under sharding, extract_only, or cache_only.",
+                "Sharded and two-phase cache_only execution currently schedule development "
+                "analyses only; running with validations would skip them.",
+                "Run development analyses in a sharded/two-phase study and run validations "
+                "separately in a non-sharded full run (or pass validations in a regular run).",
+                {
+                    "mode": exec_cfg.mode,
+                    "shard": exec_cfg.shard,
+                    "validations": len(study.validations),
+                },
+            )
+        )
     models = [_model_of(validation) for validation in study.validations]
     for validation, model in zip(study.validations, models, strict=True):
         _check_request_horizons(validation, model)
@@ -884,6 +901,80 @@ def _run_advanced(
                         dev_slots[int(idx)] = DevelopmentResult.load(Path(dir_str))
 
         if ledger is not None:
+            if cdm is not None and exec_cfg.shard is None and study.validations:
+                base_pos = len(study.analyses)
+                for position, (request, model) in enumerate(
+                    zip(study.validations, models, strict=True), 1
+                ):
+                    val_name = request.name or f"validation_{position}"
+                    val_problem = dataclasses.replace(
+                        model.problem,
+                        target=request.target or model.problem.target,
+                        outcome=request.outcome or model.problem.outcome,
+                        start_date=request.start_date,
+                        end_date=request.end_date,
+                    )
+                    val_key = _validation_key(_model_identity(model), val_problem, request)
+                    val_run_id = f"validation:{val_key[:24]}:{position}"
+                    val_reads = Analysis(problem=val_problem, covariates=model.covariates)
+                    val_fp: str | None = None
+                    try:
+                        val_fp = _canonical_hash(_run_stamp(cdm, val_reads, fingerprints, mapping))
+                    except Exception:
+                        val_fp = None
+                    if (
+                        resume
+                        and val_fp is not None
+                        and ledger.is_done(
+                            val_run_id,
+                            fingerprint=val_fp,
+                            on_changed=(
+                                ledger_cfg.on_changed if ledger_cfg is not None else "stop"
+                            ),
+                        )
+                    ):
+                        continue
+                    finished, failed = _run_validation(
+                        request,
+                        model,
+                        cdm,
+                        name=val_name,
+                        root=None,
+                        mapping=mapping,
+                        fingerprints=fingerprints,
+                        resume=False,
+                    )
+                    if finished is not None:
+                        evals: dict[str, Evaluation] = {"validation": finished.evaluation}
+                        if finished.recalibration is not None:
+                            evals["recalibrated"] = finished.recalibration.evaluation
+                        ledger.record(
+                            val_run_id,
+                            analysis_name=val_name,
+                            analysis_hash=val_key,
+                            model=finished.model,
+                            evaluations=evals,
+                            diagnostics=finished.diagnostics,
+                            attrition=finished.attrition,
+                            database=database,
+                            kind="validation",
+                            problem_name=finished.problem.name,
+                            estimator=type(finished.model.estimator).__name__,
+                            same_source_as_development=finished.same_source_as_development,
+                            save_model=ledger_cfg.models if ledger_cfg is not None else "compact",
+                            fingerprint=val_fp,
+                            study_position=base_pos + position - 1,
+                        )
+                    if failed is not None:
+                        ledger.record_failure(
+                            val_run_id,
+                            stage=failed.stage,
+                            error=failed.error,
+                            message=failed.message,
+                            analysis_name=val_name,
+                            database=database,
+                            kind="validation",
+                        )
             ledger.flush()
             return StudyResult._from_ledger(
                 ledger,
@@ -1459,18 +1550,31 @@ def _validation_key(model_identity: str, problem: Problem, request: ModelValidat
     """Return the name of the folder of a finished validation: a hash of what it asks.
 
     It covers the model's content, the target and outcome (as the study names them, so
-    the site's mapping does not change it), the horizons and whether to recalibrate;
-    not the validation's name.
+    the site's mapping does not change it), the horizons, optional calendar bounds and
+    evaluation overrides, and whether to recalibrate; not the validation's name.
     """
-    return _canonical_hash(
-        {
-            "model": model_identity,
-            "target": spec_hash(problem.target),
-            "outcome": spec_hash(problem.outcome),
-            "horizons": None if request.horizons is None else list(request.horizons),
-            "recalibrate": _recalibrate_identity(request),
-        }
-    )
+    payload: dict[str, Any] = {
+        "model": model_identity,
+        "target": spec_hash(problem.target),
+        "outcome": spec_hash(problem.outcome),
+        "horizons": None if request.horizons is None else list(request.horizons),
+        "recalibrate": _recalibrate_identity(request),
+    }
+    if request.start_date is not None:
+        payload["start_date"] = str(request.start_date)
+    if request.end_date is not None:
+        payload["end_date"] = str(request.end_date)
+    if request.extra_metrics is not None:
+        payload["extra_metrics"] = [spec_hash(m) for m in request.extra_metrics]
+    if request.subgroups is not None:
+        payload["subgroups"] = list(request.subgroups)
+    if request.confidence_level is not None:
+        payload["confidence_level"] = request.confidence_level
+    if request.bootstrap_samples is not None:
+        payload["bootstrap_samples"] = request.bootstrap_samples
+    if request.seed is not None:
+        payload["seed"] = request.seed
+    return _canonical_hash(payload)
 
 
 def _run_validation(
@@ -1504,6 +1608,8 @@ def _run_validation(
         model.problem,
         target=request.target or model.problem.target,
         outcome=request.outcome or model.problem.outcome,
+        start_date=request.start_date,
+        end_date=request.end_date,
     )
     key = _validation_key(_model_identity(model), problem, request)
     directory = None if root is None else root / "validations" / key
@@ -1544,7 +1650,18 @@ def _run_validation(
             )
             stage[0] = "evaluate"
             try:
-                result = validate(model, data, horizons=request.horizons)
+                validate_kwargs: dict[str, Any] = {"horizons": request.horizons}
+                if request.extra_metrics is not None:
+                    validate_kwargs["extra_metrics"] = request.extra_metrics
+                if request.subgroups is not None:
+                    validate_kwargs["subgroups"] = request.subgroups
+                if request.confidence_level is not None:
+                    validate_kwargs["confidence_level"] = request.confidence_level
+                if request.bootstrap_samples is not None:
+                    validate_kwargs["bootstrap_samples"] = request.bootstrap_samples
+                if request.seed is not None:
+                    validate_kwargs["seed"] = request.seed
+                result = validate(model, data, **validate_kwargs)
             except Exception as error:
                 stage[0] = _validation_stage(error)
                 raise
@@ -1708,7 +1825,8 @@ def _outer_test_key(filled: Analysis) -> str:
     return json.dumps(
         {
             "method": sp.method,
-            "test_fraction": sp.test_fraction,
+            "test_fraction": None if sp.split_date is not None else sp.test_fraction,
+            "split_date": None if sp.split_date is None else str(sp.split_date),
             "stratify": sp.stratify,
             "gap_days": sp.gap_days,
             "fixed_test": bool(getattr(sp, "fixed_test", False)),

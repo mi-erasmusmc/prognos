@@ -1035,9 +1035,20 @@ def test_import_analysis_p1a_lasso_and_cox_and_strict_mode(tmp_path: Path) -> No
     assert isinstance(cox_analysis.estimator, pg.CoxRegression)
     assert cox_analysis.problem.incomplete_follow_up == "keep"
 
-    # Population-changing setting (studyStartDate) -> SpecError when strict=True, dropped when False
+    # studyStartDate / studyEndDate map cleanly into Problem(start_date=..., end_date=...)
+    dated = json.loads((P1A_LASSO_MODEL / "modelDesign.json").read_text(encoding="utf-8"))
+    dated["restrictPlpDataSettings"]["studyStartDate"] = "20100101"
+    dated["restrictPlpDataSettings"]["studyEndDate"] = "20191231"
+    dated_path = tmp_path / "dated_design.json"
+    dated_path.write_text(json.dumps(dated), encoding="utf-8")
+    dated_analysis, dated_report = plp.import_analysis(dated_path, strict=True)
+    assert dated_analysis.problem.start_date == "2010-01-01"
+    assert dated_analysis.problem.end_date == "2019-12-31"
+    assert any("2010-01-01" in t for t in dated_report.transferred)
+
+    # Population-changing setting without equivalent (partial minTimeAtRisk) -> SpecError when
+    # strict=True, dropped when False
     modified = json.loads((P1A_LASSO_MODEL / "modelDesign.json").read_text(encoding="utf-8"))
-    modified["restrictPlpDataSettings"]["studyStartDate"] = "20100101"
     modified["populationSettings"]["minTimeAtRisk"] = 100
     mod_path = tmp_path / "strict_design.json"
     mod_path.write_text(json.dumps(modified), encoding="utf-8")
@@ -1046,7 +1057,6 @@ def test_import_analysis_p1a_lasso_and_cox_and_strict_mode(tmp_path: Path) -> No
         plp.import_analysis(mod_path, strict=True)
 
     relaxed, relaxed_report = plp.import_analysis(mod_path, strict=False)
-    assert any("studyStartDate" in d for d in relaxed_report.dropped)
     assert any("minTimeAtRisk" in d for d in relaxed_report.dropped)
     assert relaxed.problem.incomplete_follow_up == "keep"
 

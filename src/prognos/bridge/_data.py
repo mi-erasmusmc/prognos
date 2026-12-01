@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import math
 import os
+import re
 import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -876,6 +878,31 @@ def import_plp_analysis(
     return _translate_design(design, strict=strict)
 
 
+def _parse_r_study_date(raw: object) -> str | None:
+    """Parse an R PatientLevelPrediction date ('YYYYMMDD', 8-digit int, or 'YYYY-MM-DD')."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        text = str(raw)
+        if not re.fullmatch(r"\d{8}", text):
+            return None
+        text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if re.fullmatch(r"\d{8}", text):
+            text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+        elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return None
+    else:
+        return None
+    try:
+        return _dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
 def _translate_design(
     design: Mapping[str, object], *, strict: bool
 ) -> tuple[Analysis, tuple[str, ...], tuple[str, ...]]:
@@ -895,14 +922,29 @@ def _translate_design(
     pop_raw = design.get("populationSettings")
     pop = cast("Mapping[str, object]", pop_raw) if isinstance(pop_raw, Mapping) else {}
 
-    # Check population-changing settings without prognos equivalent
+    # Parse cohort calendar date bounds (studyStartDate / studyEndDate)
+    parsed_dates: dict[str, str | None] = {"studyStartDate": None, "studyEndDate": None}
     for date_key in ("studyStartDate", "studyEndDate"):
         val = _scalar(restrict.get(date_key))
-        if isinstance(val, str) and val.strip():
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        iso = _parse_r_study_date(val)
+        if iso is None:
             pop_issues.append(
-                f"restrictPlpDataSettings.{date_key}={val!r} restricts cohort calendar dates "
-                "and has no prognos equivalent"
+                f"restrictPlpDataSettings.{date_key}={val!r} is not a valid YYYYMMDD or "
+                "YYYY-MM-DD calendar date"
             )
+        else:
+            parsed_dates[date_key] = iso
+    study_start = parsed_dates["studyStartDate"]
+    study_end = parsed_dates["studyEndDate"]
+    if study_start is not None and study_end is not None and study_end < study_start:
+        pop_issues.append(
+            f"restrictPlpDataSettings.studyEndDate={study_end!r} is before "
+            f"studyStartDate={study_start!r}"
+        )
+        study_start = None
+        study_end = None
 
     restrict_washout = _opt_int(restrict.get("washoutPeriod"))
     pop_washout = _opt_int(pop.get("washoutPeriod"))
@@ -1017,10 +1059,15 @@ def _translate_design(
         prior_outcome=prior_outcome,
         prior_outcome_lookback=lookback,
         incomplete_follow_up=incomplete_follow_up,
+        start_date=study_start,
+        end_date=study_end,
     )
+    date_note = ""
+    if study_start is not None or study_end is not None:
+        date_note = f", dates={study_start or '..'}..{study_end or '..'}"
     transferred.append(
         f"Mapped Problem(target={problem.target.id}, outcome={problem.outcome.id}, "
-        f"tar={tar_start}..{tar_end}, follow_up={incomplete_follow_up!r})"
+        f"tar={tar_start}..{tar_end}, follow_up={incomplete_follow_up!r}{date_note})"
     )
 
     # Covariates

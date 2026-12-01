@@ -1055,7 +1055,7 @@ def preload_cyclops_from_parquet(
     fitted_steps: list[FittedStep] = []
     for step in steps:
         if type(step) is RemoveRareCovariates:
-            rare = active_mask & (present_counts < float(step.min_fraction) * n_rows)
+            rare = active_mask & (present_counts < step.threshold(n_rows))
             fitted_steps.append(FittedRemoval(cov_ids[rare].tolist()))
             active_mask &= ~rare
         elif type(step) is Normalize:

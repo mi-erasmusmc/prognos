@@ -271,6 +271,34 @@ def _extract_problem(
         else:
             follow_up = "drop_non_outcomes"
 
+    from prognos.bridge._data import _parse_r_study_date
+
+    study_start: str | None = None
+    study_end: str | None = None
+    for date_key in ("studyStartDate", "studyEndDate"):
+        raw_date = _scalar(restrict_dict.get(date_key))
+        if raw_date is None or (isinstance(raw_date, str) and not raw_date.strip()):
+            continue
+        iso = _parse_r_study_date(raw_date)
+        if iso is None:
+            if notes is not None:
+                notes.append(
+                    f"restrictPlpDataSettings.{date_key}={raw_date!r} is not a valid YYYYMMDD "
+                    "or YYYY-MM-DD calendar date; omitted"
+                )
+        elif date_key == "studyStartDate":
+            study_start = iso
+        else:
+            study_end = iso
+    if study_start is not None and study_end is not None and study_end < study_start:
+        if notes is not None:
+            notes.append(
+                f"restrictPlpDataSettings.studyEndDate={study_end!r} is before "
+                f"studyStartDate={study_start!r}; omitted"
+            )
+        study_start = None
+        study_end = None
+
     return Problem(
         target=Cohort(target_id if target_id is not None else 0),
         outcome=Cohort(outcome_id if outcome_id is not None else 0),
@@ -285,6 +313,8 @@ def _extract_problem(
         prior_outcome=prior_outcome,
         prior_outcome_lookback=lookback,
         incomplete_follow_up=follow_up,
+        start_date=study_start,
+        end_date=study_end,
     )
 
 
@@ -967,6 +997,16 @@ def export_plp_model(
     elif isinstance(est, CoxRegression) and isinstance(fitted, CoxFitted):
         export_kind = "cyclops_cox"
     elif isinstance(est, _FromCoxCoefficients) and isinstance(fitted, CoefficientsFitted):
+        if fitted.defaults:
+            raise DataError(
+                message(
+                    "Models built with missing-value defaults cannot be exported to R PLP.",
+                    "R PatientLevelPrediction's Cyclops/GLM formats have no fallback values for "
+                    "unrecorded measurements.",
+                    "Export a model without defaults, or apply it in prognos.",
+                    list(fitted.defaults),
+                )
+            )
         export_kind = "cyclops_cox"
     elif isinstance(est, _FromCoefficients) and isinstance(fitted, CoefficientsFitted):
         if fitted.link == "points":
@@ -978,6 +1018,16 @@ def export_plp_model(
                     "Export a LogisticRegression, CoxRegression, or linear/logistic "
                     "from_coefficients model.",
                     fitted.link,
+                )
+            )
+        if fitted.defaults:
+            raise DataError(
+                message(
+                    "Models built with missing-value defaults cannot be exported to R PLP.",
+                    "R PatientLevelPrediction's GLM format has no fallback values for "
+                    "unrecorded measurements.",
+                    "Export a model without defaults, or apply it in prognos.",
+                    list(fitted.defaults),
                 )
             )
         export_kind = "glm"
@@ -1063,6 +1113,11 @@ def export_plp_model(
     for step_spec, fitted_step in zip(model.preprocessing, model._fitted_steps, strict=True):
         if isinstance(step_spec, RemoveRareCovariates) and isinstance(fitted_step, FittedRemoval):
             min_fraction = float(step_spec.min_fraction)
+            if step_spec.min_count is not None:
+                dropped.append(
+                    f"RemoveRareCovariates.min_count={step_spec.min_count} has no R "
+                    "preprocessSettings metadata field (fitted removed covariates were exported)"
+                )
             for pg_id in fitted_step.state()["removed_covariate_ids"]:
                 if int(pg_id) in pg_to_fe:
                     deleted_infreq.append(pg_to_fe[int(pg_id)][0])
@@ -1365,8 +1420,12 @@ def export_plp_model(
         "targetId": int(problem.target.id) if problem.target.id is not None else 0,
         "outcomeId": int(problem.outcome.id) if problem.outcome.id is not None else 0,
         "restrictPlpDataSettings": {
-            "studyStartDate": "",
-            "studyEndDate": "",
+            "studyStartDate": (
+                str(problem.start_date).replace("-", "") if problem.start_date is not None else ""
+            ),
+            "studyEndDate": (
+                str(problem.end_date).replace("-", "") if problem.end_date is not None else ""
+            ),
             "firstExposureOnly": problem.first_entry_only,
             "washoutPeriod": problem.min_prior_observation,
             "sampleSize": None,

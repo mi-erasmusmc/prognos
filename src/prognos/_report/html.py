@@ -1169,6 +1169,25 @@ def _source_text(source: DataSource | None) -> str:
     return "An OMOP Common Data Model database: " + "; ".join(parts) + "."
 
 
+def _study_period_sentence(problem: Any) -> str:  # noqa: ANN401 - a Problem
+    """Describe any calendar accrual bounds configured on ``problem``."""
+    start = getattr(problem, "start_date", None)
+    end = getattr(problem, "end_date", None)
+    if start is not None and end is not None:
+        return (
+            f"The run restricted target cohort entries to index dates from {_e(start)} "
+            f"through {_e(end)} (inclusive)."
+        )
+    if start is not None:
+        return f"The run restricted target cohort entries to index dates on or after {_e(start)}."
+    if end is not None:
+        return f"The run restricted target cohort entries to index dates on or before {_e(end)}."
+    return (
+        "The run used every entry into the target cohort recorded in the database, with "
+        "no restriction on calendar time."
+    )
+
+
 def _rules(problem: Any, *, outcome_type: str = "binary") -> list[str]:  # noqa: ANN401 - a Problem
     """The population rules of a problem as HTML list items, in the order they run."""
     lookback = (
@@ -1183,26 +1202,42 @@ def _rules(problem: Any, *, outcome_type: str = "binary") -> list[str]:  # noqa:
         else "People not observed for the whole time-at-risk are kept; an outcome "
         "that was not observed counts as none."
     )
-    return [
+    items = [
         f"Target cohort: {_cohort(problem.target)}. Cohort entry is the index date.",
         "Entries outside an observation period are removed.",
-        "Only each person's first entry is kept."
-        if problem.first_entry_only
-        else "Every entry is kept; one person can have several.",
-        f"At least {problem.min_prior_observation} days of continuous observation before "
-        "the index date.",
-        f"Entries with the outcome in {lookback}, or between the index date and the first "
-        "day at risk, are removed."
-        if problem.prior_outcome == "exclude"
-        else "Entries with an earlier outcome are kept.",
-        "Entries with no day at risk inside the observation period are removed.",
-        {
-            "keep": keep_text,
-            "drop": "People not observed for the whole time-at-risk are removed.",
-            "drop_non_outcomes": "People not observed for the whole time-at-risk are "
-            "removed unless they had the outcome.",
-        }[problem.incomplete_follow_up],
     ]
+    start = getattr(problem, "start_date", None)
+    end = getattr(problem, "end_date", None)
+    if start is not None and end is not None:
+        items.append(
+            f"Only entries with an index date between {_e(start)} and {_e(end)} (inclusive) "
+            "are kept."
+        )
+    elif start is not None:
+        items.append(f"Only entries with an index date on or after {_e(start)} are kept.")
+    elif end is not None:
+        items.append(f"Only entries with an index date on or before {_e(end)} are kept.")
+    items.extend(
+        [
+            "Only each person's first entry is kept."
+            if problem.first_entry_only
+            else "Every entry is kept; one person can have several.",
+            f"At least {problem.min_prior_observation} days of continuous observation before "
+            "the index date.",
+            f"Entries with the outcome in {lookback}, or between the index date and the first "
+            "day at risk, are removed."
+            if problem.prior_outcome == "exclude"
+            else "Entries with an earlier outcome are kept.",
+            "Entries with no day at risk inside the observation period are removed.",
+            {
+                "keep": keep_text,
+                "drop": "People not observed for the whole time-at-risk are removed.",
+                "drop_non_outcomes": "People not observed for the whole time-at-risk are "
+                "removed unless they had the outcome.",
+            }[problem.incomplete_follow_up],
+        ]
+    )
+    return items
 
 
 def _suppression_text(min_cell_count: int) -> str:
@@ -1397,10 +1432,14 @@ def _covariate_kinds(model: Model) -> str:
         what = "are counts, scores or ages" if len(zero) != 1 else "is a count, score or age"
         parts.append(f"{len(zero)} {what} computed from the records, 0 where there is no record")
     if values:
+        fill_how = (
+            "filled in when missing using fixed fallback defaults defined on the model"
+            if getattr(model, "defaults", None)
+            else "filled in when missing as the model's preprocessing says"
+        )
         parts.append(
             f"{len(values)} {'are values' if len(values) != 1 else 'is a value'} (such as a "
-            "laboratory value) whose absence does not mean zero, filled in when missing as "
-            "the model's preprocessing says"
+            f"laboratory value) whose absence does not mean zero, {fill_how}"
         )
     if not parts:
         return "The model uses no covariate."

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ from prognos._errors import SpecError, expect_path, message
 from prognos._errors import check_bool as _check_bool
 from prognos._errors import check_choice as _check_choice
 from prognos._errors import check_int as _check_int
+from prognos._errors import check_optional_date as _check_optional_date
 from prognos._errors import check_optional_text as _check_optional_text
 from prognos._errors import fail_field as _fail
 
@@ -250,18 +252,20 @@ class Problem:
     The rules run in this order, and each removes entries (one person can have several):
 
     1. Entries that do not fall inside an observation period are removed.
-    2. ``first_entry_only``: all but each person's first entry are removed. This runs
+    2. When ``start_date`` or ``end_date`` is given, entries whose index date falls
+       outside ``[start_date, end_date]`` (both ends included) are removed.
+    3. ``first_entry_only``: all but each person's first entry are removed. This runs
        before the other rules, so a person whose first entry fails a later rule is
        removed entirely.
-    3. ``min_prior_observation``: entries with fewer days of continuous observation
+    4. ``min_prior_observation``: entries with fewer days of continuous observation
        before the index date are removed.
-    4. ``prior_outcome``: entries with an outcome on or after day
+    5. ``prior_outcome``: entries with an outcome on or after day
        ``-prior_outcome_lookback`` and before the first day at risk are removed. The
        lookback counts back from the index date, and both bounds are included. An
        outcome between the index date and the first day at risk also removes the entry,
        as in R PatientLevelPrediction; a diagnostic counts these removals.
-    5. Entries with no day at risk inside the observation period are removed.
-    6. ``incomplete_follow_up``: the follow-up rule, see below.
+    6. Entries with no day at risk inside the observation period are removed.
+    7. ``incomplete_follow_up``: the follow-up rule, see below.
 
     The end of follow-up is the earlier of the end of the observation period that
     contains the index date and the last day of the time-at-risk. ``follow_up_complete``
@@ -301,6 +305,12 @@ class Problem:
             all available history. R PatientLevelPrediction's ``priorOutcomeLookback``
             leaves out the first of those days, so its 30 is 29 here.
         incomplete_follow_up: What to do with people not observed for the whole window.
+        start_date: Optional inclusive earliest index date (ISO ``"YYYY-MM-DD"`` or
+            `datetime.date`). Entries with an earlier index date are removed before
+            ``first_entry_only`` is applied.
+        end_date: Optional inclusive latest index date (ISO ``"YYYY-MM-DD"`` or
+            `datetime.date`). Entries with a later index date are removed before
+            ``first_entry_only`` is applied.
         name: A label for reports.
 
     Raises:
@@ -323,6 +333,8 @@ class Problem:
     prior_outcome: PriorOutcomeRule = "exclude"
     prior_outcome_lookback: int | None = None
     incomplete_follow_up: FollowUpRule = "keep"
+    start_date: str | _dt.date | None = field(default=None, metadata={"omit_if_default": True})
+    end_date: str | _dt.date | None = field(default=None, metadata={"omit_if_default": True})
     name: str | None = None
 
     def __post_init__(self) -> None:
@@ -364,6 +376,19 @@ class Problem:
         _check_choice(
             "Problem", "incomplete_follow_up", self.incomplete_follow_up, _FOLLOW_UP_RULES
         )
+        start = _check_optional_date("Problem", "start_date", self.start_date)
+        end = _check_optional_date("Problem", "end_date", self.end_date)
+        if start is not None and end is not None and end < start:
+            raise SpecError(
+                message(
+                    f"Problem.end_date ({end}) is before Problem.start_date ({start}).",
+                    "The study period must contain at least one calendar day.",
+                    "Swap start_date and end_date, or widen the window.",
+                    {"start_date": start, "end_date": end},
+                )
+            )
+        object.__setattr__(self, "start_date", start)
+        object.__setattr__(self, "end_date", end)
         _check_optional_text("Problem", "name", self.name)
 
     def to_json(self) -> str:
