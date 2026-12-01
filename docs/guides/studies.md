@@ -45,7 +45,10 @@ with pg.eunomia() as cdm:
 ```
 
 `study.save(...)` writes only `study.json` (and `models/` when validating existing models) — no
-connection details and no patient-level data.
+connection details and no patient-level data. You can also benchmark existing models or published
+scores inside the same `Study.grid(...)` call by passing `validations=[pg.ModelValidation(...)]`
+(grid-level evaluation options such as `subgroups` and `bootstrap_samples` are forwarded to
+attached validations automatically).
 
 ### Run at a site (`site.toml` + CLI)
 

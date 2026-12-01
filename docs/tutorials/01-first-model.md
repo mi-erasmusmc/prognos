@@ -112,6 +112,7 @@ time-at-risk; `first_entry_only` removes entries without removing people, showin
 |---|---|---|
 | `target_cohort` | Nothing: starting entries of the target cohort | `target` |
 | `in_observation` | Entries whose index date falls outside an observation period | always applied |
+| `study_period` *(optional)* | Entries outside the configured calendar accrual window | `start_date`, `end_date` |
 | `first_entry_only` | Repeat entries of the same person | `first_entry_only` |
 | `min_prior_observation` | Entries with too little prior observation before index | `min_prior_observation` |
 | `prior_outcome` | Entries with the outcome before the index date | `prior_outcome`, `prior_outcome_lookback` |
@@ -147,7 +148,8 @@ test.plot("roc")
 person with the outcome gets a higher predicted risk than one without it (`0.5` is chance, `1.0` is
 perfect). Every metric includes a 95% confidence interval from person-level bootstrapping (wide
 intervals indicate few outcomes). `auprc` is average precision; compare it against the outcome
-prevalence. Metrics are also computed by sex and ten-year age band.
+prevalence. Metrics are also computed by sex and ten-year age band by default (pass
+`subgroups=("sex", "age_group", "index_year")` to audit calendar-year drift as well).
 
 ## Reading calibration
 

@@ -37,6 +37,10 @@ performance.
   sampled by `person_id`, never touching the scored CV fold or test set.
 - Nested CV (`Partition.nested_cv`, `Study.nested_cv`) and learning-curve subsamples
   (`Partition.learning_curve`) maintain the same person-level grouping and outcome stratification.
+- **Temporal splitting (`Split(method="temporal", ...)`)** assigns people with later index dates
+  to the test set (either by `test_fraction` or at a fixed calendar cutoff `split_date="YYYY-MM-DD"`).
+  By default, `gap_days` equals `time_at_risk.end`, marking pre-cutoff training entries whose
+  time-at-risk reaches into the test period as `"unused"` to prevent temporal outcome leakage.
 
 ## Index-day covariates and temporal leakage
 
