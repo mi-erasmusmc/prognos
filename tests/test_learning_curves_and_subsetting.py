@@ -302,6 +302,7 @@ def test_study_learning_curve_compact_save_load_identity_and_check(tmp_path: Pat
         assert len([i for i in ids if i.startswith("specification.")]) == 1
 
 
+@pytest.mark.cyclops
 def test_study_learning_curve_runs_end_to_end_sharing_fixed_test() -> None:
     """Running a Study.learning_curve shares fixed test set & PreparedSplit across comparators."""
     with pg.eunomia() as cdm:

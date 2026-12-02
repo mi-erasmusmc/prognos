@@ -232,6 +232,7 @@ class _DummySurvivalEstimator(Estimator):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cyclops
 def test_workflow_parity_develop_validate_recalibrate(tmp_path: Path) -> None:
     data = _synthetic_binary_data(n=180, seed=1)
     dev = pg.develop(
@@ -306,6 +307,7 @@ def test_diagnostics_accessors_and_arrow_c_stream() -> None:
     assert arrow_diag.equals(diag.to_arrow())
 
 
+@pytest.mark.cyclops
 def test_accessors_arrow_pycapsule_and_lazy_caching() -> None:
     data = _synthetic_binary_data(n=100, seed=3)
     assert len(data) == 100
@@ -385,6 +387,7 @@ def test_study_grid_expansion_and_survival_compare_default() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cyclops
 def test_persistence_paths_atomic_kind_guard_and_corrupt_cache(tmp_path: Path) -> None:
     data = _synthetic_binary_data(n=80, seed=6)
 
@@ -428,6 +431,7 @@ def test_persistence_paths_atomic_kind_guard_and_corrupt_cache(tmp_path: Path) -
         sres.export(tmp_path / "out.zip", min_cell_count=2)
 
 
+@pytest.mark.cyclops
 def test_problem_cohort_partition_and_predict_defensive_checks() -> None:
     # prior_outcome="keep" with prior_outcome_lookback=<int> refused
     with pytest.raises(SpecError, match="prior_outcome_lookback"):

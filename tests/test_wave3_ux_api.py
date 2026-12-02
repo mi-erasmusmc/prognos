@@ -120,6 +120,7 @@ def test_cohort_repr_summarizes_circe_json_and_preserves_plain_repr() -> None:
     assert len(r) < 160
 
 
+@pytest.mark.cyclops
 def test_core_artifacts_have_clean_count_free_repr() -> None:
     data = _synthetic_data(120, n_outcomes=30)
     with warnings.catch_warnings():
@@ -151,6 +152,7 @@ def test_core_artifacts_have_clean_count_free_repr() -> None:
 # --- P1-8: Complete __str__, structured _repr_html_, and summary fixes -----------------------
 
 
+@pytest.mark.cyclops
 def test_all_artifacts_render_clean_str_and_html(eunomia_file: Path) -> None:
     data = _synthetic_data(120, n_outcomes=30)
     partition = pg.split(data, pg.Split(test_fraction=0.25, folds=2), seed=0)
@@ -216,6 +218,7 @@ def test_all_artifacts_render_clean_str_and_html(eunomia_file: Path) -> None:
     assert "<table>" in recal_html and "<pre>" not in recal_html
 
 
+@pytest.mark.cyclops
 def test_metric_value_str_and_evaluation_ci_column_and_alignment() -> None:
     mv_ci = MetricValue(metric="auroc", value=0.7824, lower=0.7412, upper=0.8234)
     assert str(mv_ci) == "auroc: 0.782 (0.741 to 0.823)"
@@ -290,6 +293,7 @@ def test_diagnostics_title_distinguishes_study_check_from_design_diagnostics(
     assert str(design).startswith("Design diagnostics:")
 
 
+@pytest.mark.cyclops
 def test_study_result_omits_empty_table_and_uses_dynamic_ci_header() -> None:
     # All failed: no empty <table> in _repr_html_().
     from prognos._analysis.study import _Failure
@@ -610,6 +614,7 @@ def test_sqlopt_summary_logged_at_debug_not_info(caplog: pytest.LogCaptureFixtur
     assert any("sqlopt (" in m for m in debug_msgs)
 
 
+@pytest.mark.cyclops
 def test_develop_validate_recalibrate_evaluate_and_run_emit_info_logs(
     caplog: pytest.LogCaptureFixture, cdm: pg.CdmDatabase
 ) -> None:
@@ -656,6 +661,7 @@ def test_develop_validate_recalibrate_evaluate_and_run_emit_info_logs(
     assert any("Running study warn_study" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.cyclops
 def test_recalibrate_warning_stacklevel_points_to_caller() -> None:
     data = _synthetic_data(120, n_outcomes=25)
     with warnings.catch_warnings():

@@ -630,24 +630,13 @@ def _candidate_covariates(
     pop_row_ids: NDArray[np.int64] | None = None,
 ) -> int:
     """Count the candidate covariates: all of them, or those left after rare removal."""
+    del pop_row_ids
     reference = data.covariate_data.reference
     if train is None:
         return int(reference.num_rows)
-    ids = np.asarray(reference.column("covariate_id").to_numpy(zero_copy_only=False), np.int64)
-    if ids.size == 0 or train.size == 0:
+    if reference.num_rows == 0 or train.size == 0:
         return 0
-    long = data.covariate_data.to_arrow()
-    rows = np.asarray(long.column("row_id").to_numpy(zero_copy_only=False), np.int64)
-    covariate = np.asarray(long.column("covariate_id").to_numpy(zero_copy_only=False), np.int64)
-    values = _filled(long.column("value"), 0.0).astype(np.float64)
-    keep = np.isin(rows, train) & (values != 0)
-    if not bool(np.any(keep)):
-        return 0
-    kept_rows = rows[keep]
-    row_pos = _row_positions(pop_row_ids, kept_rows) if pop_row_ids is not None else kept_rows
-    column = np.searchsorted(ids, covariate[keep])
-    pairs = np.unique(row_pos * ids.size + column)
-    counts = np.bincount(pairs % ids.size, minlength=ids.size)
+    counts = data.covariate_data._present_counts(row_ids=train)
     min_fraction = float(RemoveRareCovariates().min_fraction)
     return int(np.sum(counts >= min_fraction * train.size))
 

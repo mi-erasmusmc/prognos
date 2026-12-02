@@ -35,7 +35,8 @@ if TYPE_CHECKING:
 
 __all__ = ["csr_from_parquet", "csr_from_table"]
 
-_MAX_NNZ = int(np.iinfo(np.int64).max)
+_INT64_MAX = int(np.iinfo(np.int64).max)
+_MAX_NNZ = _INT64_MAX
 """The most non-zeros one matrix can hold (SciPy indexes them with int64 at most)."""
 
 _INT32_MAX = int(np.iinfo(np.int32).max)
@@ -238,6 +239,21 @@ def _try_native_csr_from_parquet(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    row_arr, _, _, _ = _validate_ids(row_ids, "row ids")
+    col_arr, _, _, _ = _validate_ids(covariate_ids, "covariate ids")
+    is_binary = _validate_binary(binary, int(col_arr.size))
+    n_rows, n_cols = int(row_arr.size), int(col_arr.size)
+    out_dtype = np.float32 if dtype == "float32" else np.float64
+    as_f32 = dtype == "float32"
+
+    if _MAX_NNZ >= _INT64_MAX:
+        fast = native.parquet_build_csr(
+            source, row_arr, col_arr, is_binary, all_cols_known, as_float32=as_f32
+        )
+        if fast is not None:
+            indptr, indices, data = fast
+            return canonical_csr(indptr, indices, data, (n_rows, n_cols))
+
     with pq.ParquetFile(source) as pf:
         schema = pf.schema_arrow
         _require_columns(schema.names, source)
@@ -253,13 +269,6 @@ def _try_native_csr_from_parquet(
         num_rows = pf.metadata.num_rows
         if num_rows > _MAX_NNZ:
             return None
-
-        row_arr, _, _, _ = _validate_ids(row_ids, "row ids")
-        col_arr, _, _, _ = _validate_ids(covariate_ids, "covariate ids")
-        is_binary = _validate_binary(binary, int(col_arr.size))
-        n_rows, n_cols = int(row_arr.size), int(col_arr.size)
-        out_dtype = np.float32 if dtype == "float32" else np.float64
-        as_f32 = dtype == "float32"
         if n_rows == 0 or n_cols == 0 or num_rows == 0:
             return canonical_csr(
                 np.zeros(n_rows + 1, dtype=np.int32),
@@ -272,7 +281,7 @@ def _try_native_csr_from_parquet(
             row_arr, col_arr, is_binary, all_cols_known, as_float32=as_f32
         )
         pass1_cols = ["row_id"] if all_cols_known else ["row_id", "covariate_id"]
-        for batch in pf.iter_batches(batch_size=batch_rows, columns=pass1_cols):
+        for batch in pf.iter_batches(batch_size=batch_rows, columns=pass1_cols, use_threads=True):
             r_col = batch.column(0)
             if r_col.null_count:
                 return None
@@ -308,7 +317,7 @@ def _try_native_csr_from_parquet(
             )
 
         pass2_cols = ["row_id", "covariate_id", "value"]
-        for batch in pf.iter_batches(batch_size=batch_rows, columns=pass2_cols):
+        for batch in pf.iter_batches(batch_size=batch_rows, columns=pass2_cols, use_threads=True):
             r_col = batch.column(0)
             c_col = batch.column(1)
             v_col = batch.column(2)
@@ -389,7 +398,9 @@ def csr_from_parquet(
         if with_values:
             columns.append("value")
         with pq.ParquetFile(source) as file:
-            for batch in file.iter_batches(batch_size=batch_rows, columns=columns):
+            for batch in file.iter_batches(
+                batch_size=batch_rows, columns=columns, use_threads=True
+            ):
                 yield _arrays(batch, with_cols, with_values)
 
     return _build(

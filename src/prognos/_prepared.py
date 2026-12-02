@@ -38,6 +38,7 @@ from prognos._backends.steps import (
     FittedScaling,
 )
 from prognos._data import PredictionData
+from prognos._engine.native import csr_matvec
 from prognos._errors import DataError, SpecError, expect, expect_count, message
 from prognos._fitting import (
     Candidate,
@@ -386,14 +387,12 @@ def _fold_linear_predictor_raw(
             return None
 
     X_raw = raw_features.to_csr()
-    eta = np.asarray(b_eff + X_raw @ w_eff, dtype=np.float64)
-    if has_offset and X_raw.nnz > 0:
-        nz_off = present_offset[X_raw.indices]
-        hit = nz_off != 0.0
-        if bool(np.any(hit)):
-            row_idx = np.repeat(np.arange(n_rows, dtype=np.int64), np.diff(X_raw.indptr))
-            np.add.at(eta, row_idx[hit], nz_off[hit])
-    return eta
+    return csr_matvec(
+        X_raw,
+        w_eff,
+        intercept=b_eff,
+        present_offset=present_offset if has_offset else None,
+    )
 
 
 class PreparedTestSet:

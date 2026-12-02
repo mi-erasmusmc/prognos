@@ -624,7 +624,7 @@ class CovariateData:
 
         self._validate_row_ids(row_ids)
         unique_rows = np.asarray(row_ids, dtype=np.int64)
-        if np.unique(unique_rows).size != unique_rows.size:
+        if not _all_unique_int(unique_rows):
             return None
         unique_rows = self._map_row_ids(unique_rows)
         cov_ids = np.asarray(
@@ -673,6 +673,74 @@ class CovariateData:
                 if not acc.update_batch(r, c, v):
                     return None
         return acc.finish()
+
+    def _present_counts(self, *, row_ids: NDArray[np.int64]) -> NDArray[np.int64]:
+        """Return per-column present counts over ``row_ids`` without materializing long Arrow.
+
+        Matches ``RemoveRareCovariates``: a covariate with ``missing_means_zero=True`` counts
+        non-zero entries; a covariate with ``missing_means_zero=False`` counts stored entries
+        (including recorded zeros).
+        """
+        import pyarrow as pa
+
+        n_cols = int(self._reference.num_rows)
+        rows = np.asarray(row_ids, dtype=np.int64)
+        if n_cols == 0 or rows.size == 0:
+            return np.zeros(n_cols, dtype=np.int64)
+        if rows.size > 1 and not bool(np.all(rows[1:] > rows[:-1])):
+            rows = np.unique(rows)
+
+        if self._path is not None:
+            streamed = self._try_stream_present_counts(row_ids=rows)
+            if streamed is not None:
+                return streamed
+
+        unk: NDArray[np.bool_] | None = None
+        if "missing_means_zero" in self._reference.column_names:
+            zero_col = self._reference.column("missing_means_zero")
+            if zero_col.null_count:
+                zero_col = zero_col.fill_null(pa.scalar(True, type=pa.bool_()))
+            unk_arr = ~np.asarray(zero_col.to_numpy(zero_copy_only=False), dtype=np.bool_)
+            if bool(np.any(unk_arr)):
+                unk = unk_arr
+
+        native = native_module()
+        if self._csr is not None:
+            self._validate_row_ids(rows)
+            mapped = self._map_row_ids(rows)
+            if mapped.size == self._csr.shape[0] and bool(
+                np.array_equal(mapped, np.arange(mapped.size, dtype=np.int64))
+            ):
+                indices, values = self._csr.indices, self._csr.data
+            elif native is not None:
+                _, indices, values = native.take_csr_rows(
+                    self._csr.indptr, self._csr.indices, self._csr.data, mapped
+                )
+            else:
+                sub = self._csr[mapped]
+                indices, values = sub.indices, sub.data
+        else:
+            ref_ids = np.asarray(
+                self._reference.column("covariate_id").to_numpy(zero_copy_only=False),
+                dtype=np.int64,
+            )
+            sub = self._to_csr(row_ids=rows, covariate_ids=ref_ids, dtype="float64")
+            indices, values = sub.indices, sub.data
+
+        if values.size == 0:
+            return np.zeros(n_cols, dtype=np.int64)
+        if native is not None:
+            counts_native: NDArray[np.int64] = native.present_counts_csr(
+                indices, values, unk, n_cols
+            )
+            return counts_native
+        if not bool(np.any(values == 0)):
+            return np.bincount(indices, minlength=n_cols).astype(np.int64)
+        if unk is None:
+            return np.bincount(indices[values != 0], minlength=n_cols).astype(np.int64)
+        nonzero = np.bincount(indices[values != 0], minlength=n_cols)
+        stored = np.bincount(indices, minlength=n_cols)
+        return np.where(unk, stored, nonzero).astype(np.int64)
 
     def _to_events(
         self,
@@ -1880,9 +1948,7 @@ def _checked_population(table: pa.Table, *, allow_sparse: bool = False) -> pa.Ta
             )
     row_id = np.asarray(population.column("row_id").to_numpy(zero_copy_only=False), dtype=np.int64)
     if allow_sparse:
-        if row_id.size and (
-            int(np.min(row_id)) < 0 or len(np.unique(row_id)) != population.num_rows
-        ):
+        if row_id.size and (int(np.min(row_id)) < 0 or not _all_unique_int(row_id)):
             raise DataError(
                 message(
                     "The population row_id values are invalid.",
@@ -2153,7 +2219,7 @@ def _covariate_data_from_csr(
                 )
             )
         cov_ids = cov_arr.astype(np.int64, copy=False)
-        if np.unique(cov_ids).size != n_cols:
+        if not _all_unique_int(cov_ids):
             raise DataError(
                 message(
                     "covariate_ids contains duplicates.",
@@ -2216,7 +2282,7 @@ def _slice_csr_covariates(
     """Slice rows and align columns on an in-memory canonical CSR matrix."""
     from prognos._engine.native import canonical_csr
 
-    if np.unique(row_ids).size != row_ids.size:
+    if not _all_unique_int(row_ids):
         raise DataError(
             message(
                 "The row ids contain duplicates.",
@@ -2225,7 +2291,7 @@ def _slice_csr_covariates(
                 int(row_ids.size - np.unique(row_ids).size),
             )
         )
-    if np.unique(covariate_ids).size != covariate_ids.size:
+    if not _all_unique_int(covariate_ids):
         raise DataError(
             message(
                 "The covariate ids contain duplicates.",
@@ -2469,6 +2535,15 @@ def _covariate_summary(data: PredictionData) -> pa.Table:
     return pa.table(columns)
 
 
+def _all_unique_int(arr: NDArray[Any]) -> bool:
+    """Return True when every integer entry in a 1D array is unique (O(n) fast path if sorted)."""
+    if arr.size <= 1:
+        return True
+    if bool(np.all(arr[1:] > arr[:-1])):
+        return True
+    return int(np.unique(arr).size) == int(arr.size)
+
+
 def _try_stream_covariate_summary(
     covariate_data: CovariateData,
     *,
@@ -2493,10 +2568,7 @@ def _try_stream_covariate_summary(
     import pyarrow as pa
 
     covariate_data._validate_row_ids(pop_rows)
-    if (
-        np.unique(pop_rows).size != pop_rows.size
-        or np.unique(covariate_ids).size != covariate_ids.size
-    ):
+    if not _all_unique_int(pop_rows) or not _all_unique_int(covariate_ids):
         return None
     row_arr = np.ascontiguousarray(covariate_data._map_row_ids(pop_rows), dtype=np.int64)
     out_arr = np.ascontiguousarray(outcome, dtype=np.bool_)

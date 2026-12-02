@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from prognos._engine.native import native_module
+from prognos._engine.native import csr_matvec, csr_rmatvec, native_module
 from prognos._engine.parquet import read_parquet, write_parquet
 from prognos._errors import DataError, MissingDependencyError, check_format, message
 from prognos.extend import Features, FittedEstimator, FittedStep, LinearWeights, TrainingData
@@ -331,7 +331,7 @@ def null_model_variance(
     if matrix.shape[1] == 0 or matrix.nnz == 0 or not outcome.any():
         return None
     residuals = _null_model_residual(outcome, model=model, days_at_risk=days_at_risk)
-    gradient = np.asarray(matrix.T @ residuals, dtype=np.float64)
+    gradient = csr_rmatvec(matrix, residuals)
     if gradient.size == 0:
         return None
     max_g2 = float(np.max(gradient * gradient))
@@ -861,7 +861,7 @@ def compute_multifold_parquet_stats(
         is_binary,
         absence_is_unknown,
         fold_residuals=fold_residuals,
-        max_threads=max(1, min(int(max_threads), 16)),
+        max_threads=max(1, min(int(max_threads), 48)),
     )
     if splits is None:
         return None
@@ -984,7 +984,7 @@ def preload_cyclops_from_parquet(
             is_binary,
             absence_is_unknown,
             fold_residuals=None if residual is None else [residual],
-            max_threads=max(1, min(int(max_threads), 16)),
+            max_threads=max(1, min(int(max_threads), 48)),
         )
         if fast_splits is not None:
             finished_stats = fast_splits[0]
@@ -1137,7 +1137,7 @@ def preload_cyclops_from_parquet(
             band_starts,
             inv_order=inv_order,
             spill_dir=spill_dir,
-            max_threads=max(1, min(int(max_threads), 8)),
+            max_threads=max(1, min(int(max_threads), 32)),
         )
         if streamer is not None:
             if prof:
@@ -1405,7 +1405,7 @@ def stream_linear_predictor_from_parquet(
         kept_binary,
         kept_scale,
         kept_weights,
-        max_threads=max(1, min(int(max_threads), 16)),
+        max_threads=max(1, min(int(max_threads), 48)),
     )
     if eta is None:
         with pq.ParquetFile(source) as pf:
@@ -1843,8 +1843,7 @@ class LogisticFitted(FittedEstimator):
                     )
                 )
             weights[order[position]] = self._coefficients
-        linear: NDArray[np.float64] = self._intercept + features.to_csr() @ weights
-        return linear
+        return csr_matvec(features.to_csr(), weights, intercept=self._intercept)
 
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
@@ -2004,7 +2003,7 @@ def fit_cox(estimator: CoxRegression, training: TrainingData) -> CoxFitted:
                     float(variance),
                 )
             )
-        linear = np.asarray(matrix @ fitted.coefficients, dtype=np.float64)
+        linear = csr_matvec(matrix, fitted.coefficients)
     ids = np.asarray(features.reference.column("covariate_id").to_numpy(), dtype=np.int64)
     return CoxFitted(
         covariate_ids=ids,

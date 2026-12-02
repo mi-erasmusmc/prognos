@@ -288,6 +288,27 @@ def partition_concept_base(
     flag_chunks_by_window: Sequence[Sequence[NDArray[Any]]],
     n_buckets: int,
 ) -> list[tuple[NDArray[np.int32], NDArray[np.int64], NDArray[np.uint64]]]: ...
+
+class ConceptExpander:
+    def __init__(
+        self,
+        desc_keys: NDArray[np.int64],
+        edge_offsets: NDArray[np.int64],
+        edge_ancestors: NDArray[np.int64],
+        excluded: NDArray[np.int64] | None = None,
+    ) -> None: ...
+    def expand_bucket(
+        self,
+        rows: NDArray[Any],
+        concepts: NDArray[Any],
+        masks: NDArray[np.uint64],
+        n_flags: int = 0,
+        has_enclosing: bool = True,
+    ) -> tuple[
+        list[tuple[NDArray[np.int32], NDArray[np.int64]]],
+        list[NDArray[np.int64]],
+    ]: ...
+
 def expand_concept_bucket(
     rows: NDArray[Any],
     concepts: NDArray[Any],
@@ -324,7 +345,7 @@ def binary_metrics_weighted(
     start_slope_b: float,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def smoothed_calibration_weighted(
-    counts: NDArray[Any],
+    counts: NDArray[Any] | None,
     weights: NDArray[Any] | None,
     person: NDArray[Any],
     order: NDArray[Any] | None,
@@ -444,3 +465,165 @@ def survival_bootstrap_batch(
     groups: Sequence[tuple[Any, ...]],
     curve_grid: NDArray[Any],
 ) -> tuple[list[NDArray[np.float64]], NDArray[np.float64]]: ...
+def binary_bootstrap_pcg64(
+    states_hi: NDArray[np.uint64],
+    states_lo: NDArray[np.uint64],
+    incs_hi: NDArray[np.uint64],
+    incs_lo: NDArray[np.uint64],
+    n_persons: int,
+    groups: Sequence[tuple[Any, ...]],
+    smooth: tuple[Any, ...] | None,
+    curve_grid: NDArray[Any],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def survival_bootstrap_pcg64(
+    states_hi: NDArray[np.uint64],
+    states_lo: NDArray[np.uint64],
+    incs_hi: NDArray[np.uint64],
+    incs_lo: NDArray[np.uint64],
+    n_persons: int,
+    groups: Sequence[tuple[Any, ...]],
+    curve_grid: NDArray[Any],
+) -> tuple[list[NDArray[np.float64]], NDArray[np.float64]]: ...
+def build_concordance_native(
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    risk: NDArray[np.float64],
+    last: int,
+) -> tuple[
+    NDArray[np.int32],
+    NDArray[np.int64],
+    NDArray[np.int32],
+    int,
+    list[tuple[Any, ...]],
+    int,
+]: ...
+def parquet_build_csr(
+    path: str,
+    row_ids: NDArray[np.int64],
+    covariate_ids: NDArray[np.int64],
+    is_binary: NDArray[np.bool_],
+    all_cols_known: bool,
+    as_float32: bool = False,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None: ...
+def remove_redundant_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    is_binary: NDArray[np.bool_],
+    missing_means_zero: NDArray[np.bool_],
+) -> tuple[NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]: ...
+def robust_scale_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    is_binary: NDArray[np.bool_],
+    missing_means_zero: NDArray[np.bool_],
+    skip_binary: bool,
+) -> tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]: ...
+def impute_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    missing_means_zero: NDArray[np.bool_],
+    strategy: str,
+) -> tuple[NDArray[np.int64], NDArray[np.float64]]: ...
+def simd_tier() -> str: ...
+def csr_matvec_f64(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    x: NDArray[np.float64],
+    intercept: float = 0.0,
+    present_offset: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]: ...
+def csr_rmatvec_f64(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    r: NDArray[np.float64],
+    n_cols: int,
+) -> NDArray[np.float64]: ...
+def argsort_f64_stable(values: NDArray[np.float64]) -> NDArray[Any]: ...
+def build_survival_grid_brier(
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    event_idx: NDArray[np.int64],
+    event_day: NDArray[np.int64],
+    grid: Sequence[int],
+    grid_risks: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+def build_binary_step0_cache(
+    x_g: NDArray[np.float64],
+    intercept: float,
+    slope_a: float,
+    slope_b: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def binary_point_metrics(
+    risk: NDArray[np.float64],
+    y: NDArray[np.float64],
+    x_g: NDArray[np.float64],
+    starts: NDArray[Any],
+    logloss: NDArray[np.float64],
+    has_ties: bool,
+    extreme: int,
+) -> tuple[NDArray[np.float64], NDArray[np.uint8], float, float, float]: ...
+def build_cloglog_rows_native(
+    case_x: NDArray[np.float64],
+    control_x: NDArray[np.float64],
+    a_i: float,
+    a_s: float,
+    b_s: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
+def survival_point_metrics(
+    person: NDArray[Any],
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    event_idx: NDArray[np.int64],
+    event_day: NDArray[np.int64],
+    size: int,
+    horizons: Sequence[int],
+    last_risk: NDArray[np.float64],
+    conc_key: NDArray[Any],
+    conc_events: NDArray[np.int64],
+    conc_event_key: NDArray[Any],
+    conc_n_keys: int,
+    conc_levels: Sequence[tuple[Any, ...]],
+    max_later: int,
+    grid: Sequence[int],
+    grid_case: NDArray[np.float64],
+    grid_control: NDArray[np.float64],
+    h_scalars: Sequence[tuple[int, bool, int, float, float, float]],
+    h_arrays: Sequence[tuple[tuple[Any, ...], tuple[Any, ...]]],
+    h_smooth: Sequence[tuple[Any, ...]] | None,
+    smoothed: bool,
+    curve_grid: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.uint8],
+    int,
+    NDArray[np.float64],
+    list[tuple[bool, float, float, float]],
+]: ...
+def survival_decile_calibration(
+    risk: NDArray[np.float64],
+    day: NDArray[np.int64],
+    event: NDArray[np.bool_],
+    horizon: int,
+    cuts: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.int64],
+]: ...

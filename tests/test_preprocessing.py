@@ -395,6 +395,7 @@ def test_filter_columns_chunked_scaling_and_impute_fast_paths(
     assert imp.state() == {"method": "median", "covariate_ids": [], "values": [], "indicators": []}
 
 
+@pytest.mark.cyclops
 def test_robust_normalisation_with_impute_and_model_save_load(tmp_path: Path) -> None:
     import prognos as pg
 
@@ -450,3 +451,155 @@ def test_robust_normalisation_with_impute_and_model_save_load(tmp_path: Path) ->
     assert tx[0, 1] == 0.0 and tx[2, 1] > 0.0  # sparse_cnt=0 stays 0; sparse_cnt=3 > 0
     assert tx[0, 2] == pytest.approx(0.0, abs=1e-12)  # imputed median lab -> centered 0
     assert tx[0, 3] == 1.0 and tx[2, 3] == 0.0  # missingness indicator untouched (binary)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_native_vs_python_parity_for_redundant_robust_and_impute(
+    monkeypatch: pytest.MonkeyPatch, dtype: type[np.floating]
+) -> None:
+    import prognos._backends.steps as steps_mod
+    from prognos._db.covariates import reference_schema
+
+    rng = np.random.default_rng(123)
+    n_rows, n_cols = 80, 12
+    # Cols:
+    # 0: constant 1 (all rows)
+    # 1, 2: mutually exclusive binary analysis "sex" (every row has exactly one)
+    # 3, 4: mutually exclusive binary analysis "age_grp" (tie -> smaller id dropped)
+    # 5: sparse binary (not mutually exclusive)
+    # 6: continuous missing_means_zero=True with median != 0 (triggers zero-fill)
+    # 7: continuous missing_means_zero=True with median == 0 (stays sparse)
+    # 8, 9: measurements missing_means_zero=False with explicit stored 0.0 and absent rows
+    # 10: measurement recorded as 0.0 in every row (constant -> dropped by remove_redundant)
+    # 11: column containing a NaN in every row (NOT constant!)
+    rows_l: list[int] = []
+    cols_l: list[int] = []
+    vals_l: list[float] = []
+    for r in range(n_rows):
+        rows_l.append(r)
+        cols_l.append(0)
+        vals_l.append(1.0)
+        rows_l.append(r)
+        cols_l.append(1 if r < 50 else 2)
+        vals_l.append(1.0)
+        rows_l.append(r)
+        cols_l.append(3 if r < 40 else 4)
+        vals_l.append(1.0)
+        if r % 3 == 0:
+            rows_l.append(r)
+            cols_l.append(5)
+            vals_l.append(1.0)
+        if r % 5 != 0:
+            rows_l.append(r)
+            cols_l.append(6)
+            vals_l.append(float(20 + (r % 17)))
+        if r % 4 == 0:
+            rows_l.append(r)
+            cols_l.append(7)
+            vals_l.append(float(1 + (r % 5)))
+        if r % 3 != 0:
+            rows_l.append(r)
+            cols_l.append(8)
+            vals_l.append(0.0 if r % 6 == 1 else float(rng.normal(10.0, 2.0)))
+        if r % 2 == 0:
+            rows_l.append(r)
+            cols_l.append(9)
+            vals_l.append(float(rng.normal(50.0, 5.0)))
+        rows_l.append(r)
+        cols_l.append(10)
+        vals_l.append(0.0)
+        rows_l.append(r)
+        cols_l.append(11)
+        vals_l.append(np.nan if r == 7 else 2.0)
+
+    from scipy.sparse import coo_matrix
+
+    mat = coo_matrix(
+        (np.array(vals_l, dtype=dtype), (rows_l, cols_l)), shape=(n_rows, n_cols)
+    ).tocsr()
+    analyses = [
+        "const",
+        "sex",
+        "sex",
+        "age_grp",
+        "age_grp",
+        "cond",
+        "score",
+        "count",
+        "lab",
+        "lab",
+        "lab",
+        "lab",
+    ]
+    is_bin = [True, True, True, True, True, True, False, False, False, False, False, False]
+    mmz = [True, True, True, True, True, True, True, True, False, False, False, False]
+    ref_rows = [
+        {
+            "covariate_id": 100 + j,
+            "name": f"f{j}",
+            "analysis": analyses[j],
+            "concept_id": j,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -365,
+            "window_end": -1,
+            "is_binary": is_bin[j],
+            "missing_means_zero": mmz[j],
+        }
+        for j in range(n_cols)
+    ]
+    feats = Features.from_csr(
+        mat, pa.Table.from_pylist(ref_rows, reference_schema()), row_ids=np.arange(n_rows)
+    )
+    orig_native = steps_mod.native_module
+
+    # 1. fit_remove_redundant parity (NaN col 11, stored-zero col 10, sex & age_grp)
+    red_native = steps_mod.fit_remove_redundant(feats)
+    monkeypatch.setattr(steps_mod, "native_module", lambda: None)
+    red_py = steps_mod.fit_remove_redundant(feats)
+    monkeypatch.setattr(steps_mod, "native_module", orig_native)
+    assert red_native.state() == red_py.state()
+    assert 111 not in red_native.state()["removed_covariate_ids"]  # NaN col is NOT constant
+    assert {100, 101, 103, 110} <= set(red_native.state()["removed_covariate_ids"])
+
+    # Drop NaN col for robust/impute parity checks
+    clean_feats = (
+        RemoveRedundantCovariates().load_fitted({"removed_covariate_ids": [111]}).transform(feats)
+    )
+
+    # 2. FittedRobustScaling.transform parity (both with zero-fill and data-only)
+    rob_fill = steps_mod.fit_normalize_robust(clean_feats)
+    rob_nofill = steps_mod.FittedRobustScaling(
+        [106, 107, 108, 109],
+        [0.0, 0.0, 10.0, 50.0],
+        [5.0, 2.0, 3.0, 4.0],
+        [True, True, False, False],
+    )
+    for step in (rob_fill, rob_nofill):
+        out_rs = step.transform(clean_feats)
+        monkeypatch.setattr(steps_mod, "native_module", lambda: None)
+        out_py = step.transform(clean_feats)
+        monkeypatch.setattr(steps_mod, "native_module", orig_native)
+        m_rs, m_py = out_rs.to_csr(), out_py.to_csr()
+        np.testing.assert_array_equal(m_rs.indptr, m_py.indptr)
+        np.testing.assert_array_equal(m_rs.indices, m_py.indices)
+        np.testing.assert_allclose(m_rs.data, m_py.data, rtol=1e-13, atol=1e-13)
+
+    # 3. FittedImputation.transform parity (including reversed indicator order and stored zeros)
+    imp = steps_mod.fit_impute(clean_feats, "median", True)
+    imp_rev = steps_mod.FittedImputation(
+        "median",
+        imp._ids.tolist(),
+        imp._values.tolist(),
+        list(reversed(imp._indicators)),
+    )
+    for step in (imp, imp_rev):
+        out_rs = step.transform(clean_feats)
+        monkeypatch.setattr(steps_mod, "native_module", lambda: None)
+        out_py = step.transform(clean_feats)
+        monkeypatch.setattr(steps_mod, "native_module", orig_native)
+        m_rs, m_py = out_rs.to_csr(), out_py.to_csr()
+        np.testing.assert_array_equal(m_rs.indptr, m_py.indptr)
+        np.testing.assert_array_equal(m_rs.indices, m_py.indices)
+        np.testing.assert_allclose(m_rs.data, m_py.data, rtol=1e-13, atol=1e-13)
+        assert out_rs.reference.equals(out_py.reference)

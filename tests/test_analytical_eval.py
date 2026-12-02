@@ -116,6 +116,7 @@ def _delong_bruteforce_se(risk: NDArray[np.float64], outcome: NDArray[np.bool_])
     return math.sqrt(s10 / m + s01 / n)
 
 
+@pytest.mark.cyclops
 def test_log_loss_definition_and_tuning(cdm: pg.CdmDatabase) -> None:
     rng = np.random.default_rng(42)
     risk = np.concatenate([[0.0, 1.0], rng.uniform(0.01, 0.99, size=198)])
@@ -378,6 +379,7 @@ def test_metrics_only_binary_and_survival_with_adr0011_suppression(tmp_path: Pat
             assert parts[1] == "", f"Expected horizon 90 metric to be suppressed: {line}"
 
 
+@pytest.mark.cyclops
 def test_analysis_spec_hash_and_persistence_round_trip(cdm: pg.CdmDatabase, tmp_path: Path) -> None:
     problem = pg.Problem(
         target=pg.Cohort(id=1),

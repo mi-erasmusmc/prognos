@@ -1840,3 +1840,1133 @@ def test_csr_stream_builder_parallel_run_length_parity(tmp_path: Path) -> None:
         assert np.array_equal(got.indptr, ref.indptr)
         assert np.array_equal(got.indices, ref.indices)
         assert np.allclose(got.data, ref.data, rtol=1e-6, atol=1e-6)
+
+
+def test_concordance_native_builder_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native parallel linear-radix _Concordance builder matches pure-Python identically."""
+    from prognos._metrics import _Concordance
+
+    rng = np.random.default_rng(2025)
+    cases = [
+        # Heavy ties in both day and risk
+        (
+            rng.integers(1, 30, size=600, dtype=np.int64),
+            rng.random(600) < 0.35,
+            np.round(rng.random(600), 1),
+            25,
+        ),
+        # Continuous risks & large day span (> 262_144 triggers sort fallback)
+        (
+            rng.integers(1, 400_000, size=400, dtype=np.int64),
+            rng.random(400) < 0.25,
+            rng.random(400),
+            300_000,
+        ),
+        # No events before horizon
+        (
+            np.full(50, 100, dtype=np.int64),
+            np.zeros(50, dtype=np.bool_),
+            rng.random(50),
+            50,
+        ),
+        # Single key
+        (
+            np.full(40, 10, dtype=np.int64),
+            np.ones(40, dtype=np.bool_),
+            rng.random(40),
+            10,
+        ),
+    ]
+    for day, event, risk, last in cases:
+        nat, py = _both(
+            monkeypatch, lambda d=day, e=event, r=risk, h=last: _Concordance(d, e, r, h)
+        )
+        assert nat._n_keys == py._n_keys
+        assert np.array_equal(nat._events, py._events)
+        w = rng.integers(0, 4, size=day.size).astype(np.float64)
+        lo_nat, la_nat = nat.sums(w)
+        lo_py, la_py = py.sums(w)
+        assert np.allclose(lo_nat, lo_py, rtol=1e-13, atol=1e-13)
+        assert np.allclose(la_nat, la_py, rtol=1e-13, atol=1e-13)
+
+
+def test_pcg64_bootstrap_and_tiled_ibs_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full-core Rust PCG64 bootstrap + fused log_loss + tiled IBS matches Python & legacy batch."""
+    import prognos as pg
+    import prognos._evaluation as eval_mod
+    from prognos._model import Predictions
+
+    rng = np.random.default_rng(77)
+    n = 400
+    # Include multi-row persons, ties, subgroups, and null subgroup values
+    person_id = rng.integers(1, 260, size=n, dtype=np.int64)
+    risk = np.clip(np.round(rng.beta(1.5, 6.0, size=n), 3), 1e-4, 1 - 1e-4)
+    outcome = (rng.random(n) < risk).astype(np.int64)
+    sex = pa.array(
+        [None if i % 25 == 0 else ("female" if i % 2 == 0 else "male") for i in range(n)],
+        type=pa.string(),
+    )
+    age = pa.array(rng.integers(25, 85, size=n).astype(np.float64), type=pa.float64())
+
+    bin_tbl = pa.table(
+        {
+            "row_id": pa.array(np.arange(1, n + 1, dtype=np.int64)),
+            "person_id": pa.array(person_id, pa.int64()),
+            "index_date": pa.array(np.full(n, 18000, dtype=np.int32), type=pa.date32()),
+            "outcome": pa.array(outcome, pa.int64()),
+            "days_at_risk": pa.array(np.full(n, 365, dtype=np.int64)),
+            "risk": pa.array(risk, pa.float64()),
+            "age": age,
+            "sex": sex,
+        }
+    )
+    bin_preds = Predictions._create(bin_tbl, outcome_type="binary", horizons=(365,), label="test")
+
+    horizons = (180, 365)
+    grid = (60, 120, 180, 240, 300, 365)
+    lam = rng.gamma(1.5, 0.001, size=n)
+    t_ev = rng.exponential(1.0 / lam)
+    t_cn = rng.uniform(50, 500, size=n)
+    day = np.maximum(1, np.floor(np.minimum(t_ev, t_cn))).astype(np.int64)
+    ev = (t_ev <= t_cn).astype(np.int64)
+    surv_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(1, n + 1, dtype=np.int64)),
+        "person_id": pa.array(person_id, pa.int64()),
+        "index_date": pa.array(np.full(n, 18000, dtype=np.int32), type=pa.date32()),
+        "outcome": pa.array(ev, pa.int64()),
+        "days_at_risk": pa.array(day, pa.int64()),
+        "age": age,
+        "sex": sex,
+    }
+    for h in horizons:
+        surv_cols[f"risk_{h}"] = pa.array(
+            np.clip(1.0 - np.exp(-lam * h), 1e-4, 1 - 1e-4), pa.float64()
+        )
+    for g in grid:
+        surv_cols[f"risk_grid_{g}"] = pa.array(
+            np.clip(1.0 - np.exp(-lam * g), 1e-4, 1 - 1e-4), pa.float64()
+        )
+    surv_preds = Predictions._create(
+        pa.table(surv_cols), outcome_type="survival", label="test", horizons=horizons, grid=grid
+    )
+
+    def assert_eval_close(a: pg.Evaluation, b: pg.Evaluation) -> None:
+        assert len(a._values) == len(b._values)
+        for va, vb in zip(a._values, b._values, strict=True):
+            assert (va.metric, va.horizon, va.subgroup) == (vb.metric, vb.horizon, vb.subgroup)
+            for field in ("value", "lower", "upper"):
+                xa, xb = getattr(va, field), getattr(vb, field)
+                if xa is None or xb is None:
+                    assert xa is xb
+                else:
+                    assert abs(xa - xb) < 1e-10, f"{va.metric} {field}: {xa} vs {xb}"
+
+    for preds in (bin_preds, surv_preds):
+        for detail in ("full", "metrics_only"):
+            ev_pcg = pg.evaluate(
+                preds,
+                bootstrap_samples=35,
+                subgroups=("sex", "age_group"),
+                detail=detail,
+                seed=19,
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(eval_mod, "_pcg64_states", lambda _streams: None)
+                ev_legacy = pg.evaluate(
+                    preds,
+                    bootstrap_samples=35,
+                    subgroups=("sex", "age_group"),
+                    detail=detail,
+                    seed=19,
+                )
+            assert_eval_close(ev_pcg, ev_legacy)
+            ev_nat, ev_py = _both(
+                monkeypatch,
+                lambda p=preds, d=detail: pg.evaluate(
+                    p, bootstrap_samples=35, subgroups=("sex", "age_group"), detail=d, seed=19
+                ),
+            )
+            assert_eval_close(ev_nat, ev_py)
+            for tier_env in ("avx2", "scalar"):
+                with monkeypatch.context() as mp:
+                    mp.setenv("PROGNOS_SIMD", tier_env)
+                    ev_tier = pg.evaluate(
+                        preds,
+                        bootstrap_samples=35,
+                        subgroups=("sex", "age_group"),
+                        detail=detail,
+                        seed=19,
+                    )
+                assert_eval_close(ev_tier, ev_py)
+
+
+def test_parallel_csr_table_stream_and_parquet_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Parallel histogram/atomic Pass 1, 64-bucket unsorted scatter, zero-malloc canonicalize,
+    and zero-PyArrow parquet_build_csr match pure Python bit-for-bit across all regimes."""
+    rng = np.random.default_rng(2026)
+
+    # 1) Unsorted COO > PARALLEL_THRESHOLD (150k recs) with duplicates (binary + continuous),
+    # explicit zeros, dropped rows/cols, and realistic 64-bit OMOP covariate IDs -> exercises
+    # local u32 histogram, 64-bucket parallel scatter, and parallel compaction canonicalize.
+    n_rows = 3_000
+    n_cols = 400
+    n_rec = 150_000
+    row_ids = (np.arange(n_rows, dtype=np.int64) * 3 + 10)[rng.permutation(n_rows)]
+    cov_ids = rng.choice(50_000, size=n_cols, replace=False).astype(np.int64) * 1000 + 210
+    binary = rng.random(n_cols) < 0.5
+
+    r_idx = rng.integers(0, n_rows + 50, size=n_rec)
+    raw_r = np.where(r_idx < n_rows, row_ids[np.minimum(r_idx, n_rows - 1)], -999_999).astype(
+        np.int64
+    )
+    c_idx = rng.integers(0, n_cols + 20, size=n_rec)
+    raw_c = np.where(c_idx < n_cols, cov_ids[np.minimum(c_idx, n_cols - 1)], -888_888).astype(
+        np.int64
+    )
+    raw_v = rng.choice(np.array([0.0, 0.0, 1.0, 2.5, -1.25], dtype=np.float32), size=n_rec)
+
+    chunk_sz = 30_000
+    tbl_unsorted = pa.table(
+        {
+            "row_id": pa.chunked_array(
+                [pa.array(raw_r[i : i + chunk_sz], pa.int64()) for i in range(0, n_rec, chunk_sz)]
+            ),
+            "covariate_id": pa.chunked_array(
+                [pa.array(raw_c[i : i + chunk_sz], pa.int64()) for i in range(0, n_rec, chunk_sz)]
+            ),
+            "value": pa.chunked_array(
+                [pa.array(raw_v[i : i + chunk_sz], pa.float32()) for i in range(0, n_rec, chunk_sz)]
+            ),
+        }
+    )
+    pq_unsorted = tmp_path / "unsorted.parquet"
+    pq.write_table(tbl_unsorted, pq_unsorted, row_group_size=25_000)
+
+    # Row-monotone (with unsorted cols and duplicates)
+    order_r = np.argsort(
+        np.where(r_idx < n_rows, r_idx, n_rows),
+        kind="stable",
+    )
+    tbl_rowmono = pa.table(
+        {
+            "row_id": pa.array(raw_r[order_r], pa.int64()),
+            "covariate_id": pa.array(raw_c[order_r], pa.int64()),
+            "value": pa.array(raw_v[order_r], pa.float32()),
+        }
+    )
+    pq_rowmono = tmp_path / "rowmono.parquet"
+    pq.write_table(tbl_rowmono, pq_rowmono, row_group_size=25_000)
+
+    for dtype in ("float32", "float64"):
+        for tbl, pq_path in ((tbl_unsorted, pq_unsorted), (tbl_rowmono, pq_rowmono)):
+            nat_t, py_t = _both(
+                monkeypatch,
+                lambda t=tbl, dt=dtype: csr_from_table(
+                    t,
+                    row_ids=row_ids,
+                    covariate_ids=cov_ids,
+                    binary=binary,
+                    all_cols_known=False,
+                    dtype=dt,
+                ),
+            )
+            _assert_csr_equal(nat_t, py_t)
+            assert nat_t.dtype == np.dtype(dtype)
+
+            # Fast zero-PyArrow parquet_build_csr path
+            nat_p, py_p = _both(
+                monkeypatch,
+                lambda p=pq_path, dt=dtype: csr_from_parquet(
+                    p,
+                    row_ids=row_ids,
+                    covariate_ids=cov_ids,
+                    binary=binary,
+                    batch_rows=35_000,
+                    all_cols_known=False,
+                    dtype=dt,
+                ),
+            )
+            _assert_csr_equal(nat_p, py_p)
+            _assert_csr_equal(nat_p, nat_t)
+
+            # Also verify CsrStreamBuilder fallback path explicitly by bypassing parquet_build_csr
+            native = native_module()
+            assert native is not None
+            with monkeypatch.context() as mp:
+                mp.setattr(native, "parquet_build_csr", lambda *a, **kw: None)
+                stream_p = csr_from_parquet(
+                    pq_path,
+                    row_ids=row_ids,
+                    covariate_ids=cov_ids,
+                    binary=binary,
+                    batch_rows=35_000,
+                    all_cols_known=False,
+                    dtype=dtype,
+                )
+            _assert_csr_equal(stream_p, nat_t)
+
+    # 2) Subsetted row_ids (exercises Parquet row-group statistics pruning on sorted file)
+    sub_rows = np.sort(row_ids[:300])
+    nat_sub, py_sub = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_rowmono, row_ids=sub_rows, covariate_ids=cov_ids, binary=binary
+        ),
+    )
+    _assert_csr_equal(nat_sub, py_sub)
+
+    # 3) Atomic Pass 1 path (n_rows > LOCAL_HIST_MAX_ROWS = 524_288) with unsorted >100k recs
+    # and no duplicates (exercises zero-copy in-place canonicalize return).
+    big_n_rows = 540_000
+    big_row_ids = np.arange(big_n_rows, dtype=np.int64)
+    big_cov_ids = np.arange(50, dtype=np.int64) * 10 + 1
+    big_rec = 120_000
+    # Unique (row, col) pairs in random order
+    big_r = rng.permutation(big_n_rows)[:big_rec].astype(np.int32)
+    big_c = big_cov_ids[rng.integers(0, 50, size=big_rec)].astype(np.int64)
+    big_v = rng.normal(size=big_rec).astype(np.float64)
+    tbl_big = pa.table({"row_id": big_r, "covariate_id": big_c, "value": big_v})
+    pq_big = tmp_path / "big_atomic.parquet"
+    pq.write_table(tbl_big, pq_big, row_group_size=30_000)
+
+    nat_big_t, py_big_t = _both(
+        monkeypatch,
+        lambda: csr_from_table(
+            tbl_big, row_ids=big_row_ids, covariate_ids=big_cov_ids, all_cols_known=True
+        ),
+    )
+    _assert_csr_equal(nat_big_t, py_big_t)
+
+    nat_big_p, py_big_p = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_big, row_ids=big_row_ids, covariate_ids=big_cov_ids, all_cols_known=True
+        ),
+    )
+    _assert_csr_equal(nat_big_p, py_big_p)
+    _assert_csr_equal(nat_big_p, nat_big_t)
+
+    # 4) CsrStreamBuilder unsorted parallel overflow check (> PARALLEL_THRESHOLD)
+    native = native_module()
+    assert native is not None
+    b = native.CsrStreamBuilder(
+        np.arange(10, dtype=np.int64),
+        np.arange(5, dtype=np.int64),
+        np.zeros(5, dtype=np.bool_),
+        True,
+        True,
+    )
+    b.count_batch(np.array([2, 1], dtype=np.int64), None)
+    b.prepare_fill()
+    over_r = rng.integers(0, 10, size=110_000, dtype=np.int64)
+    over_c = rng.integers(0, 5, size=110_000, dtype=np.int64)
+    over_v = np.ones(110_000, dtype=np.float32)
+    with pytest.raises(ValueError, match="more entries"):
+        b.fill_batch(over_r, over_c, over_v)
+
+    # 5) Null value in Parquet cleanly falls back from parquet_build_csr to Python with parity,
+    # and disjoint row_ids (pruned row groups -> nnz == 0) + single-row matrices match exactly.
+    tbl_null = pa.table(
+        {
+            "row_id": pa.array([0, 1, 0], pa.int64()),
+            "covariate_id": pa.array([10, 20, 20], pa.int64()),
+            "value": pa.array([1.0, None, 2.0], pa.float64()),
+        }
+    )
+    pq_null = tmp_path / "null_val.parquet"
+    pq.write_table(tbl_null, pq_null)
+    nat_n, py_n = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_null,
+            row_ids=np.array([0, 1], dtype=np.int64),
+            covariate_ids=np.array([10, 20], dtype=np.int64),
+        ),
+    )
+    _assert_csr_equal(nat_n, py_n)
+
+    nat_empty, py_empty = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_rowmono,
+            row_ids=np.array([999_999_991, 999_999_992], dtype=np.int64),
+            covariate_ids=cov_ids,
+        ),
+    )
+    _assert_csr_equal(nat_empty, py_empty)
+    assert nat_empty.nnz == 0
+
+    nat_one, py_one = _both(
+        monkeypatch,
+        lambda: csr_from_parquet(
+            pq_unsorted,
+            row_ids=row_ids[:1],
+            covariate_ids=cov_ids,
+            binary=binary,
+        ),
+    )
+    _assert_csr_equal(nat_one, py_one)
+
+
+def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parallel csr_to_csc_chunk (full/sliced, with/without Cox inv_order) and mixed-precision
+    SIMD SpMV (csr_matvec, csr_rmatvec, fused present_offset, PROGNOS_SIMD tiers) match SciPy."""
+    from scipy.sparse import csc_matrix
+
+    from prognos._engine.native import csr_matvec, csr_rmatvec
+
+    rng = np.random.default_rng(31415)
+    n_rows, n_cols = 2_400, 500
+    # Include varied row lengths (0, 1, 3, 4, 7, 8, 15, 16, 17, 65+) and trailing empty rows.
+    row_lens = rng.integers(40, 90, size=n_rows)
+    row_lens[:20] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 0]
+    row_lens[-30:] = 0
+    indptr32 = np.zeros(n_rows + 1, dtype=np.int32)
+    np.cumsum(row_lens, out=indptr32[1:])
+    nnz = int(indptr32[-1])
+    assert nnz > 100_000
+
+    # Unique sorted column indices per row
+    indices_list = [
+        np.sort(rng.choice(n_cols, size=int(ln), replace=False)).astype(np.int32) for ln in row_lens
+    ]
+    indices32 = np.concatenate(indices_list)
+    data32 = rng.normal(size=nnz).astype(np.float32)
+    data64 = data32.astype(np.float64)
+
+    x_f32 = csr_matrix((data32, indices32, indptr32), shape=(n_rows, n_cols))
+    x_f64 = csr_matrix((data64, indices32, indptr32), shape=(n_rows, n_cols))
+    x_i64 = csr_matrix(
+        (data32, indices32.astype(np.int64), indptr32.astype(np.int64)), shape=(n_rows, n_cols)
+    )
+
+    native = native_module()
+    assert native is not None
+    assert native.simd_tier() in ("avx512", "avx2", "neon", "scalar")
+
+    # 1) Parallel csr_to_csc_chunk: full band, sliced band, empty band, with/without inv_order
+    inv_order = rng.permutation(n_rows).astype(np.int32)
+    for mat in (x_f32, x_f64, x_i64):
+        for lo, hi in ((0, n_cols), (111, 387)):
+            sub_csc = csc_matrix(mat[:, lo:hi], dtype=np.float64)
+            sub_csc.sort_indices()
+            ip, ix, dt = native.csr_to_csc_chunk(mat.indptr, mat.indices, mat.data, lo, hi, None)
+            assert np.array_equal(ip, sub_csc.indptr)
+            assert np.array_equal(ix, sub_csc.indices)
+            assert np.allclose(dt, sub_csc.data, rtol=0.0, atol=1e-12)
+
+            # Cox permuted rows
+            perm_rows = inv_order[mat.tocoo().row]
+            coo = mat[:, lo:hi].tocoo()
+            perm_csc = csc_matrix(
+                (coo.data.astype(np.float64), (inv_order[coo.row], coo.col)),
+                shape=(n_rows, hi - lo),
+            )
+            perm_csc.sort_indices()
+            _ = perm_rows
+            ip_p, ix_p, dt_p = native.csr_to_csc_chunk(
+                mat.indptr, mat.indices, mat.data, lo, hi, inv_order
+            )
+            assert np.array_equal(ip_p, perm_csc.indptr)
+            assert np.array_equal(ix_p, perm_csc.indices)
+            assert np.allclose(dt_p, perm_csc.data, rtol=0.0, atol=1e-12)
+
+    # 2) Mixed-precision SIMD SpMV (csr_matvec + fused present_offset + csr_rmatvec)
+    w = rng.normal(size=n_cols).astype(np.float64)
+    offset = rng.normal(size=n_cols).astype(np.float64)
+    offset[rng.random(n_cols) < 0.7] = 0.0
+    r_vec = rng.normal(size=n_rows).astype(np.float64)
+    r_vec[rng.random(n_rows) < 0.5] = 0.0
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            if tier_env == "scalar":
+                assert native.simd_tier() in ("scalar", "neon")
+            for mat in (x_f32, x_f64, x_i64):
+                nat_mv, py_mv = _both(mp, lambda m=mat: csr_matvec(m, w, intercept=-0.37))
+                assert np.allclose(nat_mv, py_mv, rtol=1e-12, atol=1e-12)
+
+                nat_off, py_off = _both(
+                    mp,
+                    lambda m=mat: csr_matvec(m, w, intercept=1.25, present_offset=offset),
+                )
+                assert np.allclose(nat_off, py_off, rtol=1e-12, atol=1e-12)
+
+                nat_rmv, py_rmv = _both(mp, lambda m=mat: csr_rmatvec(m, r_vec))
+                assert np.allclose(nat_rmv, py_rmv, rtol=1e-12, atol=1e-12)
+
+    # 3) Bounds safety on out-of-range / negative indices (must raise ValueError cleanly)
+    bad_ip = np.array([0, 4], dtype=np.int32)
+    bad_ix_hi = np.array([0, 1, 5, 2], dtype=np.int32)
+    bad_ix_neg = np.array([0, -1, 1, 2], dtype=np.int32)
+    bad_dt = np.ones(4, dtype=np.float32)
+    for bad_ix in (bad_ix_hi, bad_ix_neg):
+        with pytest.raises(ValueError, match="out of bounds"):
+            native.csr_matvec_f64(bad_ip, bad_ix, bad_dt, np.ones(4, dtype=np.float64), 0.0, None)
+        with pytest.raises(ValueError, match="out of bounds"):
+            native.csr_rmatvec_f64(bad_ip, bad_ix, bad_dt, np.ones(1, dtype=np.float64), 4)
+
+
+def test_survival_fast_precomp_ties_and_no_grid_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fast precomp survival paths (tied risks, no IBS grid, metrics_only, and
+    parallel PCG64 bootstrap) match pure-Python across SIMD tiers."""
+    from prognos._evaluation import evaluate
+    from prognos._model import Predictions
+
+    rng = np.random.default_rng(2026)
+    n_rows = 320
+    persons = np.concatenate([np.arange(220), np.repeat(np.arange(220, 270), 2)]).astype(np.int64)
+    # Quantized linear predictor produces abundant risk ties (has_ties=True).
+    lp_base = np.round(rng.normal(scale=0.8, size=270) * 4.0) / 4.0
+    lp = np.concatenate([lp_base[:220], np.repeat(lp_base[220:270], 2)])
+    t_event = rng.exponential(900.0 / np.exp(lp))
+    t_censor = rng.uniform(40.0, 420.0, n_rows)
+    day = np.minimum(np.maximum(1, np.ceil(np.minimum(t_event, t_censor))).astype(np.int64), 365)
+    event = (t_event <= t_censor) & (day <= 365)
+    sex = np.where(np.arange(n_rows) % 2 == 0, "female", "male")
+    horizons = (180, 365)
+    grid = (60, 180, 365)
+
+    base_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(n_rows), pa.int64()),
+        "person_id": pa.array(persons, pa.int64()),
+        "index_date": pa.array(np.zeros(n_rows, dtype="datetime64[D]"), pa.date32()),
+        "outcome": pa.array(event),
+        "days_at_risk": pa.array(day, pa.int32()),
+        "age": pa.array(rng.integers(30, 80, n_rows), pa.int16()),
+        "sex": pa.array(sex).dictionary_encode(),
+    }
+    for h in horizons:
+        base_cols[f"risk_{h}"] = pa.array(-np.expm1(-(h / 900.0) * np.exp(lp)))
+
+    grid_cols = dict(base_cols)
+    for g in grid:
+        grid_cols[f"risk_grid_{g}"] = pa.array(-np.expm1(-(g / 900.0) * np.exp(lp)))
+
+    preds_tied = Predictions._create(
+        pa.table(grid_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+        grid=grid,
+    )
+    preds_no_grid = Predictions._create(
+        pa.table(base_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+    )
+
+    for preds, detail in (
+        (preds_tied, "full"),
+        (preds_tied, "metrics_only"),
+        (preds_no_grid, "full"),
+    ):
+        for tier_env in ("auto", "avx2", "scalar"):
+            with monkeypatch.context() as mp:
+                mp.setenv("PROGNOS_SIMD", tier_env)
+                nat_ev, py_ev = _both(
+                    mp,
+                    lambda p=preds, d=detail: evaluate(
+                        p, bootstrap_samples=24, seed=13, subgroups=("sex",), detail=d
+                    ),
+                )
+            for col in ("metric", "subgroup", "horizon", "reason"):
+                assert nat_ev.metrics[col].to_pylist() == py_ev.metrics[col].to_pylist()
+            for col in ("value", "lower", "upper"):
+                assert np.allclose(
+                    _float_col(nat_ev.metrics, col),
+                    _float_col(py_ev.metrics, col),
+                    rtol=1e-10,
+                    atol=1e-10,
+                    equal_nan=True,
+                )
+            if detail == "full":
+                for col in ("observed_risk", "lower", "upper"):
+                    assert np.allclose(
+                        _float_col(nat_ev.calibration_curve, col),
+                        _float_col(py_ev.calibration_curve, col),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        equal_nan=True,
+                    )
+
+    # Parallel multi-worker PCG64 survival path (n_persons * n_boot >= 50_000): SIMD vs scalar.
+    n_par = 2_000
+    lp_p = rng.normal(scale=0.8, size=n_par)
+    t_ev_p = rng.exponential(1200.0 / np.exp(lp_p))
+    t_cn_p = rng.uniform(50.0, 420.0, n_par)
+    day_p = np.minimum(np.maximum(1, np.ceil(np.minimum(t_ev_p, t_cn_p))).astype(np.int64), 365)
+    ev_p = (t_ev_p <= t_cn_p) & (day_p <= 365)
+    par_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(n_par), pa.int64()),
+        "person_id": pa.array(np.arange(n_par), pa.int64()),
+        "index_date": pa.array(np.zeros(n_par, dtype="datetime64[D]"), pa.date32()),
+        "outcome": pa.array(ev_p),
+        "days_at_risk": pa.array(day_p, pa.int32()),
+        "age": pa.array(rng.integers(30, 80, n_par), pa.int16()),
+        "sex": pa.array(np.where(np.arange(n_par) % 2 == 0, "female", "male")).dictionary_encode(),
+    }
+    for h in horizons:
+        par_cols[f"risk_{h}"] = pa.array(-np.expm1(-(h / 1200.0) * np.exp(lp_p)))
+    for g in grid:
+        par_cols[f"risk_grid_{g}"] = pa.array(-np.expm1(-(g / 1200.0) * np.exp(lp_p)))
+    preds_par = Predictions._create(
+        pa.table(par_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+        grid=grid,
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("PROGNOS_SIMD", "auto")
+        ev_auto = evaluate(preds_par, bootstrap_samples=32, seed=21, subgroups=("sex",))
+        mp.setenv("PROGNOS_SIMD", "scalar")
+        ev_scalar = evaluate(preds_par, bootstrap_samples=32, seed=21, subgroups=("sex",))
+    for col in ("value", "lower", "upper"):
+        assert np.allclose(
+            _float_col(ev_auto.metrics, col),
+            _float_col(ev_scalar.metrics, col),
+            rtol=1e-11,
+            atol=1e-11,
+            equal_nan=True,
+        )
+    for col in ("observed_risk", "lower", "upper"):
+        assert np.allclose(
+            _float_col(ev_auto.calibration_curve, col),
+            _float_col(ev_scalar.calibration_curve, col),
+            rtol=1e-11,
+            atol=1e-11,
+            equal_nan=True,
+        )
+
+
+def test_target9_b0_point_setup_and_tables_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Target #9 B=0 point kernels, parallel stable argsort, lazy caches,
+    decile calibration, and O(N) threshold tables match pure-Python exactly."""
+    from prognos._evaluation import _person_index, evaluate
+    from prognos._metrics import (
+        calibration_by_risk_group,
+        survival_calibration_by_risk_group,
+        survival_threshold_table,
+        threshold_table,
+    )
+    from prognos._model import Predictions
+
+    native = native_module()
+    assert native is not None
+
+    # 1. argsort_f64_stable edge cases & parallel path (>= 65_536)
+    edge_vals = np.array(
+        [
+            np.nan,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            np.inf,
+            -np.inf,
+            0.0,
+            -0.0,
+            np.nan,
+            1e-320,
+            -1e-320,
+            0.5,
+            0.5,
+        ],
+        dtype=np.float64,
+    )
+    assert np.array_equal(
+        native.argsort_f64_stable(edge_vals), np.argsort(edge_vals, kind="stable")
+    )
+    rng = np.random.default_rng(202609)
+    big_ties = np.round(rng.uniform(-2.0, 2.0, size=70_000), 2)
+    big_ties[1234] = -0.0
+    big_ties[5678] = 0.0
+    big_ties[9999] = np.nan
+    assert np.array_equal(native.argsort_f64_stable(big_ties), np.argsort(big_ties, kind="stable"))
+
+    # 2. _person_index fast paths vs np.unique
+    for ids in (
+        np.empty(0, dtype=np.int64),
+        np.array([42], dtype=np.int64),
+        np.array([10, 20, 30, 40], dtype=np.int64),
+        np.array([10, 10, 25, 25, 25, 99], dtype=np.int64),
+        np.array([50, 10, 50, 20], dtype=np.int64),
+        np.array(["b", "a", "b", "c"]),
+    ):
+        got_idx, got_n = _person_index(ids)
+        _, ref_inv = np.unique(ids, return_inverse=True)
+        ref_idx = ref_inv.reshape(-1).astype(np.intp)
+        ref_n = int(np.max(ref_idx)) + 1 if ref_idx.size else 0
+        assert got_n == ref_n
+        assert np.array_equal(got_idx, ref_idx)
+
+    # 3. Binary B=0 (full + metrics_only + lazy step0_cache -> bootstrap)
+    n_b = 5_000
+    b_risk = np.round(rng.uniform(0.01, 0.99, size=n_b), 3)
+    b_out = rng.random(n_b) < b_risk
+    b_persons = np.sort(rng.integers(0, 4_200, size=n_b, dtype=np.int64))
+    b_preds = Predictions._create(
+        pa.table(
+            {
+                "row_id": pa.array(np.arange(n_b), pa.int64()),
+                "person_id": pa.array(b_persons, pa.int64()),
+                "index_date": pa.array(np.zeros(n_b, dtype="datetime64[D]"), pa.date32()),
+                "outcome": pa.array(b_out),
+                "days_at_risk": pa.array(np.full(n_b, 365, dtype=np.int32), pa.int32()),
+                "age": pa.array(rng.integers(25, 85, n_b), pa.int16()),
+                "sex": pa.array(
+                    np.where(np.arange(n_b) % 2 == 0, "female", "male")
+                ).dictionary_encode(),
+                "risk": pa.array(b_risk),
+            }
+        ),
+        outcome_type="binary",  # type: ignore[arg-type]
+        horizons=(365,),
+        label="test",
+    )
+    kb = BinaryKernel(b_risk, b_out, _person_index(b_persons)[0])
+    kb.metrics()
+    assert kb._step0_cache is None
+    _ = kb._ensure_step0_cache()
+    assert kb._step0_cache is not None
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            nat_b, py_b = _both(
+                mp,
+                lambda: evaluate(
+                    b_preds, bootstrap_samples=0, subgroups=("sex", "age_group"), detail="full"
+                ),
+            )
+        for col in ("metric", "subgroup", "horizon", "reason"):
+            assert nat_b.metrics[col].to_pylist() == py_b.metrics[col].to_pylist()
+        assert np.allclose(
+            _float_col(nat_b.metrics, "value"),
+            _float_col(py_b.metrics, "value"),
+            rtol=1e-10,
+            atol=1e-10,
+            equal_nan=True,
+        )
+        for tbl_name in ("calibration", "calibration_curve", "thresholds"):
+            tn, tp = getattr(nat_b, tbl_name), getattr(py_b, tbl_name)
+            assert tn.column_names == tp.column_names
+            for col in tn.column_names:
+                if pa.types.is_floating(tn.schema.field(col).type):
+                    assert np.allclose(
+                        _float_col(tn, col),
+                        _float_col(tp, col),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        equal_nan=True,
+                    )
+                else:
+                    assert tn[col].to_pylist() == tp[col].to_pylist()
+
+    # Unsorted / duplicate thresholds parity on binary & survival threshold tables
+    unsorted_t = np.array([0.8, 0.2, 0.5, 0.2, 0.05], dtype=np.float64)
+    sorted_t = np.array([0.05, 0.2, 0.2, 0.5, 0.8], dtype=np.float64)
+    t_unsorted = threshold_table(b_risk, b_out, thresholds=unsorted_t)
+    t_sorted_fast = threshold_table(b_risk, b_out, thresholds=sorted_t, _sorted=(kb._risk, kb._y))
+    t_sorted_plain = threshold_table(b_risk, b_out, thresholds=sorted_t)
+    for k_col in t_sorted_plain:
+        assert np.allclose(
+            t_sorted_fast[k_col], t_sorted_plain[k_col], rtol=0, atol=1e-14, equal_nan=True
+        )
+    # Reordering unsorted_t back to sorted order must match
+    perm_t = [4, 1, 3, 2, 0]
+    for k_col in t_sorted_plain:
+        assert np.allclose(
+            t_unsorted[k_col][perm_t], t_sorted_plain[k_col], rtol=0, atol=1e-14, equal_nan=True
+        )
+
+    # calibration_by_risk_group presorted vs plain with heavy ties
+    heavy_ties = np.round(rng.uniform(0.0, 1.0, size=1000), 1)
+    heavy_out = rng.random(1000) < 0.3
+    kb_ties = BinaryKernel(heavy_ties, heavy_out)
+    cal_fast = calibration_by_risk_group(
+        heavy_ties, heavy_out, 0.95, _sorted=(kb_ties._risk, kb_ties._y)
+    )
+    cal_plain = calibration_by_risk_group(heavy_ties, heavy_out, 0.95)
+    for k_col in cal_plain:
+        assert np.allclose(
+            cal_fast[k_col], cal_plain[k_col], rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+
+    # 4. Survival B=0 (monotone & non-monotone horizon risks, ties, lazy _rows -> bootstrap)
+    n_s = 5_000
+    lp = rng.normal(scale=0.8, size=n_s)
+    t_ev = rng.exponential(900.0 / np.exp(lp))
+    t_cn = rng.uniform(30.0, 420.0, n_s)
+    day = np.minimum(np.maximum(1, np.ceil(np.minimum(t_ev, t_cn))).astype(np.int64), 365)
+    ev = (t_ev <= t_cn) & (day <= 365)
+    horizons = (180, 365)
+    grid = (60, 120, 180, 240, 300, 365)
+    r_180 = np.clip(-np.expm1(-(180 / 900.0) * np.exp(lp)), 1e-6, 1.0 - 1e-6)
+    # Non-monotone perturbation at horizon 365 exercises the non-reuse fallback branch too
+    r_365 = np.clip(
+        -np.expm1(-(365 / 900.0) * np.exp(lp + rng.normal(scale=0.15, size=n_s))),
+        1e-6,
+        1.0 - 1e-6,
+    )
+    s_cols: dict[str, pa.Array] = {
+        "row_id": pa.array(np.arange(n_s), pa.int64()),
+        "person_id": pa.array(np.arange(n_s), pa.int64()),
+        "index_date": pa.array(np.zeros(n_s, dtype="datetime64[D]"), pa.date32()),
+        "outcome": pa.array(ev),
+        "days_at_risk": pa.array(day, pa.int32()),
+        "age": pa.array(rng.integers(25, 85, n_s), pa.int16()),
+        "sex": pa.array(np.where(np.arange(n_s) % 2 == 0, "female", "male")).dictionary_encode(),
+        "risk_180": pa.array(r_180),
+        "risk_365": pa.array(r_365),
+    }
+    for g in grid:
+        s_cols[f"risk_grid_{g}"] = pa.array(
+            np.clip(-np.expm1(-(g / 900.0) * np.exp(lp)), 1e-6, 1.0 - 1e-6)
+        )
+    s_preds = Predictions._create(
+        pa.table(s_cols),
+        outcome_type="survival",  # type: ignore[arg-type]
+        horizons=horizons,
+        label="test",
+        grid=grid,
+    )
+
+    ks = SurvivalKernel(
+        day,
+        ev,
+        np.column_stack([r_180, r_365]),
+        horizons,
+        grid_risks=np.column_stack([s_cols[f"risk_grid_{g}"].to_numpy() for g in grid]),
+        grid=grid,
+        smoothed=True,
+    )
+    ks.metrics()
+    assert all(r is None for r in ks._rows)
+    assert ks._native_cache is None
+    _ = ks._native_spec()
+    assert all(r is not None for r in ks._rows)
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            nat_s, py_s = _both(
+                mp,
+                lambda: evaluate(
+                    s_preds, bootstrap_samples=0, subgroups=("sex", "age_group"), detail="full"
+                ),
+            )
+        for col in ("metric", "subgroup", "horizon", "reason"):
+            assert nat_s.metrics[col].to_pylist() == py_s.metrics[col].to_pylist()
+        assert np.allclose(
+            _float_col(nat_s.metrics, "value"),
+            _float_col(py_s.metrics, "value"),
+            rtol=1e-10,
+            atol=1e-10,
+            equal_nan=True,
+        )
+        for tbl_name in ("calibration", "calibration_curve", "thresholds"):
+            tn, tp = getattr(nat_s, tbl_name), getattr(py_s, tbl_name)
+            assert tn.column_names == tp.column_names
+            for col in tn.column_names:
+                if pa.types.is_floating(tn.schema.field(col).type):
+                    assert np.allclose(
+                        _float_col(tn, col),
+                        _float_col(tp, col),
+                        rtol=1e-10,
+                        atol=1e-10,
+                        equal_nan=True,
+                    )
+                else:
+                    assert tn[col].to_pylist() == tp[col].to_pylist()
+
+    # survival_calibration_by_risk_group when a decile has zero follow-up to horizon
+    day_early = day.copy()
+    ev_early = ev.copy()
+    top_mask = r_365 >= np.quantile(r_365, 0.9)
+    day_early[top_mask] = 50
+    ev_early[top_mask] = False
+    nat_dec, py_dec = _both(
+        monkeypatch,
+        lambda: survival_calibration_by_risk_group(r_365, day_early, ev_early, 365, 0.95),
+    )
+    for k_col in py_dec:
+        assert np.allclose(nat_dec[k_col], py_dec[k_col], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # survival_threshold_table sorted vs unsorted thresholds
+    case_h = ev & (day <= 180)
+    ctrl_h = ~case_h & (day >= 180)
+    wt_h = np.where(case_h, 1.3, np.where(ctrl_h, 1.1, 0.0))
+    st_sorted = survival_threshold_table(r_180, case_h, ctrl_h, wt_h, thresholds=sorted_t)
+    st_unsorted = survival_threshold_table(r_180, case_h, ctrl_h, wt_h, thresholds=unsorted_t)
+    for k_col in st_sorted:
+        assert np.allclose(
+            st_unsorted[k_col][perm_t], st_sorted[k_col], rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+
+
+def _reference_expand_concept_bucket(
+    rows: NDArray[Any],
+    concepts: NDArray[Any],
+    masks: NDArray[np.uint64],
+    desc_keys: NDArray[np.int64],
+    edge_offsets: NDArray[np.int64],
+    edge_ancestors: NDArray[np.int64],
+    excluded: NDArray[np.int64] | None,
+    n_flags: int,
+    has_enclosing: bool,
+) -> tuple[list[tuple[NDArray[np.int32], NDArray[np.int64]]], list[NDArray[np.int64]]]:
+    total_windows = int(has_enclosing) + n_flags
+    win_off = int(has_enclosing)
+    desc_map: dict[int, tuple[int, int]] = {}
+    for i, d in enumerate(desc_keys.tolist()):
+        desc_map[int(d)] = (int(edge_offsets[i]), int(edge_offsets[i + 1]))
+    excl_set = set(excluded.tolist()) if excluded is not None else set()
+    anc_list = edge_ancestors.tolist()
+
+    by_row: dict[int, dict[int, int]] = {}
+    for r, cid, m in zip(rows.tolist(), concepts.tolist(), masks.tolist(), strict=True):
+        ri = int(r)
+        ci = int(cid)
+        mi = int(m)
+        agg_map = by_row.setdefault(ri, {})
+        if ci not in excl_set:
+            agg_map[ci] = agg_map.get(ci, 0) | mi
+        span = desc_map.get(ci)
+        if span is not None:
+            for anc in anc_list[span[0] : span[1]]:
+                agg_map[anc] = agg_map.get(anc, 0) | mi
+
+    out_r: list[list[int]] = [[] for _ in range(total_windows)]
+    out_k: list[list[int]] = [[] for _ in range(total_windows)]
+    uniqs: list[set[int]] = [set() for _ in range(total_windows)]
+    for ri in sorted(by_row):
+        agg_map = by_row[ri]
+        for key in sorted(agg_map):
+            agg_mask = agg_map[key]
+            if has_enclosing:
+                out_r[0].append(ri)
+                out_k[0].append(key)
+                uniqs[0].add(key)
+            for b in range(n_flags):
+                if (agg_mask >> b) & 1:
+                    w = win_off + b
+                    out_r[w].append(ri)
+                    out_k[w].append(key)
+                    uniqs[w].add(key)
+
+    pairs = [
+        (np.array(out_r[w], dtype=np.int32), np.array(out_k[w], dtype=np.int64))
+        for w in range(total_windows)
+    ]
+    u_arrs = [np.array(sorted(uniqs[w]), dtype=np.int64) for w in range(total_windows)]
+    return pairs, u_arrs
+
+
+def test_expand_concept_bucket_and_expander_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """expand_concept_bucket and ConceptExpander match pure-Python reference bit-for-bit."""
+    monkeypatch.delenv("PROGNOS_DISABLE_NATIVE", raising=False)
+    nat = native_module()
+    assert nat is not None
+
+    rng = np.random.default_rng(2026)
+    desc_raw = rng.integers(1, 250, size=900, dtype=np.int64)
+    anc_raw = rng.integers(1, 250, size=900, dtype=np.int64)
+    excl = np.array([1, 7, 13, 42, 9999], dtype=np.int64)
+    desc_keys, edge_off, edge_anc = nat.build_ancestor_csr(desc_raw, anc_raw, excl)
+    expander = nat.ConceptExpander(desc_keys, edge_off, edge_anc, excl)
+
+    # Small edge-case bucket: duplicate (row, cid), zero masks, high bits, unindexed direct cids
+    rows_s = np.array([5, -3, 5, 0, -3, 5, 0, 2, 2], dtype=np.int32)
+    concs_s = np.array([10, 7, 10, 9999, 8888, 7, 8888, 10, 7777], dtype=np.int64)
+    masks_s = np.array(
+        [0b001, 0b010, 0b100, 0b111, 0, 0, 0b010, (1 << 63) | 1, (1 << 63)], dtype=np.uint64
+    )
+
+    for has_enclosing in (False, True):
+        for n_flags in (0, 1, 2, 3, 64):
+            if not has_enclosing and n_flags == 0:
+                continue
+            ref_p, ref_u = _reference_expand_concept_bucket(
+                rows_s,
+                concs_s,
+                masks_s,
+                desc_keys,
+                edge_off,
+                edge_anc,
+                excl,
+                n_flags,
+                has_enclosing,
+            )
+            fn_p, fn_u = nat.expand_concept_bucket(
+                rows_s,
+                concs_s,
+                masks_s,
+                desc_keys,
+                edge_off,
+                edge_anc,
+                excl,
+                n_flags=n_flags,
+                has_enclosing=has_enclosing,
+            )
+            cls_p, cls_u = expander.expand_bucket(
+                rows_s, concs_s, masks_s, n_flags=n_flags, has_enclosing=has_enclosing
+            )
+            assert len(fn_p) == len(ref_p) == len(cls_p)
+            for w in range(len(ref_p)):
+                assert np.array_equal(fn_p[w][0], ref_p[w][0])
+                assert np.array_equal(fn_p[w][1], ref_p[w][1])
+                assert np.array_equal(fn_u[w], ref_u[w])
+                assert np.array_equal(cls_p[w][0], ref_p[w][0])
+                assert np.array_equal(cls_p[w][1], ref_p[w][1])
+                assert np.array_equal(cls_u[w], ref_u[w])
+
+    # Large parallel bucket (n >= 25_000) covering coarse scatter, U32Slabs, and unindexed merge
+    n_big = 40_000
+    rows_b = rng.integers(-50, 1_200, size=n_big, dtype=np.int32)
+    concs_b = np.where(
+        rng.random(n_big) < 0.92,
+        rng.integers(1, 250, size=n_big, dtype=np.int64),
+        rng.integers(9_990, 10_020, size=n_big, dtype=np.int64),
+    )
+    masks_b = rng.integers(0, 8, size=n_big, dtype=np.uint64) | (
+        (rng.random(n_big) < 0.2).astype(np.uint64) << np.uint64(63)
+    )
+
+    for has_enclosing, n_flags in ((True, 2), (False, 3), (True, 1), (True, 64), (True, 0)):
+        ref_p, ref_u = _reference_expand_concept_bucket(
+            rows_b, concs_b, masks_b, desc_keys, edge_off, edge_anc, excl, n_flags, has_enclosing
+        )
+        cls_p, cls_u = expander.expand_bucket(
+            rows_b, concs_b, masks_b, n_flags=n_flags, has_enclosing=has_enclosing
+        )
+        for w in range(len(ref_p)):
+            assert np.array_equal(cls_p[w][0], ref_p[w][0])
+            assert np.array_equal(cls_p[w][1], ref_p[w][1])
+            assert np.array_equal(cls_u[w], ref_u[w])
+
+    # Empty desc_keys path and malformed edge_offsets validation on ConceptExpander
+    empty = np.empty(0, dtype=np.int64)
+    empty_exp = nat.ConceptExpander(empty, np.zeros(1, dtype=np.int64), empty, excl)
+    ref_ep, ref_eu = _reference_expand_concept_bucket(
+        rows_s, concs_s, masks_s, empty, np.zeros(1, dtype=np.int64), empty, excl, 2, True
+    )
+    got_ep, got_eu = empty_exp.expand_bucket(
+        rows_s, concs_s, masks_s, n_flags=2, has_enclosing=True
+    )
+    for w in range(len(ref_ep)):
+        assert np.array_equal(got_ep[w][0], ref_ep[w][0])
+        assert np.array_equal(got_ep[w][1], ref_ep[w][1])
+        assert np.array_equal(got_eu[w], ref_eu[w])
+
+    with pytest.raises(ValueError, match="edge_offsets"):
+        nat.ConceptExpander(
+            np.array([100], dtype=np.int64),
+            np.array([0, 5], dtype=np.int64),
+            np.array([200], dtype=np.int64),
+        )
+
+
+def test_binary_tiled_packed_bootstrap_and_partition_fast_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-block tiled binary bootstrap matches Python across SIMD tiers and edge cases."""
+    from prognos._evaluation import evaluate
+    from prognos._model import Predictions
+    from prognos._split import Partition
+
+    rng = np.random.default_rng(202612)
+    n = 4_200  # > BINARY_BLOCK (4096) to exercise multi-block L2 tiling + tails
+    lp = rng.normal(-1.4, 1.1, size=n)
+    risk = 1.0 / (1.0 + np.exp(-lp))
+    y = rng.random(n) < risk
+    rows = np.arange(n, dtype=np.int64)
+    persons = np.arange(n, dtype=np.int64)
+    sex = pa.array(np.where(rows % 2 == 0, "female", "male")).dictionary_encode()
+    age = pa.array(rng.integers(30, 80, size=n, dtype=np.int16), pa.int16())
+
+    preds = Predictions._create(
+        pa.table(
+            {
+                "row_id": pa.array(rows, pa.int64()),
+                "person_id": pa.array(persons, pa.int64()),
+                "index_date": pa.array(np.full(n, 18262, dtype=np.int32), pa.date32()),
+                "outcome": pa.array(y, pa.bool_()),
+                "days_at_risk": pa.array(np.full(n, 365, dtype=np.int32), pa.int32()),
+                "risk": pa.array(risk, pa.float64()),
+                "sex": sex,
+                "age": age,
+            }
+        ),
+        outcome_type="binary",
+        horizons=(365,),
+        label="test",
+    )
+
+    for tier_env in ("auto", "avx2", "scalar"):
+        with monkeypatch.context() as mp:
+            mp.setenv("PROGNOS_SIMD", tier_env)
+            nat_ev, py_ev = _both(
+                mp,
+                lambda: evaluate(
+                    preds,
+                    bootstrap_samples=32,
+                    subgroups=("sex", "age_group"),
+                    detail="full",
+                    seed=17,
+                ),
+            )
+        for col in ("metric", "subgroup", "horizon", "reason"):
+            assert nat_ev.metrics[col].to_pylist() == py_ev.metrics[col].to_pylist()
+        for col in ("value", "lower", "upper"):
+            assert np.allclose(
+                _float_col(nat_ev.metrics, col),
+                _float_col(py_ev.metrics, col),
+                rtol=1e-9,
+                atol=1e-9,
+                equal_nan=True,
+            )
+        assert nat_ev.calibration_curve is not None and py_ev.calibration_curve is not None
+        for col in ("observed_risk", "lower", "upper"):
+            assert np.allclose(
+                _float_col(nat_ev.calibration_curve, col),
+                _float_col(py_ev.calibration_curve, col),
+                rtol=1e-9,
+                atol=1e-9,
+                equal_nan=True,
+            )
+
+    # Partition._create fast path: dictionary-encoded with unused entry, unsorted, clash checks
+    dict_parts = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 2, 0], type=pa.int8()),
+        pa.array(["fold_0", "fold_1", "test", "bogus_unused"], type=pa.string()),
+    )
+    part_ok = Partition.from_arrow(
+        pa.table(
+            {
+                "row_id": pa.array([0, 1, 2, 3], pa.int64()),
+                "person_id": pa.array([10, 20, 30, 40], pa.int64()),
+                "part": dict_parts,
+            }
+        )
+    )
+    assert part_ok.n_folds == 2
+    assert part_ok.to_arrow().column("part").to_pylist() == ["fold_0", "fold_1", "test", "fold_0"]
+
+    with pytest.raises(DataError, match="more than one part"):
+        Partition.from_arrow(
+            pa.table(
+                {
+                    "row_id": pa.array([0, 1, 2], pa.int64()),
+                    "person_id": pa.array([10, 10, 20], pa.int64()),
+                    "part": pa.array(["fold_0", "test", "fold_0"], pa.string()),
+                }
+            )
+        )

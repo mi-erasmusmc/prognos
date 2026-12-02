@@ -649,3 +649,63 @@ def test_incomplete_follow_up_passes_for_survival_keep_and_warns_otherwise() -> 
         diagnose_for_outcome(drop_data, outcome_type="survival"), "follow_up.incomplete_share"
     )
     assert surv_drop.status == "warn"
+
+
+def test_diagnose_candidate_covariates_avoids_to_arrow_and_matches_across_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CSR, Arrow, and disk-backed Parquet agree and avoid materializing long Arrow."""
+    from scipy.sparse import csr_matrix
+
+    n = 4000
+    test = list(range(3000, 4000))
+    flags = [i < 100 or 3000 <= i < 3050 for i in range(n)]
+    # Covariate 1 (missing_means_zero=True): non-zero in 3000 training rows -> kept.
+    # Covariate 2 (missing_means_zero=True): non-zero only in test rows -> dropped.
+    # Covariate 3 (missing_means_zero=True): non-zero in 2 training rows (< 0.001*3000) -> dropped.
+    # Covariate 4 (missing_means_zero=False): stored 0.0 in 10 training rows -> kept!
+    rows_l = list(range(3000)) + list(range(3000, 4000)) + [0, 1] + list(range(10))
+    cols_l = [0] * 3000 + [1] * 1000 + [2, 2] + [3] * 10
+    vals_l = [1.0] * 3000 + [1.0] * 1000 + [1.0, 1.0] + [0.0] * 10
+    mat = csr_matrix((np.array(vals_l, dtype=np.float32), (rows_l, cols_l)), shape=(n, 4))
+
+    csr_data = PredictionData.from_csr(
+        mat,
+        outcome=np.array(flags, dtype=np.bool_),
+        person_ids=np.arange(1, n + 1, dtype=np.int64),
+        days_at_risk=np.full(n, 100, dtype=np.int64),
+        covariate_ids=np.array([1, 2, 3, 4], dtype=np.int64),
+        is_binary=np.array([True, True, True, False], dtype=np.bool_),
+        missing_means_zero=np.array([True, True, True, False], dtype=np.bool_),
+    )
+    parts = partition(n, test)
+
+    # Disk-backed Parquet round-trip via save/load
+    saved_dir = csr_data.save(tmp_path / "saved_data")
+    disk_data = PredictionData.load(saved_dir)
+
+    # In-memory Arrow table with duplicate binary pairs to confirm deduplication
+    arrow_ref = csr_data.covariate_data.reference
+    arrow_covs = pa.table(
+        {
+            "row_id": pa.array([*rows_l, 0], pa.int32()),
+            "covariate_id": pa.array([*(c + 1 for c in cols_l), 1], pa.int64()),
+            "value": pa.array([*vals_l, 1.0], pa.float32()),
+        }
+    )
+    arrow_data = PredictionData.from_arrow(
+        PROBLEM,
+        population=population(flags),
+        covariates=arrow_covs,
+        covariate_reference=arrow_ref,
+    )
+
+    def _forbid_to_arrow(self: object) -> None:
+        raise AssertionError("diagnose() must not materialize CovariateData.to_arrow()")
+
+    monkeypatch.setattr(pg.CovariateData, "to_arrow", _forbid_to_arrow)
+
+    for label, ds in (("csr", csr_data), ("disk", disk_data), ("arrow", arrow_data)):
+        epp = check(diagnose(ds, parts), "sample_size.events_per_parameter")
+        # 100 training outcomes / 2 kept covariates (1 and 4) = 50.0
+        assert epp.value == pytest.approx(100 / 2), label
