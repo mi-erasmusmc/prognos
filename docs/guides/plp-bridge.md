@@ -226,8 +226,9 @@ print(multi_report)
 
 Supported R estimator settings include `setLassoLogisticRegression`, `setCoxModel`,
 `setGradientBoostingMachine` (`XGBoost`), and `setLightGBM` (`LightGBM`, mapping `maxDepth <= 0`
-to `max_depth=None`). Non-population settings with no `prognos` equivalent are listed in
-`report.dropped` and left at `prognos` defaults.
+to `max_depth=None`). Calendar date restrictions (`studyStartDate` / `studyEndDate`) map into
+`Problem(start_date=..., end_date=...)`. Non-population settings with no `prognos` equivalent are
+listed in `report.dropped` and left at `prognos` defaults.
 
 ## Metric reconciliation with R PLP
 
@@ -260,7 +261,7 @@ every summary card renders, and lists unmapped metrics in `report.dropped`.
 | Function | Unsupported items | Behavior |
 |---|---|---|
 | `export_results` | Survival horizon metrics, decision curves, smoothed calibration curves, `observed_minus_expected`, `observed_expected_ratio`, `e50`, custom metrics | Listed in `report.dropped` (passing a `Recalibration` directly raises `SpecError` — pass `recalibration.validation`) |
-| `export_model` | `XGBoost`, `LightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier`, points/identity-link published scores, `Impute()`, `Normalize(method="robust")`, `Events`, `CohortPresence`, `ConceptCounts(domain="device")`, custom `prognos.extend` components | Raises `DataError` |
+| `export_model` | `XGBoost`, `LightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier`, points/identity-link published scores, `from_coefficients(..., defaults=...)`, `Impute()`, `Normalize(method="robust")`, `Events`, `CohortPresence`, `ConceptCounts(domain="device")`, custom `prognos.extend` components | Raises `DataError` |
 | `import_model` | Models referencing R/Python code hooks; R scikit-learn or deep learning models | Raises `DataError` |
 | `import_data` | FeatureExtraction analyses with no `prognos` equivalent | Omitted from `CovariateData` and listed in `report.dropped` |
 | CSV import | PLP CSV export format (requires R-valid settings objects) | Unsupported — use Parquet (`import_data`) or SQLite (`export_results`) |

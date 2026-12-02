@@ -86,6 +86,7 @@ nav:
       - Models & published scores: guides/models.md
       - Plots & reports: guides/plots-and-report.md
       - Studies & large-scale benchmarks: guides/studies.md
+      - Classic OHDSI PLP studies: guides/classic-studies.md
       - Extending prognos: guides/extending.md
       - R PatientLevelPrediction bridge: guides/plp-bridge.md
   - Concepts:

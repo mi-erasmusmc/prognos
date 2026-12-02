@@ -164,7 +164,9 @@ result = pg.develop(
 ```
 
 `Tuning.metric` accepts `"auto"` (log-likelihood), `"auroc"`, `"auprc"`, `"brier"`, `"log_loss"`,
-`"c_index"`, and `"c_index_uno"`. Pass `preprocessing=[]` to disable preprocessing completely.
+`"c_index"`, and `"c_index_uno"`. `RemoveRareCovariates` also accepts an absolute patient-count
+threshold via `min_count=` (for example `RemoveRareCovariates(min_count=10)`, which defaults
+`min_fraction=0.0`). Pass `preprocessing=[]` to disable preprocessing completely.
 
 ## Composing covariate sets
 
@@ -245,19 +247,32 @@ logistic_score = pg.Model.from_coefficients(
 )
 logistic_score.save("published_model")
 
-# Survival Cox score with cumulative baseline hazard H0(t)
+# Survival Cox score with cumulative baseline hazard H0(t) and MeasurementValues + defaults
+from prognos.covariates import MeasurementValues
+
+cox_covariates = covariates.add(
+    MeasurementValues(window=Window(-365, -1), include_concepts=[3038553], name="bmi")
+)
 cox_score = pg.Model.from_coefficients(
     problem,
-    covariates,
-    coefficients={("demographics", "age"): 0.04, ("conditions", 4027663): 0.7},
+    cox_covariates,
+    coefficients={
+        ("demographics", "age"): 0.04,
+        ("conditions", 4027663): 0.7,
+        ("bmi", 3038553, 9531): -0.06,  # BMI in kg/m^2
+    },
+    defaults={("bmi", 3038553, 9531): 25.0},  # fallback when BMI is unrecorded
     link="cox",
     baseline_hazard={180: 0.008, 365: 0.018},
     horizons=[180, 365],
 )
 ```
 
-Use `link="identity"` for additive risk scores where the weighted sum is already a probability
-(out-of-range risks raise `DataError`).
+For `MeasurementValues`, pass a 3-tuple `(analysis_name, concept_id, unit_concept_id)` (or a
+4-tuple with `"below" | "within" | "above"` when `as_range_groups=True`, using `0` for unitless
+measurements) and optionally pass `defaults={...}` to substitute published reference values when
+a patient has no recorded measurement. Use `link="identity"` for additive risk scores where the
+weighted sum is already a probability (out-of-range risks raise `DataError`).
 
 ### Points tables (e.g., RCRI)
 
@@ -300,9 +315,7 @@ rcri.save("rcri_model")
 
 ### Coefficient key reference
 
-Name every covariate analysis (`name=...`) so keys are unambiguous. `MeasurementValues` is not
-currently supported by `Model.from_coefficients` (fit or wrap a custom estimator if your published
-score depends on raw lab values with unit conversions).
+Name every covariate analysis (`name=...`) so keys are unambiguous.
 
 | Analysis type | Key format | Example |
 |---|---|---|
@@ -310,3 +323,5 @@ score depends on raw lab values with unit conversions).
 | `Concepts` / `Events` | `("<name>", concept_id)` | `("conditions", 4027663)` |
 | Multi-cohort `CohortPresence` | `("<name>", cohort_id_or_name)` | `("history", 2101)` |
 | `Demographics` | `("<name>", key)` | `("demographics", "age")`, `("demographics", "age:65-69")`, `("demographics", "sex:female")`, `("demographics", "sex:male")`, `("demographics", "month:1")`, `("demographics", "year:2020")`, `("demographics", "race:<id>")`, `("demographics", "ethnicity:<id>")` |
+| `MeasurementValues` (numeric) | `("<name>", concept_id, unit_concept_id)` | `("bmi", 3038553, 9531)` (use `0` for unitless measurements; supports `defaults=`) |
+| `MeasurementValues(as_range_groups=True)` | `("<name>", concept_id, unit_concept_id, range_label)` | `("labs", 3000963, 8718, "below")` (`"below"`, `"within"`, or `"above"`) |

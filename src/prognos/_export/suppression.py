@@ -437,11 +437,11 @@ def suppress_covariate_summary(
         dependents=dependents,
         totals=totals,
         min_cell_count=min_cell_count,
-        cross_checked=tuple(_LINKED_VARIABLES.values()),
+        cross_checked=("age group", "sex"),
     )
 
 
-_LINKED_VARIABLES = {"age_group": "age group", "sex": "sex"}
+_LINKED_VARIABLES = {"age_group": "age group", "sex": "sex", "index_year": "index year"}
 """Subgroup variables, and the demographic covariate variable that counts the same people."""
 
 
@@ -458,7 +458,8 @@ def _subgroup_unit(variable: str, name: str) -> str | None:
     """Return the subgroup a demographic covariate's level lies in, or ``None``.
 
     ``"age group: 60-64"`` lies in ``"age_group=60-69"`` (the ten-year band holds two
-    five-year groups); ``"sex = female"`` is ``"sex=female"``.
+    five-year groups); ``"sex = female"`` is ``"sex=female"``; ``"index year: 2020"`` is
+    ``"index_year=2020"``.
     """
     if variable == "age group":
         try:
@@ -469,6 +470,9 @@ def _subgroup_unit(variable: str, name: str) -> str | None:
         return f"age_group={band}-{band + 9}"
     if variable == "sex" and "=" in name:
         return "sex=" + name.split("=", 1)[1].strip()
+    if variable == "index year" and ":" in name:
+        year = name.split(":", 1)[1].strip()
+        return f"index_year={year}" if year else None
     return None
 
 

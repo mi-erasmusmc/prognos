@@ -139,6 +139,37 @@ class Analysis:
             object.__setattr__(self, "preprocessing", steps)
         if self.split is not None:
             expect(self.split, Split, function="Analysis", argument="split")
+            if self.split.split_date is not None:
+                split_iso = str(self.split.split_date)
+                if self.problem.start_date is not None and split_iso <= str(
+                    self.problem.start_date
+                ):
+                    raise SpecError(
+                        message(
+                            f"Split.split_date ({split_iso}) must be after "
+                            f"Problem.start_date ({self.problem.start_date}).",
+                            "A split_date on or before start_date leaves no entries for training.",
+                            "Choose a split_date inside the problem's [start_date, end_date] "
+                            "window.",
+                            {
+                                "start_date": self.problem.start_date,
+                                "split_date": split_iso,
+                            },
+                        )
+                    )
+                if self.problem.end_date is not None and split_iso > str(self.problem.end_date):
+                    raise SpecError(
+                        message(
+                            f"Split.split_date ({split_iso}) cannot be after "
+                            f"Problem.end_date ({self.problem.end_date}).",
+                            "A split_date after end_date leaves no entries in the test set.",
+                            "Choose a split_date on or before Problem.end_date.",
+                            {
+                                "end_date": self.problem.end_date,
+                                "split_date": split_iso,
+                            },
+                        )
+                    )
         if self.tuning is not None:
             expect(self.tuning, Tuning, function="Analysis", argument="tuning")
         metrics = check_sequence("Analysis", "extra_metrics", self.extra_metrics, empty=True)

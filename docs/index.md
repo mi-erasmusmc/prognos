@@ -86,6 +86,6 @@ Everyday workflows only need `import prognos as pg`. Specialized catalogs live i
 
 - **[Quickstart](quickstart.md)** — one-call development, stage-by-stage control, and ATLAS Circe JSON cohorts.
 - **Tutorials** — [Your first model](tutorials/01-first-model.md), [External validation](tutorials/02-external-validation.md), and [Survival models](tutorials/03-survival.md).
-- **Guides** — [Databases & cohorts](guides/databases.md), [Models & published scores](guides/models.md), [Plots & reports](guides/plots-and-report.md), [Studies & large-scale benchmarks](guides/studies.md), [Extending prognos](guides/extending.md), and [R PatientLevelPrediction bridge](guides/plp-bridge.md).
+- **Guides** — [Databases & cohorts](guides/databases.md), [Models & published scores](guides/models.md), [Plots & reports](guides/plots-and-report.md), [Studies & large-scale benchmarks](guides/studies.md), [Classic OHDSI PLP studies](guides/classic-studies.md), [Extending prognos](guides/extending.md), and [R PatientLevelPrediction bridge](guides/plp-bridge.md).
 - **[Concepts](concepts/follow-up-and-leakage.md)** — follow-up rules, person-level splitting, temporal leakage, and small-cell privacy.
 - **[Reference](reference/index.md)** — [CLI & `site.toml`](reference/cli.md) and full Python API documentation.

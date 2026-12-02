@@ -45,7 +45,7 @@ evaluations; survival evaluations accept `horizon=`, defaulting to the last eval
 | `"precision_recall"` | Binary only: precision (PPV) vs. recall (sensitivity) with average precision (`auprc`) | Outcome prevalence |
 | `"decision_curve"` | Net benefit vs. threshold probability (censoring-weighted against KM horizon risk for survival) | Treat all, treat none |
 | `"risk_distribution"` | Share of entries (or censoring-weighted cases and controls) per 0.01 predicted-risk bin | — |
-| `"subgroups"` | AUROC (or `auc_at_horizon`) and observed/expected ratio with intervals overall and by subgroup | Overall discrimination; O:E = 1 |
+| `"subgroups"` | AUROC (or `auc_at_horizon`) and observed/expected ratio with intervals overall and by subgroup (`"sex"`, `"age_group"`, and optional `"index_year"`) | Overall discrimination; O:E = 1 |
 
 Colors are color-blind safe and every series uses a distinct line style so figures remain legible
 in grayscale. Every split evaluation plots the same way (for example,

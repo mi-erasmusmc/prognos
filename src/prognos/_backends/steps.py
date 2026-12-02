@@ -293,13 +293,21 @@ class FittedScaling(FittedStep):
         }
 
 
-def fit_remove_rare(features: Features, min_fraction: float) -> FittedRemoval:
-    """Learn which covariates are present in fewer than ``min_fraction`` of the rows.
+def fit_remove_rare(
+    features: Features,
+    min_fraction: float,
+    *,
+    min_count: int | None = None,
+) -> FittedRemoval:
+    """Learn which covariates are present in fewer than the required training rows.
 
     A measurement recorded as exactly 0 is present (see `_present_counts`).
     """
     counts = _present_counts(features)
-    rare = counts < min_fraction * features.n_rows
+    threshold = float(min_fraction) * features.n_rows
+    if min_count is not None:
+        threshold = max(threshold, float(min_count))
+    rare = counts < threshold
     return FittedRemoval(_covariate_ids(features)[rare].tolist())
 
 

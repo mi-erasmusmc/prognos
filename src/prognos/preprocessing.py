@@ -83,35 +83,74 @@ class PreprocessingStep:
         return dataclasses.replace(self, **values)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class RemoveRareCovariates(PreprocessingStep):
     """Drop covariates that are non-zero for too few people in the training data.
 
     Args:
         min_fraction: A covariate is kept if at least this share of training entries
-            have a non-zero value.
+            have a non-zero value. Defaults to ``0.001`` when ``min_count`` is omitted,
+            and to ``0.0`` when ``min_count`` is given without an explicit ``min_fraction``.
+        min_count: Optional minimum number of training entries (>= 1) that must have the
+            covariate (for example ``RemoveRareCovariates(min_count=10)`` to drop features
+            seen in fewer than 10 patients). When both ``min_fraction`` and ``min_count``
+            are set, a covariate must meet both thresholds.
     """
 
     min_fraction: float = 0.001
+    min_count: int | None = field(default=None, metadata={"omit_if_default": True})
 
-    def __post_init__(self) -> None:
-        f = self.min_fraction
-        if isinstance(f, bool) or not isinstance(f, int | float) or not 0 <= f <= 1:
+    def __init__(
+        self,
+        min_fraction: float | None = None,
+        min_count: int | None = None,
+    ) -> None:
+        if min_count is not None and (
+            isinstance(min_count, bool) or not isinstance(min_count, int) or min_count < 1
+        ):
+            raise SpecError(
+                message(
+                    "min_count must be a positive whole number or None.",
+                    "It is the minimum number of training entries that must have a covariate "
+                    "for it to be kept.",
+                    "Pass an integer >= 1 (such as 10), or None.",
+                    min_count,
+                )
+            )
+        resolved_fraction: object
+        if min_fraction is None:
+            resolved_fraction = 0.0 if min_count is not None else 0.001
+        else:
+            resolved_fraction = min_fraction
+        if (
+            isinstance(resolved_fraction, bool)
+            or not isinstance(resolved_fraction, int | float)
+            or not 0 <= resolved_fraction <= 1
+        ):
             raise SpecError(
                 message(
                     "min_fraction must be a number from 0 to 1.",
                     "It is the share of training entries that must have a covariate for it "
                     "to be kept.",
                     "Pass, for example, 0.001.",
-                    f,
+                    resolved_fraction,
                 )
             )
+        object.__setattr__(self, "min_fraction", float(resolved_fraction))
+        object.__setattr__(self, "min_count", min_count)
+
+    def threshold(self, n_rows: int) -> float:
+        """Return the minimum present-row count needed to keep a covariate."""
+        frac = float(self.min_fraction) * n_rows
+        return max(frac, float(self.min_count)) if self.min_count is not None else frac
 
     def fit(self, training: TrainingData) -> FittedStep:
         """Learn which covariates are too rare in the training rows. See the base class."""
         from prognos._backends.steps import fit_remove_rare
 
-        return fit_remove_rare(training.features, float(self.min_fraction))
+        return fit_remove_rare(
+            training.features, float(self.min_fraction), min_count=self.min_count
+        )
 
     def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
         """Rebuild the fitted step from its state. See the base class."""

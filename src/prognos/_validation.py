@@ -1470,9 +1470,11 @@ def _site_problem(
 
     A ``target`` or ``outcome`` the caller gives is a cohort of this site and is never
     read through ``cohorts``: it joins the mapping under the model's own id, and the
-    problem extracted stays the model's. When an explicit ``problem`` is passed, its
-    ``target`` and ``outcome`` act the same way and its ``time_at_risk`` must match the
-    model's; differing eligibility rules warn and replace the model's rules for this run.
+    problem extracted reproduces the model's clinical eligibility rules without inheriting
+    the development database's historical calendar accrual bounds (``start_date`` /
+    ``end_date``). When an explicit ``problem`` is passed, its ``target``, ``outcome``,
+    ``start_date`` and ``end_date`` apply for this run and its ``time_at_risk`` must match
+    the model's; differing clinical eligibility rules warn and replace the model's rules.
     """
     from prognos._problem import check_survival_follow_up
 
@@ -1526,7 +1528,7 @@ def _site_problem(
         for name, given in (("target", target), ("outcome", outcome)):
             if given is not None:
                 expect(given, Cohort, function="validate", argument=name)
-        base_problem = own
+        base_problem = dataclasses.replace(own, start_date=None, end_date=None)
         target_given = target
         outcome_given = outcome
 

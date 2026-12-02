@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import datetime as _dt
 import html
 import json
 import os
@@ -17,13 +19,23 @@ from prognos._errors import (
     SpecError,
     check_format,
     check_int,
+    check_optional_date,
+    check_sequence,
     expect_count,
     expect_path,
     fail_field,
     is_int,
     message,
 )
-from prognos._evaluation import CiMethod, Evaluation, EvaluationDetail, MetricName, Subgroup
+from prognos._evaluation import (
+    CiMethod,
+    Evaluation,
+    EvaluationDetail,
+    MetricName,
+    Subgroup,
+    _check_arguments,
+    validate_extra_metrics,
+)
 from prognos._model import Label, Model, _validate_requested_horizons
 from prognos._problem import Cohort, Problem
 from prognos._seeds import derive_seed
@@ -219,6 +231,17 @@ class ModelValidation:
             the same risk) does not lose the validation: `run` keeps the
             validation and records the recalibration in ``StudyResult.failures``
             with the stage ``"recalibrate"``.
+        start_date: Optional inclusive ISO date (``"YYYY-MM-DD"``) or ``datetime.date``
+            restricting the earliest index date at validation sites. ``None`` imposes no
+            lower calendar bound (does not inherit the development model's accrual dates).
+        end_date: Optional inclusive ISO date or ``datetime.date`` restricting the latest
+            index date at validation sites. ``None`` imposes no upper calendar bound.
+        extra_metrics: Optional extra metrics passed to `validate`.
+        subgroups: Optional subgroups passed to `validate` (for example
+            ``("sex", "age_group", "index_year")``).
+        confidence_level: Optional confidence level passed to `validate`.
+        bootstrap_samples: Optional bootstrap resample count passed to `validate`.
+        seed: Optional random seed passed to `validate`.
         name: A label for reports.
 
     Raises:
@@ -231,6 +254,13 @@ class ModelValidation:
     outcome: Cohort | None = None
     horizons: Sequence[int] | None = None
     recalibrate: bool | Literal["intercept", "slope"] = False
+    start_date: str | _dt.date | None = None
+    end_date: str | _dt.date | None = None
+    extra_metrics: Sequence[Metric] | None = None
+    subgroups: Sequence[Subgroup] | None = None
+    confidence_level: float | None = None
+    bootstrap_samples: int | None = None
+    seed: int | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
@@ -310,6 +340,44 @@ class ModelValidation:
                 "horizons",
                 tuple(sorted({int(h) for h in self.horizons if isinstance(h, int)})),
             )
+        resolved_start = check_optional_date("ModelValidation", "start_date", self.start_date)
+        resolved_end = check_optional_date("ModelValidation", "end_date", self.end_date)
+        if (
+            resolved_start is not None
+            and resolved_end is not None
+            and resolved_end < resolved_start
+        ):
+            raise SpecError(
+                message(
+                    f"ModelValidation.end_date ({resolved_end}) is before start_date "
+                    f"({resolved_start}).",
+                    "The study period must include at least one calendar day.",
+                    "Set end_date on or after start_date, or leave one unset.",
+                    {"start_date": resolved_start, "end_date": resolved_end},
+                )
+            )
+        object.__setattr__(self, "start_date", resolved_start)
+        object.__setattr__(self, "end_date", resolved_end)
+        if self.extra_metrics is not None:
+            metrics = check_sequence(
+                "ModelValidation", "extra_metrics", self.extra_metrics, empty=True
+            )
+            object.__setattr__(self, "extra_metrics", validate_extra_metrics(metrics))
+        if (
+            self.subgroups is not None
+            or self.confidence_level is not None
+            or self.bootstrap_samples is not None
+        ):
+            eval_subgroups: Sequence[Subgroup] = (
+                ("sex", "age_group") if self.subgroups is None else self.subgroups
+            )
+            eval_conf = 0.95 if self.confidence_level is None else self.confidence_level
+            eval_boot = 1000 if self.bootstrap_samples is None else self.bootstrap_samples
+            _check_arguments(eval_subgroups, (), eval_conf, eval_boot)
+            if self.subgroups is not None:
+                object.__setattr__(self, "subgroups", tuple(self.subgroups))
+        if self.seed is not None:
+            expect_count(self.seed, function="ModelValidation", argument="seed", minimum=0)
         if isinstance(self.model, Model):
             _check_request_horizons(self, self.model)
 
@@ -870,6 +938,7 @@ class Study:
         detail: EvaluationDetail = "full",
         max_persons: int | None = None,
         max_outcomes: int | None = None,
+        validations: Sequence[ModelValidation] = (),
         description: str = "",
         min_cell_count: int = 5,
         seed: int | None = None,
@@ -881,7 +950,8 @@ class Study:
         ``"<problem>/<estimator>/<covariates>"`` (with ``"seed<k>"`` inserted when
         multiple ``seeds`` are given). Passing ``seeds=[0, 1, 2]`` runs repeated splits in
         one call while extracting the database once and sharing one `PreparedSplit` across
-        all estimators at each seed.
+        all estimators at each seed. Optionally attach existing models to validate via
+        ``validations``.
         """
         seed_tuple = _normalize_seeds("Study.grid", seed, seeds)
         prob_tuple, named, named_sets, include_cov_label = _normalize_grid_inputs(
@@ -906,9 +976,34 @@ class Study:
             max_outcomes=max_outcomes,
             seeds=seed_tuple,
         )
+        resolved_validations: list[Any] = []
+        grid_extra = tuple(extra_metrics) if extra_metrics else None
+        grid_subgroups = None if subgroups is None else tuple(subgroups)
+        grid_conf = confidence_level if confidence_level != 0.95 else None
+        grid_boot = (
+            bootstrap_samples if bootstrap_samples is not None else (0 if ci == "none" else None)
+        )
+        grid_seed = seed_tuple[0] if (seed is not None or seeds is not None) else None
+        for val in validations:
+            if isinstance(val, ModelValidation):
+                updates: dict[str, Any] = {}
+                if val.extra_metrics is None and grid_extra is not None:
+                    updates["extra_metrics"] = grid_extra
+                if val.subgroups is None and grid_subgroups is not None:
+                    updates["subgroups"] = grid_subgroups
+                if val.confidence_level is None and grid_conf is not None:
+                    updates["confidence_level"] = grid_conf
+                if val.bootstrap_samples is None and grid_boot is not None:
+                    updates["bootstrap_samples"] = grid_boot
+                if val.seed is None and grid_seed is not None:
+                    updates["seed"] = grid_seed
+                if updates:
+                    val = dataclasses.replace(val, **updates)
+            resolved_validations.append(val)
         return cls(
             name=name,
             analyses=factorized,
+            validations=resolved_validations,
             description=description,
             min_cell_count=min_cell_count,
         )
@@ -2540,7 +2635,21 @@ _STUDY_FORMAT = (1, 0)
 _MODELS = "models"
 
 
-_VALIDATION_FIELDS = ("model", "target", "outcome", "horizons", "recalibrate", "name")
+_VALIDATION_FIELDS = (
+    "model",
+    "target",
+    "outcome",
+    "horizons",
+    "recalibrate",
+    "start_date",
+    "end_date",
+    "extra_metrics",
+    "subgroups",
+    "confidence_level",
+    "bootstrap_samples",
+    "seed",
+    "name",
+)
 
 
 _STUDY_FIELDS = (
@@ -2645,7 +2754,7 @@ def _check_model_travels(model: Model, label: str) -> None:
 
 def _encoded_validation(validation: ModelValidation, folder: str) -> dict[str, Any]:
     """Return a validation as written into ``study.json``, its model in ``folder``."""
-    return {
+    doc: dict[str, Any] = {
         "model": folder,
         "target": None if validation.target is None else encode(validation.target),
         "outcome": None if validation.outcome is None else encode(validation.outcome),
@@ -2653,6 +2762,21 @@ def _encoded_validation(validation: ModelValidation, folder: str) -> dict[str, A
         "recalibrate": validation.recalibrate,
         "name": validation.name,
     }
+    if validation.start_date is not None:
+        doc["start_date"] = str(validation.start_date)
+    if validation.end_date is not None:
+        doc["end_date"] = str(validation.end_date)
+    if validation.extra_metrics is not None:
+        doc["extra_metrics"] = [encode(m) for m in validation.extra_metrics]
+    if validation.subgroups is not None:
+        doc["subgroups"] = list(validation.subgroups)
+    if validation.confidence_level is not None:
+        doc["confidence_level"] = validation.confidence_level
+    if validation.bootstrap_samples is not None:
+        doc["bootstrap_samples"] = validation.bootstrap_samples
+    if validation.seed is not None:
+        doc["seed"] = validation.seed
+    return doc
 
 
 def _is_study(directory: Path) -> bool:
@@ -2937,12 +3061,21 @@ def _decoded_validation(data: object, root: Path) -> ModelValidation:
         ) from error
     target, outcome = data.get("target"), data.get("outcome")
     horizons = data.get("horizons")
+    raw_extra = data.get("extra_metrics")
+    raw_subgroups = data.get("subgroups")
     return ModelValidation(
         model=model,
         target=None if target is None else decode(target, Cohort),
         outcome=None if outcome is None else decode(outcome, Cohort),
         horizons=None if horizons is None else tuple(horizons),
         recalibrate=data.get("recalibrate", False),
+        start_date=data.get("start_date"),
+        end_date=data.get("end_date"),
+        extra_metrics=None if raw_extra is None else tuple(decode(m, Metric) for m in raw_extra),
+        subgroups=None if raw_subgroups is None else tuple(raw_subgroups),
+        confidence_level=data.get("confidence_level"),
+        bootstrap_samples=data.get("bootstrap_samples"),
+        seed=data.get("seed"),
         name=data.get("name"),
     )
 
@@ -3073,6 +3206,32 @@ def _analysis_hash_entries(analyses: Sequence[Analysis]) -> list[dict[str, objec
     return entries
 
 
+def _validation_identity_entry(v: ModelValidation) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": v.name,
+        "model": _model_identity(v.model),
+        "target": None if v.target is None else spec_hash(v.target),
+        "outcome": None if v.outcome is None else spec_hash(v.outcome),
+        "horizons": None if v.horizons is None else list(v.horizons),
+        "recalibrate": _recalibrate_identity(v),
+    }
+    if v.start_date is not None:
+        entry["start_date"] = str(v.start_date)
+    if v.end_date is not None:
+        entry["end_date"] = str(v.end_date)
+    if v.extra_metrics is not None:
+        entry["extra_metrics"] = [spec_hash(m) for m in v.extra_metrics]
+    if v.subgroups is not None:
+        entry["subgroups"] = list(v.subgroups)
+    if v.confidence_level is not None:
+        entry["confidence_level"] = v.confidence_level
+    if v.bootstrap_samples is not None:
+        entry["bootstrap_samples"] = v.bootstrap_samples
+    if v.seed is not None:
+        entry["seed"] = v.seed
+    return entry
+
+
 def _study_identity(study: Study) -> str:
     """Return the identity of a study: one hash of what it asks for.
 
@@ -3086,16 +3245,6 @@ def _study_identity(study: Study) -> str:
         {
             "name": study.name,
             "analyses": _analysis_hash_entries(study.analyses),
-            "validations": [
-                {
-                    "name": v.name,
-                    "model": _model_identity(v.model),
-                    "target": None if v.target is None else spec_hash(v.target),
-                    "outcome": None if v.outcome is None else spec_hash(v.outcome),
-                    "horizons": None if v.horizons is None else list(v.horizons),
-                    "recalibrate": _recalibrate_identity(v),
-                }
-                for v in study.validations
-            ],
+            "validations": [_validation_identity_entry(v) for v in study.validations],
         }
     )

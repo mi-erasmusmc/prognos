@@ -50,6 +50,7 @@ from prognos._report.html import (
     _slug,
     _software,
     _source_text,
+    _study_period_sentence,
     _subgroups_table,
     _suppression_text,
     _survival_metrics_table,
@@ -368,6 +369,8 @@ class _ValidationReport:
                 "prior_outcome",
                 "prior_outcome_lookback",
                 "incomplete_follow_up",
+                "start_date",
+                "end_date",
             )
             if getattr(here, field) != getattr(there, field)
         ]
@@ -414,10 +417,14 @@ class _ValidationReport:
 
     def section_coverage(self) -> str:
         body = _p(_coverage_sentence(self.coverage))
+        if self.model.defaults:
+            fill_phrase = "filled in with the fixed fallback default defined on the model"
+        else:
+            fill_phrase = "filled in with the value learned in development"
         body += _p(
             "An absent covariate is zero for everyone here, or, for a value whose absence "
-            "does not mean zero (such as a laboratory value), filled in with the value "
-            "learned in development; either way the model still runs, and the risk it gives "
+            f"does not mean zero (such as a laboratory value), {fill_phrase}; either way "
+            "the model still runs, and the risk it gives "
             "leaves that covariate out of account. A covariate with a large weight that is "
             "absent or shifted is the first place to look when performance or calibration "
             "here differ from development. Means are shares for a covariate that is present "
@@ -737,9 +744,8 @@ class _ValidationReport:
             else ""
         )
         return "partly", _p(
-            "The run used every entry into the target cohort recorded in the database, with "
-            f"no restriction on calendar time.{release} The dates of accrual and of the end "
-            "of follow-up are for the authors."
+            f"{_study_period_sentence(self.problem)}{release} The dates of accrual and of "
+            "the end of follow-up are for the authors."
         )
 
     def item_6a(self) -> tuple[Status, str]:
@@ -817,9 +823,14 @@ class _ValidationReport:
         return "partly", body
 
     def item_11(self) -> tuple[Status, str]:
+        fill_how = (
+            "filled in using fixed fallback defaults defined on the model"
+            if self.model.defaults
+            else "filled in by the model's preprocessing"
+        )
         absent = (
             "A covariate the model uses that nobody here has is zero for everyone, or, for a "
-            "value whose absence does not mean zero, filled in by the model's preprocessing "
+            f"value whose absence does not mean zero, {fill_how} "
             "(see the coverage)."
         )
         body = (

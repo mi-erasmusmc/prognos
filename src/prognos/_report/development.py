@@ -49,6 +49,7 @@ from prognos._report.html import (
     _slug,
     _software,
     _source_text,
+    _study_period_sentence,
     _subgroups_table,
     _suppression_text,
     _survival_metrics_table,
@@ -448,8 +449,7 @@ class _Report:
         )
         dates = self._index_years()
         return "partly", _p(
-            "The run used every entry into the target cohort recorded in the database, with "
-            f"no restriction on calendar time.{release}"
+            f"{_study_period_sentence(self.problem)}{release}"
             + (f" {dates}" if dates else "")
             + " Follow-up ends at the end of the time-at-risk or of the observation period, "
             "whichever comes first (item 20a summarises it). Anything more about accrual and "
@@ -604,14 +604,29 @@ class _Report:
                 + ". The model was fitted on all of them, and the same folds chose the "
                 "hyperparameters and give the cross-validated performance."
             )
-        text = (
-            f"The population was split by person: {split.test_fraction:.0%} of people into a "
-            f"test set ({_e(split.method)} split"
-            + (", stratified by outcome" if split.stratify and split.method == "random" else "")
-            + f"), and the rest into {split.folds} folds for cross-validation. No person is in "
-            "both. The model was fitted on the training rows; the test set played no part in "
-            "fitting or tuning."
-        )
+        if split.split_date is not None:
+            gap = self.problem.time_at_risk.end if split.gap_days is None else split.gap_days
+            text = (
+                "The population was split temporally by person at calendar date "
+                f"{_e(split.split_date)}: people with an index date on or after "
+                f"{_e(split.split_date)} went into the test set, and earlier people into "
+                f"{split.folds} folds for cross-validation (with a {gap}-day temporal leakage "
+                "gap before the cutoff). No person is in both. The model was fitted on the "
+                "training rows; the test set played no part in fitting or tuning."
+            )
+        else:
+            gap_note = ""
+            if split.method == "temporal":
+                gap = self.problem.time_at_risk.end if split.gap_days is None else split.gap_days
+                gap_note = f", with a {gap}-day temporal leakage gap"
+            text = (
+                f"The population was split by person: {split.test_fraction:.0%} of people into a "
+                f"test set ({_e(split.method)} split"
+                + (", stratified by outcome" if split.stratify and split.method == "random" else "")
+                + f"{gap_note}), and the rest into {split.folds} folds for cross-validation. No "
+                "person is in both. The model was fitted on the training rows; the test set "
+                "played no part in fitting or tuning."
+            )
         return "filled", _p(text)
 
     def item_12b(self) -> tuple[Status, str]:

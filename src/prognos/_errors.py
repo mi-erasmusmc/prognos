@@ -6,6 +6,7 @@ it, and the offending value. Nothing in prognos swallows an exception and carrie
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 import os
 import re
@@ -246,6 +247,45 @@ def check_optional_text(owner: str, field_name: str, value: object) -> None:
         fail_field(
             owner, field_name, "must be text or None", "It is a label.", "Pass a str.", value
         )
+
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def check_optional_date(owner: str, field_name: str, value: object) -> str | None:
+    """Validate an optional calendar date and return canonical ISO ``'YYYY-MM-DD'`` text.
+
+    Accepts ``None``, a ``datetime.date`` (not ``datetime.datetime``), or an ISO
+    ``'YYYY-MM-DD'`` string.
+    """
+    if value is None:
+        return None
+    if isinstance(value, _dt.datetime):
+        fail_field(
+            owner,
+            field_name,
+            "must be a calendar date ('YYYY-MM-DD' or datetime.date), not datetime",
+            "Cohort index dates are calendar dates without a time of day.",
+            "Pass a date such as '2020-01-01' or datetime.date(2020, 1, 1).",
+            value,
+        )
+    if isinstance(value, _dt.date):
+        return value.isoformat()
+    if isinstance(value, str):
+        text = value.strip()
+        if _ISO_DATE.fullmatch(text):
+            try:
+                return _dt.date.fromisoformat(text).isoformat()
+            except ValueError:
+                pass
+    fail_field(
+        owner,
+        field_name,
+        "must be an ISO date ('YYYY-MM-DD'), datetime.date, or None",
+        "Calendar bounds are matched against OMOP cohort_start_date values.",
+        "Pass a date such as '2020-01-01' or datetime.date(2020, 1, 1).",
+        value,
+    )
 
 
 def check_sequence(

@@ -151,8 +151,12 @@ PlotKind = Literal[
 ]
 """The standard plots. ``"calibration"`` draws the smoothed curve with the risk groups."""
 
-Subgroup = Literal["sex", "age_group", "race", "ethnicity"]
-"""A variable to report subgroup performance by. ``"age_group"`` uses ten-year bands."""
+Subgroup = Literal["sex", "age_group", "race", "ethnicity", "index_year"]
+"""A variable to report subgroup performance by.
+
+``"age_group"`` uses ten-year bands; ``"index_year"`` groups entries by calendar year of
+``index_date``.
+"""
 
 _SUMMARY = (
     "auroc",
@@ -1181,6 +1185,30 @@ def _subgroup_levels(table: pa.Table, variable: str) -> list[tuple[str, NDArray[
         for lo in np.unique(band[known]):
             rows = np.flatnonzero(band == lo)
             levels.append((f"age_group={int(lo)}-{int(lo) + 9}", rows))
+        return levels
+    if variable == "index_year":
+        if "index_date" not in table.column_names:
+            return []
+        column = table["index_date"]
+        if column.null_count == len(column):
+            return []
+        if not (pa.types.is_date(column.type) or pa.types.is_timestamp(column.type)):
+            return []
+        import pyarrow.compute as pc
+
+        years = pc.year(column)
+        assert isinstance(years, pa.Array | pa.ChunkedArray)
+        recorded = np.asarray(years.is_valid().to_numpy(zero_copy_only=False), dtype=bool)
+        if not bool(np.any(recorded)):
+            return []
+        vals = np.asarray(
+            years.fill_null(pa.scalar(0, type=years.type)).to_numpy(zero_copy_only=False),
+            dtype=np.int64,
+        )
+        levels = []
+        for yr in np.unique(vals[recorded]):
+            rows = np.flatnonzero(recorded & (vals == yr))
+            levels.append((f"index_year={int(yr)}", rows))
         return levels
     if variable not in table.column_names:
         return []

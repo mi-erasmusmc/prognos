@@ -7,6 +7,7 @@ labelling then runs on Arrow tables, so that it can be tested without a database
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -74,11 +75,30 @@ COHORT_ROW_COLUMNS = (
 _NO_DAY = np.iinfo(np.int64).max
 
 
-def cohort_persons_sql(dialect: Dialect, cohort_table: str, cohort_id: int) -> str:
+def cohort_persons_sql(
+    dialect: Dialect,
+    cohort_table: str,
+    cohort_id: int,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> str:
     """Return a query for the distinct people in a cohort (used for sampling)."""
+    clauses = [f"cohort_definition_id = {int(cohort_id)}"]
+    if start_date is not None:
+        clauses.append(
+            f"{dialect.cast('cohort_start_date', 'date')} >= "
+            f"{dialect.cast(dialect.literal(start_date), 'date')}"
+        )
+    if end_date is not None:
+        clauses.append(
+            f"{dialect.cast('cohort_start_date', 'date')} <= "
+            f"{dialect.cast(dialect.literal(end_date), 'date')}"
+        )
+    where = "\n  AND ".join(clauses)
     return (
         f"SELECT DISTINCT {dialect.cast('subject_id', 'bigint')} AS person_id\n"
-        f"FROM {cohort_table}\nWHERE cohort_definition_id = {int(cohort_id)}"
+        f"FROM {cohort_table}\nWHERE {where}"
     )
 
 
@@ -389,7 +409,9 @@ class Labelled:
         population: The population table (standard population schema), with
             dense ``row_id`` from 0.
         cohort_row_ids: For each population row, the ``row_id`` in the cohort-row table.
-        steps: The attrition, one entry per step in `STEPS`.
+        steps: The attrition, one entry per step in `STEPS` (plus the optional
+            ``"study_period"`` step after ``"in_observation"`` when calendar date bounds
+            are configured on `Problem`).
     """
 
     population: pa.Table
@@ -430,6 +452,57 @@ def _int_column(
     return values.astype(np.int64), valid
 
 
+_EPOCH = _dt.date(1970, 1, 1)
+
+
+def _date_to_epoch_days(value: str | _dt.date) -> int:
+    d = value if isinstance(value, _dt.date) else _dt.date.fromisoformat(value)
+    return (d - _EPOCH).days
+
+
+def _date_days_column(table: pa.Table, name: str) -> tuple[NDArray[np.int64], NDArray[np.bool_]]:
+    """Return a date column as (days since 1970-01-01, non-null mask).
+
+    Normalizes ``date32``, ``date64``, timestamps, and ISO strings safely via ``date32``.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    col = table.column(name)
+    valid_arr = pc.is_valid(col)
+    assert isinstance(valid_arr, pa.Array | pa.ChunkedArray)
+    valid = np.asarray(valid_arr.to_numpy(zero_copy_only=False), dtype=bool)
+    as_date = pc.cast(col, pa.date32(), safe=False)
+    as_int = pc.cast(as_date, pa.int32())
+    filled = pc.fill_null(as_int, pa.scalar(0, type=pa.int32()))
+    assert isinstance(filled, pa.Array | pa.ChunkedArray)
+    days = np.asarray(filled.to_numpy(zero_copy_only=False), dtype=np.int64)
+    return days, valid
+
+
+def _study_period_mask(
+    index_days: NDArray[np.int64],
+    index_valid: NDArray[np.bool_],
+    problem: Problem,
+) -> NDArray[np.bool_]:
+    mask = index_valid.copy()
+    if problem.start_date is not None:
+        mask &= index_days >= _date_to_epoch_days(problem.start_date)
+    if problem.end_date is not None:
+        mask &= index_days <= _date_to_epoch_days(problem.end_date)
+    return mask
+
+
+def _study_period_description(problem: Problem) -> str:
+    if problem.start_date is not None and problem.end_date is not None:
+        return f"Index date between {problem.start_date} and {problem.end_date}"
+    if problem.start_date is not None:
+        return f"Index date on or after {problem.start_date}"
+    if problem.end_date is not None:
+        return f"Index date on or before {problem.end_date}"
+    return "No study period restriction"
+
+
 def _descriptions(problem: Problem) -> dict[str, str]:
     lookback = problem.prior_outcome_lookback
     window = "all prior history" if lookback is None else f"the last {lookback} days"
@@ -453,6 +526,7 @@ def _descriptions(problem: Problem) -> dict[str, str]:
     return {
         "target_cohort": "Entries in the target cohort",
         "in_observation": "Index date inside an observation period",
+        "study_period": _study_period_description(problem),
         "first_entry_only": "First entry of each person"
         if problem.first_entry_only
         else "All entries kept (first_entry_only=False)",
@@ -583,9 +657,7 @@ def label(
     from_obs_start, in_observation = _int_column(cohort_rows, "days_from_obs_start", -1)
     to_obs_end, has_end = _int_column(cohort_rows, "days_to_obs_end", -1)
     in_observation &= has_end
-    index_days = np.asarray(
-        cohort_rows.column("index_date").cast(pa.int32()).to_numpy(zero_copy_only=False)
-    ).astype(np.int64)
+    index_days, index_valid = _date_days_column(cohort_rows, "index_date")
 
     tar = problem.time_at_risk
     tar_start = tar.start + (to_cohort_end if tar.start_anchor == "cohort_end" else 0)
@@ -648,6 +720,9 @@ def label(
     record("target_cohort")
     keep &= in_observation
     record("in_observation")
+    if problem.start_date is not None or problem.end_date is not None:
+        keep &= _study_period_mask(index_days, index_valid, problem)
+        record("study_period")
     if problem.first_entry_only:
         keep = _first_entries(keep, row_id, index_days, person)
     record("first_entry_only")
@@ -675,7 +750,7 @@ def label(
         [
             pa.array(np.arange(selected.size, dtype=np.int32)),
             pa.array(person[selected], type=pa.int64()),
-            cohort_rows.column("index_date").take(take).cast(pa.date32()),
+            cohort_rows.column("index_date").take(take).cast(pa.date32(), safe=False),
             pa.array(outcome[selected], type=pa.bool_()),
             pa.array(
                 first_day[selected].astype(np.int32),
@@ -735,9 +810,7 @@ def select_new(
     from_obs_start, in_observation = _int_column(cohort_rows, "days_from_obs_start", -1)
     _, has_end = _int_column(cohort_rows, "days_to_obs_end", -1)
     in_observation &= has_end
-    index_days = np.asarray(
-        cohort_rows.column("index_date").cast(pa.int32()).to_numpy(zero_copy_only=False)
-    ).astype(np.int64)
+    index_days, index_valid = _date_days_column(cohort_rows, "index_date")
 
     order = _sorted_order(row_id)
     prior = np.zeros(n, dtype=bool)
@@ -777,6 +850,9 @@ def select_new(
     record("target_cohort")
     keep &= in_observation
     record("in_observation")
+    if problem.start_date is not None or problem.end_date is not None:
+        keep &= _study_period_mask(index_days, index_valid, problem)
+        record("study_period")
     if problem.first_entry_only:
         keep = _first_entries(keep, row_id, index_days, person)
     record("first_entry_only")
@@ -794,7 +870,7 @@ def select_new(
         [
             pa.array(np.arange(size, dtype=np.int32)),
             pa.array(person[selected], type=pa.int64()),
-            cohort_rows.column("index_date").take(take).cast(pa.date32()),
+            cohort_rows.column("index_date").take(take).cast(pa.date32(), safe=False),
             pa.nulls(size, pa.bool_()),
             pa.nulls(size, pa.int32()),
             pa.nulls(size, pa.int32()),

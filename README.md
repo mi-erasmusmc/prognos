@@ -153,6 +153,7 @@ and Python.
   [Models & published scores](https://ohdsi.github.io/prognos/guides/models/),
   [Plots & reports](https://ohdsi.github.io/prognos/guides/plots-and-report/),
   [Studies & large-scale benchmarks](https://ohdsi.github.io/prognos/guides/studies/),
+  [Classic OHDSI PLP studies](https://ohdsi.github.io/prognos/guides/classic-studies/),
   [Extending prognos](https://ohdsi.github.io/prognos/guides/extending/),
   [R PLP bridge](https://ohdsi.github.io/prognos/guides/plp-bridge/)
 - [Concepts](https://ohdsi.github.io/prognos/concepts/follow-up-and-leakage/) — follow-up rules, splitting by person,
