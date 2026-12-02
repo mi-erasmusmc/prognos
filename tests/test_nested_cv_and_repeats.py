@@ -103,6 +103,7 @@ def test_study_grid_multi_seed_spec_hash_and_persistence(tmp_path: Path) -> None
         )
 
 
+@pytest.mark.cyclops
 def test_study_grid_multi_seed_runs_end_to_end_with_ledger(tmp_path: Path) -> None:
     with pg.eunomia() as cdm:
         prob = pg.Problem(
@@ -199,6 +200,7 @@ def test_partition_nested_cv_disjoint_complete_and_person_grouped(stratify: bool
     assert len(seen_test_persons) == len(set(pop_map.values()))
 
 
+@pytest.mark.cyclops
 def test_imperative_nested_cv_and_predictions_concat_binary_and_survival() -> None:
     with pg.eunomia() as cdm:
         prob = pg.Problem(
@@ -261,6 +263,7 @@ def test_imperative_nested_cv_and_predictions_concat_binary_and_survival() -> No
         pg.Predictions.concat([outer_preds[1], unlabeled])
 
 
+@pytest.mark.cyclops
 def test_study_nested_cv_round_trip_and_run(tmp_path: Path) -> None:
     prob = pg.Problem(
         target=pg.Cohort(1),

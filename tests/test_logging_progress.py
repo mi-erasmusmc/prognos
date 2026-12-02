@@ -362,6 +362,7 @@ def test_execute_plan_on_step_callback() -> None:
     ]
 
 
+@pytest.mark.cyclops
 def test_end_to_end_extract_and_fit_logs_stages_without_patient_ids(
     caplog: pytest.LogCaptureFixture, cdm: pg.CdmDatabase
 ) -> None:

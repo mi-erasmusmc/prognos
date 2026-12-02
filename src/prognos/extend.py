@@ -22,7 +22,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar, cast
 
 from prognos._errors import DataError
 from prognos._tuning import Search, Tuning
@@ -306,14 +306,16 @@ class Features:
         shared = isinstance(matrix, csr_matrix) and not any(
             a.flags.writeable for a in (matrix.data, matrix.indices, matrix.indptr)
         )
-        csr = matrix if shared else csr_matrix(matrix, dtype=np.float64, copy=True)
+        csr: Any = (
+            matrix if shared else csr_matrix(cast("Any", matrix), dtype=np.float64, copy=True)
+        )
         if csr.dtype != np.float64:
             csr = csr.astype(np.float64)
         if not csr.has_canonical_format:
             csr = csr.copy()
             csr.sum_duplicates()
         return cls._create(
-            csr.data,
+            np.asarray(csr.data, dtype=np.float64),
             csr.indices,
             csr.indptr,
             reference,

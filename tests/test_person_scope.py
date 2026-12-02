@@ -427,6 +427,7 @@ def test_scoped_outcome_deduplicates_multi_entry_target_cohorts(
 
 
 @pytest.mark.cohorts
+@pytest.mark.cyclops
 def test_scoped_cohorts_with_cache_and_max_outcomes_and_predict_new(
     eunomia_file: Path, tmp_path: Path
 ) -> None:

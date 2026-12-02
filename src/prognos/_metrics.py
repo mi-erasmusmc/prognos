@@ -819,8 +819,14 @@ class BinaryKernel:
                     v10 = v10_g
                     v01 = v01_g
                 theta = float(point[0])
-                s1_c = np.bincount(cluster, weights=y * (v10 - theta), minlength=g_total)
-                s0_c = np.bincount(cluster, weights=(1.0 - y) * (v01 - theta), minlength=g_total)
+                s1_c = np.asarray(
+                    np.bincount(cluster, weights=y * (v10 - theta), minlength=g_total),
+                    dtype=np.float64,
+                )
+                s0_c = np.asarray(
+                    np.bincount(cluster, weights=(1.0 - y) * (v01 - theta), minlength=g_total),
+                    dtype=np.float64,
+                )
                 m1_c = np.bincount(cluster, weights=y, minlength=g_total)
                 m0_c = np.bincount(cluster, weights=1.0 - y, minlength=g_total)
                 g1 = int(np.count_nonzero(m1_c > 0))
@@ -841,7 +847,9 @@ class BinaryKernel:
 
         # Helper for person-clustered ratio-estimator variance of an entry mean
         def _mean_se(entry_vals: NDArray[np.float64], mean_val: float) -> float | None:
-            s_g = np.bincount(cluster, weights=entry_vals, minlength=g_total)
+            s_g = np.asarray(
+                np.bincount(cluster, weights=entry_vals, minlength=g_total), dtype=np.float64
+            )
             diff = s_g - mean_val * k_g
             var = (g_total / (g_total - 1.0)) * _dot(diff, diff) / (float(n) * float(n))
             if not np.isfinite(var) or var < 0.0:
@@ -873,8 +881,12 @@ class BinaryKernel:
         if np.isfinite(point[7]):
             denom = float(self._risk.sum())
             if denom > 0.0:
-                y_g = np.bincount(cluster, weights=y, minlength=g_total)
-                r_g = np.bincount(cluster, weights=self._risk, minlength=g_total)
+                y_g = np.asarray(
+                    np.bincount(cluster, weights=y, minlength=g_total), dtype=np.float64
+                )
+                r_g = np.asarray(
+                    np.bincount(cluster, weights=self._risk, minlength=g_total), dtype=np.float64
+                )
                 rho = float(point[7])
                 diff = y_g - rho * r_g
                 var_oe = (g_total / (g_total - 1.0)) * _dot(diff, diff) / (denom * denom)
@@ -888,7 +900,9 @@ class BinaryKernel:
             p_i = _expit(self._intercept + self._x)
             h_int = float(_dot(p_i, 1.0 - p_i))
             if h_int > 1e-12:
-                u_g = np.bincount(cluster, weights=y - p_i, minlength=g_total)
+                u_g = np.asarray(
+                    np.bincount(cluster, weights=y - p_i, minlength=g_total), dtype=np.float64
+                )
                 var_int = (g_total / (g_total - 1.0)) * _dot(u_g, u_g) / (h_int * h_int)
                 if np.isfinite(var_int) and var_int >= 0.0:
                     se = math.sqrt(var_int)
@@ -906,7 +920,10 @@ class BinaryKernel:
                 x_c = self._x - x_bar
                 s_xx = float(_dot(v_s * x_c, x_c))
                 if s_xx > 1e-12 * max(w_sum, 1.0):
-                    u1_g = np.bincount(cluster, weights=(y - p_s) * x_c, minlength=g_total)
+                    u1_g = np.asarray(
+                        np.bincount(cluster, weights=(y - p_s) * x_c, minlength=g_total),
+                        dtype=np.float64,
+                    )
                     var_sl = (g_total / (g_total - 1.0)) * _dot(u1_g, u1_g) / (s_xx * s_xx)
                     if np.isfinite(var_sl) and var_sl >= 0.0:
                         se = math.sqrt(var_sl)
@@ -2093,8 +2110,10 @@ def survival_threshold_table(
         if t_work.size == 0:
             return np.zeros(0, dtype=np.float64), total
         b = np.searchsorted(t_work, r_sub, side="right")
-        hist = np.bincount(b, weights=w_sub, minlength=t_work.size + 1)
-        out_s = np.cumsum(hist[:0:-1])[::-1]
+        hist = np.asarray(
+            np.bincount(b, weights=w_sub, minlength=t_work.size + 1), dtype=np.float64
+        )
+        out_s = np.cumsum(hist[:0:-1], dtype=np.float64)[::-1]
         if t_order is None:
             return out_s, total
         out = np.empty(t_work.size, dtype=np.float64)

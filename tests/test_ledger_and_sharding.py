@@ -50,6 +50,7 @@ def _synthetic_predictions(
     return Predictions._create(table, outcome_type="binary", horizons=[365], label=label)
 
 
+@pytest.mark.cyclops
 def test_study_ledger_multishard_compact_models_and_zero_refit_repair(
     cdm: pg.CdmDatabase, tmp_path: Path
 ) -> None:
@@ -306,6 +307,7 @@ def test_export_ledger_adr0011_cross_budget_spacing_and_collect_multisite(
         pg.collect([zip_a, zip_a])
 
 
+@pytest.mark.cyclops
 def test_run_spawn_workers_and_ledger_storage_exact_parity(
     cdm: pg.CdmDatabase, tmp_path: Path
 ) -> None:
@@ -373,6 +375,7 @@ def test_run_spawn_workers_and_ledger_storage_exact_parity(
     assert d_cmp == s_cmp
 
 
+@pytest.mark.cyclops
 def test_two_phase_hpc_cli_extract_shard_export_workflow(
     eunomia_file: Path, tmp_path: Path
 ) -> None:

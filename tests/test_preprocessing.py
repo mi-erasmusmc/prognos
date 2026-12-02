@@ -395,6 +395,7 @@ def test_filter_columns_chunked_scaling_and_impute_fast_paths(
     assert imp.state() == {"method": "median", "covariate_ids": [], "values": [], "indicators": []}
 
 
+@pytest.mark.cyclops
 def test_robust_normalisation_with_impute_and_model_save_load(tmp_path: Path) -> None:
     import prognos as pg
 
