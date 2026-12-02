@@ -806,6 +806,7 @@ def test_split_date_guards_and_outer_test_key() -> None:
         )
 
 
+@pytest.mark.cyclops
 def test_study_grid_validations_run_ledger_save_load_and_shard_guard(tmp_path: Path) -> None:
     """Study.grid validations run under LedgerStorage and round-trip save/load."""
     from prognos.types import Execution, LedgerStorage
@@ -876,6 +877,7 @@ def test_study_grid_validations_run_ledger_save_load_and_shard_guard(tmp_path: P
             )
 
 
+@pytest.mark.cyclops
 def test_bridge_export_import_model_preserves_dates_and_min_count_note(tmp_path: Path) -> None:
     """export_model -> import_model round-trips start_date/end_date and logs min_count."""
     from prognos.bridge import plp

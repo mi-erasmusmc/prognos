@@ -27,12 +27,12 @@ _PYTHON_BLOCK = re.compile(
 )
 
 
-def _extract_scripts(md_path: Path) -> list[str]:
-    """Return executable scripts from Markdown ``python`` fences, joining continuation blocks."""
+def _extract_scripts(md_path: Path, *, join_continuations: bool = True) -> list[str]:
+    """Return executable scripts from Markdown ``python`` fences."""
     scripts: list[str] = []
     for marker, raw in _PYTHON_BLOCK.findall(md_path.read_text(encoding="utf-8")):
         code = textwrap.dedent(raw)
-        if (marker or code.lstrip().startswith("# continues")) and scripts:
+        if join_continuations and (marker or code.lstrip().startswith("# continues")) and scripts:
             scripts[-1] += "\n" + code
         else:
             scripts.append(code)
@@ -209,7 +209,9 @@ def test_guide_studies_and_large_scale_runs(tmp_path: Path) -> None:
 
 
 def test_guide_classic_studies_specs_run(tmp_path: Path) -> None:
-    scripts = _extract_scripts(ROOT / "docs" / "guides" / "classic-studies.md")
+    scripts = _extract_scripts(
+        ROOT / "docs" / "guides" / "classic-studies.md", join_continuations=False
+    )
     assert len(scripts) == 14
 
     # Syntax-check every python block in the guide unconditionally
@@ -235,7 +237,9 @@ def test_guide_classic_studies_catalogue_runs(tmp_path: Path) -> None:
 
     import prognos as pg
 
-    scripts = _extract_scripts(ROOT / "docs" / "guides" / "classic-studies.md")
+    scripts = _extract_scripts(
+        ROOT / "docs" / "guides" / "classic-studies.md", join_continuations=False
+    )
     assert len(scripts) == 14
 
     # Block 0: Reps 2018 multi-outcome LASSO grid with all 21 real Circe JSON outcomes
@@ -286,7 +290,9 @@ def test_guide_classic_studies_catalogue_runs(tmp_path: Path) -> None:
 def test_guide_classic_studies_eunomia_runs(tmp_path: Path) -> None:
     import math
 
-    scripts = _extract_scripts(ROOT / "docs" / "guides" / "classic-studies.md")
+    scripts = _extract_scripts(
+        ROOT / "docs" / "guides" / "classic-studies.md", join_continuations=False
+    )
     assert len(scripts) == 14
 
     # Block 6: Paired LASSO vs risk score on Eunomia (LASSO must not receive cha2ds2_vasc)

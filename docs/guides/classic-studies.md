@@ -56,7 +56,7 @@ and fitting L1-regularized logistic regression (75/25 split, 3-fold CV) across f
 
 ```python
 import prognos as pg
-from prediction_task_catalogue import classic_studies as cs
+from prediction_task_catalogue import classic_studies as cs  # ty: ignore[import-not-found]
 from prognos.preprocessing import Normalize, RemoveRareCovariates, RemoveRedundantCovariates
 
 # Load verbatim OHDSI Circe JSON cohorts (target #2788 + all 21 outcomes);
@@ -102,6 +102,8 @@ print(f"Configured {len(study.analyses)} analyses across {len(problems)} outcome
 Run locally against an OMOP CDM (or save `study.save("reps_2018_study")` to send to sites via
 `prognos run reps_2018_study --site site.toml --output out` — Circe JSON definitions travel inside
 `study.json` automatically):
+
+<!-- continues -->
 
 ```python
 with pg.connect(
@@ -150,7 +152,7 @@ verbatim `CovidSimpleModels` Circe JSONs:
 ```python
 import dataclasses
 import prognos as pg
-from prediction_task_catalogue import classic_studies as cs
+from prediction_task_catalogue import classic_studies as cs  # ty: ignore[import-not-found]
 from prognos.covariates import Concepts, Covariates, Demographics, Window
 
 cover = cs.get_study("seek_cover_2022")
@@ -251,12 +253,15 @@ covid_validation = pg.Study(
     ],
     min_cell_count=10,
 )
+assert cover_h.importance is not None
 print(f"COVER-H has {cover_h.importance.num_rows} non-zero terms; ready to validate.")
 ```
 
 Execute proxy development on a historical CDM and validate `COVER-H` on 2020 COVID-19 (sites with
 pre-materialized local cohorts can override any cohort ID via `cohorts=` or `site.toml` — `prognos`
 keeps the model's covariate identities intact automatically):
+
+<!-- continues -->
 
 ```python
 with pg.connect(
@@ -299,7 +304,7 @@ into one network validation `Study`:
 
 ```python
 import prognos as pg
-from prediction_task_catalogue import classic_studies as cs
+from prediction_task_catalogue import classic_studies as cs  # ty: ignore[import-not-found]
 from prognos.covariates import Covariates, RiskScore
 
 afib = cs.get_study("reps_2020_afib_stroke")
@@ -356,6 +361,8 @@ print(f"Configured {len(study.validations)} published stroke score validations."
 
 Save the study to ship to international sites, or execute locally and inspect both uncalibrated and
 recalibrated performance:
+
+<!-- continues -->
 
 ```python
 study.save("reps_2020_stroke_study")  # send to sites; each site runs `prognos run`
@@ -454,7 +461,7 @@ reject multi-horizon `horizons=`), build the 4-way comparison as an explicit `St
 
 ```python
 import prognos as pg
-from prediction_task_catalogue import classic_studies as cs
+from prediction_task_catalogue import classic_studies as cs  # ty: ignore[import-not-found]
 from prognos.types import FollowUpRule
 
 ltfu = cs.get_study("reps_2021_ltfu_nausea")
@@ -506,6 +513,8 @@ print([a.name for a in ltfu_study.analyses])
 Execute all four strategies in one call (extracting the target cohort covariates once and reusing
 them across all four analyses) and compare discrimination and calibration across rules:
 
+<!-- continues -->
+
 ```python
 with pg.connect(
     "postgresql://analyst@dbserver:5432/cdm", cdm_schema="cdm", work_schema="scratch"
@@ -552,7 +561,7 @@ a custom `CovariateAnalysis`:
 ```python
 import math
 import prognos as pg
-from prediction_task_catalogue import classic_studies as cs
+from prediction_task_catalogue import classic_studies as cs  # ty: ignore[import-not-found]
 from prognos.covariates import Covariates, Demographics, MeasurementValues, Window
 
 walters = cs.get_study("john_2022_walters_dementia")
@@ -601,11 +610,14 @@ walters_cox = pg.Model.from_coefficients(
     baseline_hazard={1825: -math.log(0.9969)},
     horizons=[1825],
 )
+assert walters_cox.importance is not None
 print(f"Walters Cox model built with {walters_cox.importance.num_rows} linear predictors.")
 ```
 
 Validate directly against an OMOP CDM, inspect covariate coverage (to verify BMI unit matching and
 missingness across sites), recalibrate, and generate a TRIPOD+AI validation report:
+
+<!-- continues -->
 
 ```python
 with pg.connect(
@@ -761,6 +773,8 @@ with tempfile.TemporaryDirectory() as tmp:
 ```
 
 Once imported, execute `migrated` identically to any native `prognos` study:
+
+<!-- continues -->
 
 ```python
 with pg.connect(
