@@ -93,6 +93,44 @@ meds.export_labels(pop_data, "labels_for_meds_tab", partition=partition, meds_di
 meds.export_cv_splits(partition, "meds_cv_splits")
 ```
 
+## Export an OMOP CDM directly to MEDS (`meds.export_dataset`)
+
+If you do not already maintain a site-wide `OMOP_MEDS` extract — or you want a fast, cohort-scoped MEDS dataset straight from DuckDB, PostgreSQL, SQL Server, or Databricks without dumping an entire database to CSV/Parquet first — `meds.export_dataset` writes a complete MEDS v0.3/v0.4 dataset (`data/`, `metadata/dataset.json`, `metadata/codes.parquet`, and `metadata/subject_splits.parquet`) streaming one subject-contiguous shard at a time.
+
+Passing `labels_dir=` writes matching `meds.LabelSchema` shards mirrored to `data/` in the same call so `MEDS-Tab` / `MEDS-DEV` can run immediately with zero split, shard, or timestamp mismatch:
+
+```python
+import prognos as pg
+from prognos.bridge import meds
+
+cdm = pg.eunomia()
+problem = pg.Problem(
+    target=pg.Cohort(1, name="Celecoxib"),
+    outcome=pg.Cohort(3, name="GI bleed"),
+    time_at_risk=pg.TimeAtRisk(1, 365),
+)
+
+pop_data = meds.extract_population(problem, cdm)
+partition = pg.split(pop_data, pg.Split(test_fraction=0.25, folds=3), seed=42)
+
+# Export cohort-scoped MEDS data + metadata + matching MEDS-Tab labels in one call
+dataset_report = meds.export_dataset(
+    cdm,
+    "meds_study",
+    source=pop_data,
+    partition=partition,
+    labels_dir="meds_labels",
+)
+print(dataset_report)
+```
+
+Key options on `meds.export_dataset`:
+
+- **Scope (`source=`):** Pass `PredictionData`, `DevelopmentResult`, `ValidationResult`, a sequence of integer `person_id`s, or `None` (default) to export every person in `cdm.person`.
+- **Code encoding (`code_format=`):** `"vocabulary"` *(default)* writes `<vocabulary_id>/<concept_code>` (e.g. `SNOMED/44054006`, `LOINC/2345-7`, matching `OMOP_MEDS` / `meds_etl`) with `OMOP/<concept_id>` fallback; `"concept_id"` writes `OMOP/<concept_id>`. Sentinel codes `MEDS_BIRTH` and `MEDS_DEATH` always follow the MEDS standard, and static demographics (`gender`, `race`, `ethnicity`) are emitted with `time=NULL` sorted before timed events.
+- **Units, categorical results, and hierarchy:** Numeric measurements/observations with a `unit_concept_id` are qualified as `<base_code>//<unit_code>` (`include_units=True`), categorical `value_as_concept_id` results as `<base_code>//<value_code>`, optional `//END` events with `include_end_events=True`, optional `text_value` with `include_text_values=True`, and direct `concept_ancestor` parents in `metadata/codes.parquet` (`include_parent_codes=True`).
+- **Memory-bounded sharding (`shard_size=` / `n_shards=`):** Processes one subject-contiguous shard at a time (default `shard_size=50_000` subjects) using `ScratchSpace`, keeping peak memory bounded on large databases.
+
 ## Schema and data integrity checks
 
 - **Exact MEDS Arrow schemas:**
