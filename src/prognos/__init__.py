@@ -16,8 +16,8 @@ package and hold the catalogues, extension points and typing definitions:
 ``prognos.covariates`` (covariate analyses), ``prognos.preprocessing`` (preprocessing
 steps), ``prognos.models`` (the built-in models, also available here), ``prognos.extend``
 (base classes for adding to them) and ``prognos.types`` (type aliases and secondary
-types used in signatures). ``prognos.bridge.plp`` talks to R PatientLevelPrediction and
-is imported on its own.
+types used in signatures). ``prognos.bridge.plp`` (R PatientLevelPrediction) and
+``prognos.bridge.meds`` (Medical Event Data Standard, MEDS) are imported on their own.
 """
 
 from __future__ import annotations
@@ -57,7 +57,13 @@ from prognos._progress import _configure_package_logging, configure
 from prognos._provenance import Provenance
 from prognos._split import Partition, Split, split
 from prognos._tuning import Choice, LogUniform, Tuning, Uniform
-from prognos._validation import Recalibration, ValidationResult, recalibrate, validate
+from prognos._validation import (
+    PredictionRecalibration,
+    Recalibration,
+    ValidationResult,
+    recalibrate,
+    validate,
+)
 from prognos.covariates import Covariates
 from prognos.models import (
     MLP,
@@ -100,6 +106,7 @@ __all__ = [
     "ModelValidation",
     "Partition",
     "PredictionData",
+    "PredictionRecalibration",
     "Predictions",
     "Problem",
     "PrognosError",

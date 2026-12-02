@@ -12,3 +12,4 @@ Complete API and command-line reference for `prognos`.
 | **[`prognos.extend`](extend.md)** | Base classes and contracts for custom estimators, covariate analyses, preprocessing steps, metrics, and `fit_prepared` / `LinearWeights`. |
 | **[`prognos.types`](types.md)** | Large-scale runtime and ledger types (`PreparedSplit`, `PreparedTestSet`, `StudyLedger`, `Execution`, `LedgerStorage`), structured rows, and type aliases. |
 | **[`prognos.bridge.plp`](bridge-plp.md)** | Functions for exchanging models and results with R `PatientLevelPrediction`. |
+| **[`prognos.bridge.meds`](bridge-meds.md)** | Functions for exporting MEDS labels/splits and importing MEDS predictions. |
