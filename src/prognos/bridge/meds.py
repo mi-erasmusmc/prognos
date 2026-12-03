@@ -38,6 +38,12 @@ from prognos._problem import Problem
 from prognos._provenance import prognos_version
 from prognos._split import Partition
 from prognos._validation import ValidationResult
+from prognos.bridge._meds_etl import (
+    DEFAULT_MEDS_DOMAINS,
+    CodeFormat,
+    MedDomain,
+    export_dataset,
+)
 from prognos.bridge._report import BridgeReport
 from prognos.covariates import Covariates
 
@@ -46,12 +52,16 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 __all__ = [
+    "DEFAULT_MEDS_DOMAINS",
     "BridgeReport",
+    "CodeFormat",
     "LabelLayout",
+    "MedDomain",
     "MedSplit",
     "MissingSubjectsPolicy",
     "PredictionTimePolicy",
     "export_cv_splits",
+    "export_dataset",
     "export_labels",
     "export_splits",
     "extract_population",
