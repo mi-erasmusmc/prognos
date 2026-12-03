@@ -425,10 +425,8 @@ def _build_label_table(
 
 
 def _make_keys(subject_ids: NDArray[np.int64], days: NDArray[np.int64]) -> NDArray[Any]:
-    keys = np.empty(subject_ids.size, dtype=_KEY_DTYPE)
-    keys["s"] = subject_ids
-    keys["d"] = days
-    return keys
+    stacked = np.ascontiguousarray(np.column_stack((subject_ids, days)), dtype="<i8")
+    return stacked.view(_KEY_DTYPE).reshape(-1)
 
 
 def _check_unique_keys(
@@ -445,7 +443,8 @@ def _check_unique_keys(
     if bool(np.any(dups)):
         n_dups = int(np.count_nonzero(dups))
         first = sorted_keys[1:][dups][0]
-        sample_date = datetime.date(1970, 1, 1) + datetime.timedelta(days=int(first["d"]))
+        first_sid, first_day = int(first[0]), int(first[1])
+        sample_date = datetime.date(1970, 1, 1) + datetime.timedelta(days=first_day)
         raise DataError(
             message(
                 f"{what} contains duplicate (subject_id, prediction_time) pairs.",
@@ -454,7 +453,7 @@ def _check_unique_keys(
                 "unambiguously.",
                 "Deduplicate same-day target cohort entries (or set first_entry_only=True on "
                 "Problem) before exporting to MEDS.",
-                f"{n_dups} duplicate(s), e.g. subject_id={int(first['s'])} on {sample_date}",
+                f"{n_dups} duplicate(s), e.g. subject_id={first_sid} on {sample_date}",
             )
         )
 
