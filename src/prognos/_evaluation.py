@@ -660,6 +660,77 @@ class Evaluation:
         export_evaluation(self, target, min_cell_count=min_cell_count)
         return target
 
+    def report(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        title: str | None = None,
+        min_cell_count: int | None = None,
+    ) -> Path:
+        """Write a self-contained HTML report for this evaluation.
+
+        Useful for standalone or externally imported predictions (such as MEDS models)
+        where no `DevelopmentResult` or `ValidationResult` exists. Counts below
+        ``min_cell_count`` are suppressed before rendering.
+
+        Args:
+            path: The file to write. Missing parent folders are created automatically.
+            title: Optional heading for the report. Defaults to a label-based title.
+            min_cell_count: Counts below this are suppressed in the report. Defaults to
+                the evaluation's exported minimum, or ``5`` for a local evaluation.
+
+        Returns:
+            The report file path written.
+
+        Raises:
+            SpecError: If ``min_cell_count`` is negative or not a whole number, or
+                ``title`` is not a string or ``None``.
+            DataError: If the parent directory cannot be created.
+
+        Example:
+            >>> ev = pg.evaluate(predictions)  # doctest: +SKIP
+            >>> ev.report("meds_tab_report.html", title="MEDS-Tab held-out")  # doctest: +SKIP
+        """
+        from prognos._report import write_evaluation_report
+
+        target = expect_path(path, function="Evaluation.report", argument="path")
+        effective = (
+            (self._exported_minimum if self._exported_minimum is not None else 5)
+            if min_cell_count is None
+            else min_cell_count
+        )
+        write_evaluation_report(self, target, title=title, min_cell_count=effective)
+        return target
+
+    def to_html(
+        self,
+        *,
+        title: str | None = None,
+        min_cell_count: int | None = None,
+    ) -> str:
+        """Return the self-contained HTML report for this evaluation as a string.
+
+        Args:
+            title: Optional heading for the report. Defaults to a label-based title.
+            min_cell_count: Counts below this are suppressed in the report. Defaults to
+                the evaluation's exported minimum, or ``5`` for a local evaluation.
+
+        Returns:
+            The complete HTML document.
+
+        Raises:
+            SpecError: If ``min_cell_count`` is negative or not a whole number, or
+                ``title`` is not a string or ``None``.
+        """
+        from prognos._report import render_evaluation_report
+
+        effective = (
+            (self._exported_minimum if self._exported_minimum is not None else 5)
+            if min_cell_count is None
+            else min_cell_count
+        )
+        return render_evaluation_report(self, title=title, min_cell_count=effective)
+
     def _last_horizon(self) -> int | None:
         horizons = [v.horizon for v in self._values if v.horizon is not None]
         return max(horizons) if horizons else None

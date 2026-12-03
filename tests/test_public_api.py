@@ -15,6 +15,7 @@ PUBLIC_MODULES = [
     "prognos.models",
     "prognos.extend",
     "prognos.types",
+    "prognos.bridge.meds",
     "prognos.bridge.plp",
 ]
 

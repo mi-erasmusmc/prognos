@@ -1,1 +1,1 @@
-"""Bridges to other OHDSI software. Optional."""
+"""Bridges to R PatientLevelPrediction and MEDS. Optional."""

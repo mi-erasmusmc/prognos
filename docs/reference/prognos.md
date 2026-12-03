@@ -92,6 +92,7 @@ Built-in estimators (`LogisticRegression`, `CoxRegression`, `LightGBM`, `XGBoost
         - DevelopmentResult
         - ValidationResult
         - Recalibration
+        - PredictionRecalibration
         - StudyResult
         - Provenance
 

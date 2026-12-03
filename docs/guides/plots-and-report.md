@@ -1,8 +1,9 @@
 # Plots & reports
 
-Every `Evaluation` draws six standard `matplotlib` plots, and every result object
-(`DevelopmentResult`, `ValidationResult`, `Recalibration`, and `StudyResult`) renders a
-self-contained HTML report organized by the TRIPOD+AI checklist.
+Every `Evaluation` draws six standard `matplotlib` plots and renders a standalone HTML report
+(`evaluation.report(...)` / `evaluation.to_html()`), and every result object
+(`DevelopmentResult`, `ValidationResult`, `Recalibration`, `PredictionRecalibration`, and
+`StudyResult`) renders a self-contained HTML report organized by the TRIPOD+AI checklist.
 
 ## Install `plots`
 

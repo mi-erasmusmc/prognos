@@ -89,6 +89,7 @@ nav:
       - Classic OHDSI PLP studies: guides/classic-studies.md
       - Extending prognos: guides/extending.md
       - R PatientLevelPrediction bridge: guides/plp-bridge.md
+      - MEDS bridge: guides/meds-bridge.md
   - Concepts:
       - Follow-up, splitting & privacy: concepts/follow-up-and-leakage.md
   - Reference:
@@ -101,3 +102,4 @@ nav:
       - prognos.extend: reference/extend.md
       - prognos.types: reference/types.md
       - prognos.bridge.plp: reference/bridge-plp.md
+      - prognos.bridge.meds: reference/bridge-meds.md

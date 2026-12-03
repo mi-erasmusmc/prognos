@@ -3025,6 +3025,7 @@ def extract_with_cohorts(
     seed: int,
     cache: str | os.PathLike[str] | None,
     argument: str | None = None,
+    allow_empty_covariates: bool = False,
 ) -> PredictionData:
     """Do the work of `extract`, reading each cohort where it is at this site.
 
@@ -3045,7 +3046,7 @@ def extract_with_cohorts(
     at_site = _site_cohorts(cohorts)
     target = _resolve_cohort(problem.target, at_site(problem.target), "target")
     outcome = _resolve_cohort(problem.outcome, at_site(problem.outcome), "outcome")
-    _check_extraction(problem, covariates, cache)
+    _check_extraction(problem, covariates, cache, allow_empty_covariates=allow_empty_covariates)
     check_index_day_outcome(problem, covariates, at_site, outcome.read_id)
     if max_persons is not None and max_persons < 1:
         raise SpecError(
@@ -3494,10 +3495,14 @@ def _check_cohort_presence_collisions(covariates: Covariates) -> None:
 
 
 def _check_extraction(
-    problem: Problem, covariates: Covariates, cache: str | os.PathLike[str] | None
+    problem: Problem,
+    covariates: Covariates,
+    cache: str | os.PathLike[str] | None,
+    *,
+    allow_empty_covariates: bool = False,
 ) -> None:
     """Run the checks of an extraction that need no database."""
-    if not covariates.analyses:
+    if not covariates.analyses and not allow_empty_covariates:
         raise SpecError(
             message(
                 "The covariates have no analyses.",
@@ -4102,7 +4107,7 @@ def _rows_and_covariates(
                     np.array_equal(labelled.cohort_row_ids, np.arange(n_raw_rows, dtype=np.int64))
                 )
                 can_fast_upload = adapter.can_fast_upload(labelled.population.num_rows)
-                if identity_rows:
+                if identity_rows or not covariates.analyses:
                     pre_filtered = True
                 elif can_fast_upload:
                     kept_rows_table = pa.table(
@@ -4162,7 +4167,14 @@ def _rows_and_covariates(
                             stacklevel=5,
                         )
                 scoped_cov_pairs = []
-            if scoped_cov_pairs:
+            if not covariates.analyses:
+                empty_ref = reference_schema().empty_table()
+                extracted = _ExtractedCovariates(
+                    table=covariates_schema().empty_table(),
+                    path=None,
+                    reference=empty_ref,
+                )
+            elif scoped_cov_pairs:
                 created_cov_scope = False
                 if n_active_persons == cohort_n_rows:
                     cov_scope_ref = rows_ref

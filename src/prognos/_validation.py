@@ -13,7 +13,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -39,7 +39,7 @@ from prognos._errors import (
 from prognos._evaluation import Evaluation, Subgroup, _check_arguments, evaluate
 from prognos._export import _suppressed_horizons, safe_count
 from prognos._metrics import BinaryKernel, SurvivalKernel, adjusted_risk
-from prognos._model import Model, Predictions, _checked_horizons, predict
+from prognos._model import Label, Model, Predictions, _checked_horizons, predict
 from prognos._problem import Cohort, Problem, check_survival_follow_up
 from prognos._progress import progress_scope, safe_log_count, safe_outcome_count
 from prognos._provenance import DataSource, Provenance, capture_provenance, same_source
@@ -50,7 +50,13 @@ if TYPE_CHECKING:
     import pyarrow as pa
     from numpy.typing import NDArray
 
-__all__ = ["Recalibration", "ValidationResult", "recalibrate", "validate"]
+__all__ = [
+    "PredictionRecalibration",
+    "Recalibration",
+    "ValidationResult",
+    "recalibrate",
+    "validate",
+]
 
 logger = logging.getLogger("prognos")
 
@@ -842,6 +848,300 @@ class Recalibration:
         return target
 
 
+class PredictionRecalibration:
+    """Recalibration fitted directly to `Predictions` (without a `Model` or `ValidationResult`).
+
+    Produced by ``pg.recalibrate(predictions, ...)`` for standalone or externally imported
+    predictions (for example, from MEDS models or published risk calculators). Carries the
+    fitted adjustment parameters (`parameters`), the cross-fitted recalibrated predictions
+    (`predictions`), their honest cross-fitted performance (`evaluation`), the original
+    performance (`original_evaluation`), and an `apply` method to recalibrate new
+    predictions with the fitted adjustment.
+    """
+
+    __slots__ = (
+        "_evaluation",
+        "_method",
+        "_original_evaluation",
+        "_original_predictions",
+        "_parameters",
+        "_predictions",
+        "_provenance",
+        "_reference_horizon",
+    )
+
+    _original_predictions: Predictions
+    _predictions: Predictions
+    _original_evaluation: Evaluation
+    _evaluation: Evaluation
+    _method: Literal["intercept", "slope"]
+    _parameters: Mapping[str, float]
+    _provenance: Provenance
+    _reference_horizon: int | None
+
+    @classmethod
+    def _create(
+        cls,
+        *,
+        original_predictions: Predictions,
+        predictions: Predictions,
+        original_evaluation: Evaluation,
+        evaluation: Evaluation,
+        method: Literal["intercept", "slope"],
+        parameters: Mapping[str, float],
+        provenance: Provenance,
+        reference_horizon: int | None = None,
+    ) -> PredictionRecalibration:
+        self = object.__new__(cls)
+        self._original_predictions = original_predictions
+        self._predictions = predictions
+        self._original_evaluation = original_evaluation
+        self._evaluation = evaluation
+        self._method = method
+        self._parameters = MappingProxyType({k: float(v) for k, v in parameters.items()})
+        self._provenance = provenance
+        self._reference_horizon = reference_horizon
+        return self
+
+    @property
+    def predictions(self) -> Predictions:
+        """Cross-fitted recalibrated predictions (labelled ``"recalibrated"``)."""
+        return self._predictions
+
+    @property
+    def original_predictions(self) -> Predictions:
+        """The original uncalibrated predictions passed to `recalibrate`."""
+        return self._original_predictions
+
+    @property
+    def evaluation(self) -> Evaluation:
+        """Cross-fitted performance of the recalibrated predictions."""
+        return self._evaluation
+
+    @property
+    def original_evaluation(self) -> Evaluation:
+        """Performance of the original predictions under the same evaluation settings."""
+        return self._original_evaluation
+
+    @property
+    def method(self) -> Literal["intercept", "slope"]:
+        """The recalibration method used (``"intercept"`` or ``"slope"``)."""
+        return self._method
+
+    @property
+    def parameters(self) -> Mapping[str, float]:
+        """The fitted adjustment: ``"intercept"``, and ``"slope"`` for that method."""
+        return self._parameters
+
+    @property
+    def reference_horizon(self) -> int | None:
+        """Days at risk anchoring a survival recalibration, or ``None`` for binary."""
+        return self._reference_horizon
+
+    @property
+    def provenance(self) -> Provenance:
+        """What produced this recalibration."""
+        return self._provenance
+
+    def apply(
+        self,
+        predictions: Predictions,
+        *,
+        label: Label | None = None,
+    ) -> Predictions:
+        """Apply the fitted recalibration adjustment to new predictions.
+
+        Args:
+            predictions: Predictions with the same ``outcome_type`` (and, for survival
+                ``method="slope"``, containing ``reference_horizon`` in their horizons).
+            label: Optional label for the returned predictions. Defaults to ``"new"`` if
+                the input is labelled ``"new"``, otherwise ``"recalibrated"``.
+
+        Returns:
+            New `Predictions` with adjusted risk columns.
+
+        Raises:
+            SpecError: If ``predictions`` is not a `Predictions` instance.
+            DataError: If ``predictions.outcome_type`` does not match or a required
+                survival reference horizon is absent.
+        """
+        import pyarrow as pa
+
+        expect(
+            predictions,
+            Predictions,
+            function="PredictionRecalibration.apply",
+            argument="predictions",
+        )
+        expected_type = self._original_predictions.outcome_type
+        if predictions.outcome_type != expected_type:
+            raise DataError(
+                message(
+                    f"Cannot apply a {expected_type} recalibration to "
+                    f"{predictions.outcome_type} predictions.",
+                    "Binary recalibration adjusts risks on the logit scale; survival "
+                    "recalibration adjusts risks on the complementary log-log scale.",
+                    f"Pass {expected_type} predictions.",
+                    predictions.outcome_type,
+                )
+            )
+        out_label: Label = (
+            label
+            if label is not None
+            else ("new" if predictions.label == "new" else "recalibrated")
+        )
+        intercept = float(self._parameters["intercept"])
+        slope = float(self._parameters.get("slope", 1.0))
+        table = predictions.to_arrow()
+        if expected_type == "binary":
+            raw = np.asarray(table.column("risk").to_numpy(zero_copy_only=False), dtype=np.float64)
+            adj = adjusted_risk(raw, intercept, slope)
+            pos = table.schema.get_field_index("risk")
+            return Predictions._create(
+                table.set_column(pos, "risk", pa.array(adj, pa.float64())),
+                outcome_type="binary",
+                horizons=predictions.horizons,
+                label=out_label,
+            )
+        horizons = tuple(int(h) for h in predictions.horizons)
+        grid = tuple(int(g) for g in predictions._grid)
+        ref_risk: NDArray[np.float64] | None = None
+        if slope != 1.0:
+            ref_h = self._reference_horizon
+            if ref_h is None or ref_h not in horizons:
+                raise DataError(
+                    message(
+                        f"Predictions do not include the survival reference horizon day {ref_h}.",
+                        "Proportional-hazards slope recalibration rescales around the "
+                        "reference horizon it was fitted at.",
+                        f"Include horizon {ref_h} in the predictions, or recalibrate with "
+                        "method='intercept'.",
+                        list(horizons),
+                    )
+                )
+            ref_risk = np.asarray(
+                table.column(f"risk_{ref_h}").to_numpy(zero_copy_only=False), dtype=np.float64
+            )
+        for col_name in [*(f"risk_{h}" for h in horizons), *(f"risk_grid_{g}" for g in grid)]:
+            raw = np.asarray(
+                table.column(col_name).to_numpy(zero_copy_only=False), dtype=np.float64
+            )
+            if slope == 1.0:
+                adj_col = adjusted_risk(raw, intercept, 1.0, scale="cloglog")
+                out_col = np.where(raw <= 0.0, 0.0, adj_col)
+            else:
+                assert ref_risk is not None
+                out_col = adjusted_risk(raw, intercept, slope, scale="cloglog", reference=ref_risk)
+            table = table.set_column(
+                table.schema.get_field_index(col_name), col_name, pa.array(out_col, pa.float64())
+            )
+        return Predictions._create(
+            table,
+            outcome_type="survival",
+            horizons=horizons,
+            label=out_label,
+            grid=grid,
+        )
+
+    def _is_withheld_in_print(self) -> bool:
+        if _outcomes_hidden(self._original_evaluation, self._evaluation):
+            return True
+        if self._reference_horizon is None:
+            return False
+        min_cell = _printed_minimum(self._original_evaluation)
+        return self._reference_horizon in _suppressed_horizons(self._original_evaluation, min_cell)
+
+    def _parameters_line(self) -> str:
+        if _outcomes_hidden(self._original_evaluation, self._evaluation):
+            return (
+                f"Recalibrated (method {self._method}): parameters suppressed "
+                "(fewer than 5 with or without the outcome)"
+            )
+        if self._is_withheld_in_print():
+            min_cell = _printed_minimum(self._original_evaluation)
+            return (
+                f"Recalibrated (method {self._method}): parameters suppressed "
+                f"(counts at day {self._reference_horizon} below {min_cell})"
+            )
+        fitted = ", ".join(f"{name} {value:.4g}" for name, value in self._parameters.items())
+        return f"Recalibrated (method {self._method}): {fitted}"
+
+    def __str__(self) -> str:
+        """Return the method, fitted parameters, and cross-fitted metrics as plain text."""
+        if self._is_withheld_in_print():
+            return "\n".join(
+                [
+                    self._parameters_line(),
+                    "Cross-fitted performance: suppressed",
+                ]
+            )
+        return "\n".join(
+            [
+                self._parameters_line(),
+                "Cross-fitted performance:",
+                _evaluation_text(self._evaluation),
+            ]
+        )
+
+    def __repr__(self) -> str:
+        return f"PredictionRecalibration(method={self._method!r})"
+
+    def _repr_html_(self) -> str:
+        parts = [f"<p><strong>{html.escape(self._parameters_line())}</strong></p>"]
+        if self._is_withheld_in_print():
+            parts.append("<p>Cross-fitted performance: suppressed</p>")
+        else:
+            parts.append("<p>Cross-fitted performance:</p>")
+            parts.append(_evaluation_html(self._evaluation))
+        return f"<div>{''.join(parts)}</div>"
+
+    def report(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        title: str | None = None,
+        min_cell_count: int = 5,
+    ) -> Path:
+        """Write a self-contained HTML report comparing original and recalibrated predictions.
+
+        Args:
+            path: The file to write. Missing parent folders are created automatically.
+            title: Optional heading for the report.
+            min_cell_count: Counts below this are suppressed in the report.
+
+        Returns:
+            The report file path written.
+        """
+        from prognos._report import write_prediction_recalibration_report
+
+        target = expect_path(path, function="PredictionRecalibration.report", argument="path")
+        write_prediction_recalibration_report(
+            self, target, title=title, min_cell_count=min_cell_count
+        )
+        return target
+
+    def to_html(
+        self,
+        *,
+        title: str | None = None,
+        min_cell_count: int = 5,
+    ) -> str:
+        """Return the self-contained HTML recalibration report as a string.
+
+        Args:
+            title: Optional heading for the report.
+            min_cell_count: Counts below this are suppressed in the report.
+
+        Returns:
+            The complete HTML document.
+        """
+        from prognos._report import render_prediction_recalibration_report
+
+        return render_prediction_recalibration_report(
+            self, title=title, min_cell_count=min_cell_count
+        )
+
+
 def validate(
     model: Model,
     source: CdmDatabase | PredictionData,
@@ -1057,6 +1357,7 @@ def validate(
     return result
 
 
+@overload
 def recalibrate(
     validation: ValidationResult,
     *,
@@ -1064,15 +1365,44 @@ def recalibrate(
     folds: int = 5,
     seed: int = 0,
     horizon: int | None = None,
-) -> Recalibration:
-    """Recalibrate a validated model to the data it was validated on.
+) -> Recalibration: ...
 
-    For binary models, the adjustment is a logistic regression of the outcome on the logit
-    of the validation risks: ``"intercept"`` fits one constant with the slope fixed at 1
-    (the calibration intercept), ``"slope"`` fits an intercept and a slope.
 
-    For survival models, the adjustment is fitted on the complementary log-log scale at a
-    reference ``horizon`` (defaulting to the last validated horizon) with inverse
+@overload
+def recalibrate(
+    validation: Predictions,
+    *,
+    method: Literal["intercept", "slope"] = "slope",
+    folds: int = 5,
+    seed: int = 0,
+    horizon: int | None = None,
+    subgroups: Sequence[Subgroup] | None = None,
+    extra_metrics: Sequence[Metric] = (),
+    confidence_level: float | None = None,
+    bootstrap_samples: int | None = None,
+) -> PredictionRecalibration: ...
+
+
+def recalibrate(
+    validation: ValidationResult | Predictions,
+    *,
+    method: Literal["intercept", "slope"] = "slope",
+    folds: int = 5,
+    seed: int = 0,
+    horizon: int | None = None,
+    subgroups: Sequence[Subgroup] | None = None,
+    extra_metrics: Sequence[Metric] = (),
+    confidence_level: float | None = None,
+    bootstrap_samples: int | None = None,
+) -> Recalibration | PredictionRecalibration:
+    """Recalibrate a validated model or standalone `Predictions` to observed outcomes.
+
+    For binary models/predictions, the adjustment is a logistic regression of the outcome on
+    the logit of the predicted risks: ``"intercept"`` fits one constant with the slope fixed
+    at 1 (the calibration intercept), ``"slope"`` fits an intercept and a slope.
+
+    For survival models/predictions, the adjustment is fitted on the complementary log-log
+    scale at a reference ``horizon`` (defaulting to the last horizon) with inverse
     probability of censoring weights: ``"intercept"`` shifts every horizon proportionally
     by one constant, and ``"slope"`` rescales the linear predictor around ``horizon`` so
     risks stay monotone and proportional across horizons.
@@ -1084,38 +1414,54 @@ def recalibrate(
     `Recalibration.evaluation`).
 
     Args:
-        validation: The validation result; its predictions are used.
+        validation: A `ValidationResult` (returning a `Recalibration` with a recalibrated
+            `Model`) or bare `Predictions` with observed outcomes (returning a
+            `PredictionRecalibration` with cross-fitted recalibrated predictions, an
+            `apply` helper, and standalone HTML reporting).
         method: ``"intercept"`` shifts every risk by one constant on the logit (binary)
             or complementary log-log (survival) scale. ``"slope"`` also rescales, with
             an intercept and a slope. ``recalibrate`` warns below 100 outcomes and
             suggests ``"intercept"``.
         folds: Number of folds for the cross-fitted performance estimate.
-        seed: Seed for the folds.
+        seed: Seed for the folds and bootstrap evaluation.
         horizon: Days at risk to anchor a survival recalibration at. Defaults to the last
-            horizon in ``validation.predictions.horizons``. Must be omitted for binary
-            models.
+            horizon in the predictions. Must be omitted for binary models/predictions.
+        subgroups: When recalibrating bare `Predictions`, subgroups to evaluate (defaults to
+            ``evaluate``'s default ``("sex", "age_group")``). Not allowed for
+            `ValidationResult`, which inherits its evaluation settings from `validate`.
+        extra_metrics: When recalibrating bare `Predictions`, custom metrics to evaluate.
+            Not allowed for `ValidationResult`.
+        confidence_level: When recalibrating bare `Predictions`, confidence interval
+            coverage (defaults to ``0.95``). Not allowed for `ValidationResult`.
+        bootstrap_samples: When recalibrating bare `Predictions`, number of bootstrap
+            samples (defaults to ``1000``; ``0`` disables intervals). Not allowed for
+            `ValidationResult`.
 
     Returns:
-        The recalibrated model and its cross-fitted performance.
+        A `Recalibration` (when given a `ValidationResult`) or a `PredictionRecalibration`
+        (when given `Predictions`).
 
     Raises:
-        DataError: If the validation has no outcomes to fit on: a collected result
-            without predictions, no entries with (or without) the outcome, too few
-            outcomes for every fold's adjustment to be fitted, or risks that separate
-            the outcomes so that a slope has no finite value. For ``"slope"`` also
-            when every entry has the same risk, or when any risk is within ``1e-12``
-            of 0 or 1: such a risk has no logit or cloglog, and the slope would depend
-            on where it is clipped rather than on the data. ``"intercept"`` works then.
+        DataError: If there are no outcomes to fit on: a collected validation without
+            predictions, predictions labelled ``"new"``, no entries with (or without) the
+            outcome, too few outcomes for every fold's adjustment to be fitted, or risks
+            that separate the outcomes so that a slope has no finite value. For ``"slope"``
+            also when every entry has the same risk, or when any risk is within ``1e-12``
+            of 0 or 1: such a risk has no logit or cloglog, and the slope would depend on
+            where it is clipped rather than on the data. ``"intercept"`` works then.
         SpecError: If ``method`` is unknown, ``folds`` is not a whole number of at
-            least 2, or ``horizon`` is given for a binary model or is not one of the
-            validated horizons for a survival model.
+            least 2, ``horizon`` is given for a binary outcome or is not one of the
+            predicted horizons for a survival outcome, or evaluation options are passed
+            alongside a `ValidationResult`.
 
     Example:
         >>> import prognos as pg
         >>> recalibration = pg.recalibrate(validation)  # doctest: +SKIP
         >>> recalibration.model.save("gi_bleed_model_site_a")  # doctest: +SKIP
     """
-    expect(validation, ValidationResult, function="recalibrate", argument="validation")
+    expect(
+        validation, (ValidationResult, Predictions), function="recalibrate", argument="validation"
+    )
     if method not in ("intercept", "slope"):
         raise SpecError(
             message(
@@ -1129,6 +1475,47 @@ def recalibrate(
     expect_count(folds, function="recalibrate", argument="folds", minimum=2)
     expect_count(seed, function="recalibrate", argument="seed", minimum=0)
     t_rec0 = time.perf_counter()
+    if isinstance(validation, Predictions):
+        pred_result = _recalibrate_predictions(
+            validation,
+            method=method,
+            folds=folds,
+            seed=seed,
+            horizon=horizon,
+            subgroups=subgroups,
+            extra_metrics=extra_metrics,
+            confidence_level=0.95 if confidence_level is None else confidence_level,
+            bootstrap_samples=bootstrap_samples,
+        )
+        logger.info(
+            "Recalibrated %s predictions (method=%s, %d folds) in %.1fs",
+            validation.outcome_type,
+            method,
+            folds,
+            time.perf_counter() - t_rec0,
+        )
+        return pred_result
+    extra_passed = [
+        name
+        for name, present in (
+            ("subgroups", subgroups is not None),
+            ("extra_metrics", bool(extra_metrics)),
+            ("confidence_level", confidence_level is not None),
+            ("bootstrap_samples", bootstrap_samples is not None),
+        )
+        if present
+    ]
+    if extra_passed:
+        raise SpecError(
+            message(
+                f"recalibrate got {', '.join(extra_passed)} alongside a ValidationResult.",
+                "A ValidationResult inherits its evaluation settings (subgroups, extra "
+                "metrics, confidence level and bootstrap samples) from validate().",
+                "Leave those arguments out when recalibrating a ValidationResult, or pass "
+                "Predictions directly.",
+                extra_passed,
+            )
+        )
     if validation.model.outcome_type == "binary":
         if horizon is not None:
             raise SpecError(
@@ -1172,7 +1559,7 @@ def _fit_fold_adjustments(
             f"Recalibrating with method='slope' on {safe_count(n_cases_warning)} outcomes: a slope "
             f"fitted on fewer than {_FEW_OUTCOMES} outcomes is imprecise and can make the "
             "model worse. Consider method='intercept', which fits one number.",
-            stacklevel=4,
+            stacklevel=5,
         )
     intercept, slope, reason = fit_fn(None)
     if reason is not None:
@@ -1261,17 +1648,16 @@ def _finish_recalibration(
     )
 
 
-def _recalibrate_binary(
-    validation: ValidationResult,
+def _fit_binary_recalibration(
+    predictions: Predictions,
     *,
     method: Literal["intercept", "slope"],
     folds: int,
     seed: int,
-) -> Recalibration:
-    """Recalibrate a binary validation result on the logit scale."""
+) -> tuple[Predictions, float, float]:
+    """Fit binary logit recalibration; return ``(cross_fitted_predictions, intercept, slope)``."""
     import pyarrow as pa
 
-    predictions = validation.predictions
     table = predictions.to_arrow()
     risk = np.asarray(table.column("risk").to_numpy(zero_copy_only=False), dtype=np.float64)
     outcome = np.asarray(table.column("outcome").to_numpy(zero_copy_only=False), dtype=bool)
@@ -1293,8 +1679,8 @@ def _recalibrate_binary(
         raise DataError(
             message(
                 "A recalibration with method='slope' cannot be fitted on these risks.",
-                f"{kernel.extreme_reason()} The validation's calibration slope has no "
-                "value for the same reason.",
+                f"{kernel.extreme_reason()} The calibration slope has no value for the "
+                "same reason.",
                 "Use method='intercept', which shifts every risk by one constant and is "
                 "not affected by such risks.",
                 method,
@@ -1321,6 +1707,20 @@ def _recalibrate_binary(
         horizons=predictions.horizons,
         label="recalibrated",
     )
+    return recalibrated, intercept, slope
+
+
+def _recalibrate_binary(
+    validation: ValidationResult,
+    *,
+    method: Literal["intercept", "slope"],
+    folds: int,
+    seed: int,
+) -> Recalibration:
+    """Recalibrate a binary validation result on the logit scale."""
+    recalibrated, intercept, slope = _fit_binary_recalibration(
+        validation.predictions, method=method, folds=folds, seed=seed
+    )
     return _finish_recalibration(
         validation,
         recalibrated,
@@ -1333,18 +1733,17 @@ def _recalibrate_binary(
     )
 
 
-def _recalibrate_survival(
-    validation: ValidationResult,
+def _fit_survival_recalibration(
+    predictions: Predictions,
     *,
     method: Literal["intercept", "slope"],
     folds: int,
     seed: int,
     horizon: int | None,
-) -> Recalibration:
-    """Recalibrate a survival validation result on the cloglog scale around a horizon."""
+) -> tuple[Predictions, float, float, int]:
+    """Fit survival cloglog recalibration and return ``(cross_fitted, intercept, slope, ref_h)``."""
     import pyarrow as pa
 
-    predictions = validation.predictions
     horizons = tuple(int(h) for h in predictions.horizons)
     if horizon is None:
         ref_horizon = int(horizons[-1])
@@ -1426,6 +1825,21 @@ def _recalibrate_survival(
         label="recalibrated",
         grid=grid,
     )
+    return recalibrated, intercept, slope, ref_horizon
+
+
+def _recalibrate_survival(
+    validation: ValidationResult,
+    *,
+    method: Literal["intercept", "slope"],
+    folds: int,
+    seed: int,
+    horizon: int | None,
+) -> Recalibration:
+    """Recalibrate a survival validation result on the cloglog scale around a horizon."""
+    recalibrated, intercept, slope, ref_horizon = _fit_survival_recalibration(
+        validation.predictions, method=method, folds=folds, seed=seed, horizon=horizon
+    )
     return _finish_recalibration(
         validation,
         recalibrated,
@@ -1434,6 +1848,96 @@ def _recalibrate_survival(
         slope=slope,
         folds=folds,
         seed=seed,
+        reference_horizon=ref_horizon,
+    )
+
+
+def _recalibrate_predictions(
+    predictions: Predictions,
+    *,
+    method: Literal["intercept", "slope"],
+    folds: int,
+    seed: int,
+    horizon: int | None,
+    subgroups: Sequence[Subgroup] | None,
+    extra_metrics: Sequence[Metric],
+    confidence_level: float,
+    bootstrap_samples: int | None,
+) -> PredictionRecalibration:
+    """Recalibrate bare `Predictions` directly and evaluate cross-fitted performance."""
+    if not predictions.has_outcomes:
+        raise DataError(
+            message(
+                "Cannot recalibrate predictions labelled 'new' without observed outcomes.",
+                "Recalibration fits an adjustment against observed outcomes.",
+                "Pass predictions with known outcomes (such as 'test' or 'validation'), or "
+                "apply an existing PredictionRecalibration via recal.apply(new_predictions).",
+                predictions.label,
+            )
+        )
+    eval_subgroups: Sequence[Subgroup] = ("sex", "age_group") if subgroups is None else subgroups
+    _check_arguments(
+        eval_subgroups,
+        extra_metrics,
+        confidence_level,
+        1000 if bootstrap_samples is None else bootstrap_samples,
+    )
+    if predictions.outcome_type == "binary":
+        if horizon is not None:
+            raise SpecError(
+                message(
+                    "recalibrate got horizon for binary predictions.",
+                    "Binary predictions carry one risk for the whole time-at-risk and have "
+                    "no horizon choice.",
+                    "Leave horizon out when recalibrating binary predictions.",
+                    horizon,
+                )
+            )
+        recalibrated, intercept, slope = _fit_binary_recalibration(
+            predictions, method=method, folds=folds, seed=seed
+        )
+        ref_horizon: int | None = None
+    else:
+        recalibrated, intercept, slope, ref_horizon = _fit_survival_recalibration(
+            predictions, method=method, folds=folds, seed=seed, horizon=horizon
+        )
+    eval_kwargs: dict[str, Any] = {
+        "extra_metrics": extra_metrics,
+        "confidence_level": confidence_level,
+        "seed": seed,
+    }
+    if subgroups is not None:
+        eval_kwargs["subgroups"] = tuple(subgroups)
+    if bootstrap_samples is not None:
+        eval_kwargs["bootstrap_samples"] = bootstrap_samples
+    original_evaluation = evaluate(predictions, **eval_kwargs)
+    evaluation = evaluate(recalibrated, **eval_kwargs)
+    parameters = (
+        {"intercept": intercept}
+        if method == "intercept"
+        else {"intercept": intercept, "slope": slope}
+    )
+    hash_parts = [
+        predictions.outcome_type,
+        predictions.label,
+        str(predictions.to_arrow().num_rows),
+        method,
+        str(folds),
+    ]
+    if ref_horizon is not None:
+        hash_parts.append(str(ref_horizon))
+    return PredictionRecalibration._create(
+        original_predictions=predictions,
+        predictions=recalibrated,
+        original_evaluation=original_evaluation,
+        evaluation=evaluation,
+        method=method,
+        parameters=parameters,
+        provenance=capture_provenance(
+            spec_hash=_hash("recalibrate_predictions", *hash_parts),
+            source=None,
+            seed=seed,
+        ),
         reference_horizon=ref_horizon,
     )
 

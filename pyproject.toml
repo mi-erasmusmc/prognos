@@ -174,13 +174,15 @@ layers = [
     "prognos._problem : prognos.covariates : prognos.preprocessing : prognos.models : prognos._tuning : prognos.extend : prognos._provenance : prognos._errors : prognos._codec : prognos._seeds : prognos._progress",
     "prognos._sqlopt",
 ]
-# Built-in specifications reach their backend/db implementation from inside methods.
+# Built-in specifications reach their backend/db implementation from inside methods,
+# and Evaluation.report/to_html reach the standalone HTML renderer lazily.
 ignore_imports = [
     "prognos.models -> prognos._backends.**",
     "prognos.preprocessing -> prognos._backends.**",
     "prognos.covariates -> prognos._db.**",
     "prognos.extend -> prognos._engine.**",
     "prognos.extend -> prognos._db.**",
+    "prognos._evaluation -> prognos._report",
 ]
 unmatched_ignore_imports_alerting = "none"
 

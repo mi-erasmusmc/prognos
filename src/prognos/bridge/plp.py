@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 from prognos._analysis import Analysis, DevelopmentResult, StudyResult
 from prognos._data import PredictionData
@@ -24,6 +23,7 @@ from prognos.bridge._data import (
     import_plp_partition,
 )
 from prognos.bridge._models import export_plp_model, import_plp_model
+from prognos.bridge._report import BridgeReport
 from prognos.bridge._sqlite import export_results_sqlite
 
 __all__ = [
@@ -36,31 +36,6 @@ __all__ = [
     "import_model",
     "import_partition",
 ]
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class BridgeReport:
-    """What a bridge operation carried across and what it could not.
-
-    Attributes:
-        transferred: What was written or read, one line each.
-        dropped: What has no place on the other side, one line each. For example,
-            survival metrics and decision curves have no table in the R results schema.
-    """
-
-    transferred: Sequence[str]
-    dropped: Sequence[str]
-
-    def __str__(self) -> str:
-        """Return a readable summary of transferred and dropped items."""
-        lines = [f"BridgeReport: {len(self.transferred)} transferred, {len(self.dropped)} dropped"]
-        if self.transferred:
-            lines.append("Transferred:")
-            lines.extend(f"  + {item}" for item in self.transferred)
-        if self.dropped:
-            lines.append("Dropped:")
-            lines.extend(f"  - {item}" for item in self.dropped)
-        return "\n".join(lines)
 
 
 def export_results(

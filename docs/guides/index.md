@@ -11,3 +11,4 @@ Task-focused guides for running `prognos` against real OMOP CDM databases, choos
 | **[Classic OHDSI PLP studies](classic-studies.md)** | Concise `prognos` recipes for six published OHDSI PLP studies: Reps 2018 (21 outcomes), Seek COVER, Reps 2020 stroke risk scores, Reps 2021 loss-to-follow-up, John 2022 dementia Cox external validation, John 2022 learning curves, plus R `modelDesign` migration. |
 | **[Extending prognos](extending.md)** | Custom metrics, preprocessing steps, covariate analyses, estimators, and `fit_prepared` / `LinearWeights` benchmark hooks. |
 | **[R PatientLevelPrediction bridge](plp-bridge.md)** | Reading and writing R PLP models and results, R PLP → `prognos` concept mapping, and metric reconciliation. |
+| **[MEDS bridge](meds-bridge.md)** | Exporting MEDS task labels and paired patient splits (`MEDS-Tab` / `MEDS-DEV`), day-0 timestamp alignment, and importing MEDS predictions back for evaluation and recalibration. |
