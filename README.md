@@ -64,7 +64,7 @@ Always quote extras in double quotes so commands work in `bash`, `zsh`, PowerShe
 `cmd.exe`:
 
 ```bash
-# Linux / macOS: install ohdsi-cyclops (requires CMake, C++17, and `brew install libomp` on macOS)
+# Linux / macOS: install ohdsi-cyclops from GitHub first (requires CMake, C++17, and `brew install libomp` on macOS)
 pip install "ohdsi-cyclops @ git+https://github.com/OHDSI/Cyclops.git@develop#subdirectory=python"
 pip install "prognos[plots]"
 
@@ -72,10 +72,15 @@ pip install "prognos[plots]"
 pip install "prognos[lightgbm,plots]"
 ```
 
+> **Note on `prognos[cyclops]`:** `ohdsi-cyclops` is not published on PyPI yet, so
+> `pip install "prognos[cyclops]"` will fail with `No matching distribution found` rather than
+> installing an outdated wheel. Install `ohdsi-cyclops` directly from `OHDSI/Cyclops@develop` as
+> shown above (or skip it and use `LightGBM`, `XGBoost`, PyTorch, or `SklearnClassifier`).
+
 | Extra | Purpose | Notes |
 |---|---|---|
 | *(core)* | DuckDB, Eunomia, data model, evaluation, reports, exports, R PLP & MEDS bridges | `pip install prognos` |
-| `cyclops` | `LogisticRegression` (lasso/ridge) & `CoxRegression` | Linux/macOS (`ohdsi-cyclops` from GitHub until PyPI wheels publish) |
+| `cyclops` | `LogisticRegression` (lasso/ridge) & `CoxRegression` | Linux/macOS — install `ohdsi-cyclops` from `OHDSI/Cyclops@develop` until PyPI wheels publish |
 | `xgboost` | `XGBoost` gradient-boosted trees | Cross-platform (Linux, macOS, Windows) |
 | `lightgbm` | `LightGBM` gradient-boosted trees | Cross-platform (Linux, macOS, Windows) |
 | `torch` | `MLP`, `ResNet`, `Transformer` neural networks | CPU and CUDA GPU |

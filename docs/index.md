@@ -30,7 +30,8 @@ print(result.evaluation["test"])
 
 === "Linux / macOS"
 
-    Until `ohdsi-cyclops` publishes PyPI wheels, install it from OHDSI first (requires CMake, a
+    Until `ohdsi-cyclops` publishes PyPI wheels, `pip install "prognos[cyclops]"` will not resolve
+    from PyPI. Install `ohdsi-cyclops` from `OHDSI/Cyclops@develop` first (requires CMake, a
     C++17 compiler, and `brew install libomp` on macOS), then install `prognos`:
 
     ```bash
@@ -70,7 +71,7 @@ Combine extras in double quotes: `pip install "prognos[lightgbm,plots,postgresql
 
 ## Package layout
 
-Everyday workflows only need `import prognos as pg`. Specialized catalogs live in six submodules:
+Everyday workflows only need `import prognos as pg`. Specialized catalogs live in seven submodules:
 
 | Module | Contents |
 |---|---|
@@ -81,11 +82,12 @@ Everyday workflows only need `import prognos as pg`. Specialized catalogs live i
 | `prognos.extend` | Base classes and `@register` for custom estimators, covariates, steps, and metrics |
 | `prognos.types` | Large-scale runtime types (`PreparedSplit`, `PreparedTestSet`, `StudyLedger`, `Execution`, `LedgerStorage`) and typing aliases |
 | `prognos.bridge.plp` | Bidirectional R `PatientLevelPrediction` bridge (imported separately) |
+| `prognos.bridge.meds` | MEDS dataset, task label, split, and prediction bridge (imported separately) |
 
 ## Where to go next
 
 - **[Quickstart](quickstart.md)** — one-call development, stage-by-stage control, and ATLAS Circe JSON cohorts.
 - **Tutorials** — [Your first model](tutorials/01-first-model.md), [External validation](tutorials/02-external-validation.md), and [Survival models](tutorials/03-survival.md).
-- **Guides** — [Databases & cohorts](guides/databases.md), [Models & published scores](guides/models.md), [Plots & reports](guides/plots-and-report.md), [Studies & large-scale benchmarks](guides/studies.md), [Classic OHDSI PLP studies](guides/classic-studies.md), [Extending prognos](guides/extending.md), and [R PatientLevelPrediction bridge](guides/plp-bridge.md).
+- **Guides** — [Databases & cohorts](guides/databases.md), [Models & published scores](guides/models.md), [Plots & reports](guides/plots-and-report.md), [Studies & large-scale benchmarks](guides/studies.md), [Classic OHDSI PLP studies](guides/classic-studies.md), [Extending prognos](guides/extending.md), [R PatientLevelPrediction bridge](guides/plp-bridge.md), and [MEDS bridge](guides/meds-bridge.md).
 - **[Concepts](concepts/follow-up-and-leakage.md)** — follow-up rules, person-level splitting, temporal leakage, and small-cell privacy.
 - **[Reference](reference/index.md)** — [CLI & `site.toml`](reference/cli.md) and full Python API documentation.
