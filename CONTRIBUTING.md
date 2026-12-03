@@ -13,7 +13,7 @@ fork-and-pull workflow.
 
 ## Development setup
 
-1. Fork `OHDSI/prognos` on GitHub and clone your fork:
+1. Fork `mi-erasmusmc/prognos` on GitHub and clone your fork:
 
    ```bash
    git clone https://github.com/<your-username>/prognos.git
@@ -71,7 +71,7 @@ PostgreSQL integration tests run against any local PostgreSQL server when
 1. Create a feature or fix branch from `main`.
 2. Add or update unit/integration tests for your change.
 3. Update relevant documentation in `docs/` if public behavior changes.
-4. Ensure all checks above pass locally, then open a pull request against `OHDSI/prognos:main`.
+4. Ensure all checks above pass locally, then open a pull request against `mi-erasmusmc/prognos:main`.
 
 By contributing to `prognos`, you agree that your contributions will be licensed under the
 [Apache License 2.0](LICENSE).

@@ -5,8 +5,8 @@ edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
 description = "Native Rust Parquet and CSR kernels for prognos"
-repository = "https://github.com/OHDSI/prognos"
-homepage = "https://github.com/OHDSI/prognos"
+repository = "https://github.com/mi-erasmusmc/prognos"
+homepage = "https://github.com/mi-erasmusmc/prognos"
 
 [lib]
 name = "_native"

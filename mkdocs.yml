@@ -1,8 +1,8 @@
 site_name: prognos
 site_description: Patient-level prediction on the OMOP Common Data Model
-site_url: https://ohdsi.github.io/prognos/
-repo_url: https://github.com/OHDSI/prognos
-repo_name: OHDSI/prognos
+site_url: https://mi-erasmusmc.github.io/prognos/
+repo_url: https://github.com/mi-erasmusmc/prognos
+repo_name: mi-erasmusmc/prognos
 edit_uri: edit/main/docs/
 docs_dir: docs
 

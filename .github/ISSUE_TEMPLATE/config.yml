@@ -4,5 +4,5 @@ contact_links:
     url: https://forums.ohdsi.org/
     about: Ask general questions about OMOP CDM, OHDSI prediction methods, and community studies.
   - name: Documentation
-    url: https://ohdsi.github.io/prognos/
+    url: https://mi-erasmusmc.github.io/prognos/
     about: Read the quickstart, tutorials, guides, and API reference.

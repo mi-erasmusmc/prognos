@@ -6,8 +6,8 @@ authors:
   - family-names: Fridgeirsson
     given-names: Egill Axfjord
     affiliation: "Department of Medical Informatics, Erasmus University Medical Center"
-repository-code: "https://github.com/OHDSI/prognos"
-url: "https://ohdsi.github.io/prognos/"
+repository-code: "https://github.com/mi-erasmusmc/prognos"
+url: "https://mi-erasmusmc.github.io/prognos/"
 license: Apache-2.0
 version: "0.1.0"
 date-released: "2026-11-30"

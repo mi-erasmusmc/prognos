@@ -34,11 +34,11 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/OHDSI/prognos"
-Repository = "https://github.com/OHDSI/prognos"
-Issues = "https://github.com/OHDSI/prognos/issues"
-Documentation = "https://ohdsi.github.io/prognos/"
-Changelog = "https://github.com/OHDSI/prognos/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/mi-erasmusmc/prognos"
+Repository = "https://github.com/mi-erasmusmc/prognos"
+Issues = "https://github.com/mi-erasmusmc/prognos/issues"
+Documentation = "https://mi-erasmusmc.github.io/prognos/"
+Changelog = "https://github.com/mi-erasmusmc/prognos/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 cohorts = ["ohdsi-circepy>=0.3.0"]
