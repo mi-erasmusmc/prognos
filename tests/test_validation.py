@@ -38,12 +38,12 @@ def source(name: str, cdm_source_name: str | None, dialect: str = "duckdb") -> p
 
 
 def test_the_same_database_under_another_connection_name_is_the_same_source() -> None:
-    developed = source("ipci_2024", "IPCI")
-    assert _same_source(developed, source("site_a", "IPCI"))
-    assert _same_source(developed, source("copy", " ipci ", dialect="postgresql"))
-    assert not _same_source(developed, source("ipci_2024", "SIDIAP"))
+    developed = source("db_a_2024", "DB_A")
+    assert _same_source(developed, source("site_a", "DB_A"))
+    assert _same_source(developed, source("copy", " db_a ", dialect="postgresql"))
+    assert not _same_source(developed, source("db_a_2024", "DB_B"))
     # Without a CDM source name on either side, only the connection name is left.
-    assert _same_source(source("a", None), source("a", "IPCI"))
+    assert _same_source(source("a", None), source("a", "DB_A"))
     assert not _same_source(source("a", None), source("b", None))
     # A model without a recorded development database is never validated on it.
     assert not _same_source(None, developed)

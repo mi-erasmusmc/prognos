@@ -95,13 +95,13 @@ def test_u11_a_collected_failure_does_not_point_to_messages() -> None:
 def test_s3_the_default_name_is_never_a_match() -> None:
     assert not _same_source(source("database", None), source("database", None))
     assert not _same_source(source("Database ", None), source("database", "Other"))
-    assert not _same_source(source("database", "IPCI"), source("database", None))
+    assert not _same_source(source("database", "DB_A"), source("database", None))
     # Names given on purpose still decide without a CDM source name.
     assert _same_source(source("site_a", None), source("site_a", None))
-    assert _same_source(source("a", None), source("a", "IPCI"))
+    assert _same_source(source("a", None), source("a", "DB_A"))
     # Two CDM source names decide whatever the connection names.
-    assert _same_source(source("database", "IPCI"), source("database", "ipci"))
-    assert not _same_source(source("site_a", "IPCI"), source("site_a", "SIDIAP"))
+    assert _same_source(source("database", "DB_A"), source("database", "db_a"))
+    assert not _same_source(source("site_a", "DB_A"), source("site_a", "DB_B"))
 
 
 def test_s3_a_development_without_a_cdm_source_name_is_warned_about(no_bootstrap: None) -> None:
