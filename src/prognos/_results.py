@@ -280,10 +280,18 @@ def _write_predictions(rows: Predictions, directory: Path, label: str) -> dict[s
 
 
 def _read_predictions(directory: Path, label: str, about: Mapping[str, Any]) -> Predictions:
+    import pyarrow as pa
+
     attrition = None
     if about["attrition"]:
         attrition = _attrition(directory / f"{label}_attrition.parquet")
     table = read_parquet(directory / f"{label}.parquet")
+    # PyArrow < 18 widens dictionary<values=string, indices=int8> to indices=int32 on Parquet read.
+    if "sex" in table.column_names and pa.types.is_dictionary(table.schema.field("sex").type):
+        sex_type = pa.dictionary(pa.int8(), pa.string())
+        if table.schema.field("sex").type != sex_type:
+            idx = table.schema.get_field_index("sex")
+            table = table.set_column(idx, "sex", table.column(idx).cast(sex_type))
     raw_grid = about.get("grid")
     if raw_grid is not None:
         grid = [int(d) for d in raw_grid]
