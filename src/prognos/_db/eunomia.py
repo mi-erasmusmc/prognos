@@ -166,9 +166,10 @@ def _load(connection: _Executable, csv_path: Path) -> None:
     types = ", ".join(f"'{c}': 'VARCHAR'" for c in header if _is_text(c))
     path = str(csv_path).replace("'", "''")
     select = ", ".join(_column_sql(c) for c in header)
+    types_arg = f", types = {{{types}}}" if types else ""
     sql = (
         f"CREATE TABLE main.\"{table}\" AS SELECT {select} FROM read_csv('{path}', "
-        f"header = true, sample_size = -1, types = {{{types}}})"
+        f"header = true, sample_size = -1{types_arg})"
     )
     logger.debug("SQL (duckdb):\n%s", sql)
     connection.execute(sql)

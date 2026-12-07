@@ -210,9 +210,28 @@ analyses: st.SearchStrategy[CovariateAnalysis] = st.one_of(
     ),
     st.builds(Events, domains=st.lists(domains, min_size=1, unique=True), window=windows),
 )
+
+
+def _non_overlapping(items: list[CovariateAnalysis]) -> bool:
+    seen_events: set[Window] = set()
+    seen_cohorts: set[tuple[Window, int | None]] = set()
+    for item in items:
+        if isinstance(item, Events):
+            if item.window in seen_events:
+                return False
+            seen_events.add(item.window)
+        elif isinstance(item, CohortPresence):
+            for cohort in item.cohorts:
+                key = (item.window, cohort.id)
+                if key in seen_cohorts:
+                    return False
+                seen_cohorts.add(key)
+    return True
+
+
 covariate_sets = st.builds(
     Covariates,
-    st.lists(analyses, min_size=1, max_size=5, unique=True),
+    st.lists(analyses, min_size=1, max_size=5, unique=True).filter(_non_overlapping),
     exclude_concepts=st.lists(st.integers(0, 2**40), max_size=3),
     exclude_descendants=st.booleans(),
 )

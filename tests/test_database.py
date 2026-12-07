@@ -440,3 +440,41 @@ def test_a_password_with_any_characters_never_reaches_the_error(secret: str) -> 
         assert "127.0.0.1:1" in text
         for form in forms:
             assert form not in text, (url, form)
+
+
+def test_eunomia_load_omits_empty_types_and_keeps_text_overrides(tmp_path: Path) -> None:
+    from prognos._db.eunomia import _load
+
+    numeric_csv = tmp_path / "drug_era.csv"
+    numeric_csv.write_text(
+        "drug_era_id,person_id,drug_concept_id,drug_era_start_date\n1,42,1118084,2020-01-15\n",
+        encoding="utf-8",
+    )
+    concept_csv = tmp_path / "concept.csv"
+    concept_csv.write_text(
+        "concept_id,concept_code,concept_name\n1,00123,Example\n",
+        encoding="utf-8",
+    )
+
+    executed: list[str] = []
+
+    class RecordingConnection:
+        def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str) -> object:
+            executed.append(sql)
+            return self._inner.execute(sql)
+
+    with duckdb.connect(":memory:") as connection:
+        wrapped = RecordingConnection(connection)
+        _load(wrapped, numeric_csv)
+        _load(wrapped, concept_csv)
+
+        assert "types =" not in executed[0]
+        assert "types = {'concept_code': 'VARCHAR', 'concept_name': 'VARCHAR'}" in executed[1]
+
+        assert connection.execute("SELECT person_id FROM main.drug_era").fetchall() == [(42,)]
+        assert connection.execute("SELECT concept_code FROM main.concept").fetchall() == [
+            ("00123",)
+        ]

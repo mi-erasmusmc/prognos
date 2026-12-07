@@ -2524,7 +2524,7 @@ requires-dist = [
     { name = "adbc-driver-manager", marker = "extra == 'postgresql'", specifier = ">=1.0" },
     { name = "adbc-driver-postgresql", marker = "extra == 'postgresql'", specifier = ">=1.0" },
     { name = "databricks-sql-connector", marker = "extra == 'databricks'", specifier = ">=4.0" },
-    { name = "duckdb", specifier = ">=1.1" },
+    { name = "duckdb", specifier = ">=1.1.1" },
     { name = "lightgbm", marker = "extra == 'lightgbm'", specifier = ">=4.0" },
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.8" },
     { name = "numpy", specifier = ">=1.26" },
