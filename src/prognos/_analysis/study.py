@@ -407,6 +407,20 @@ def _check_request_horizons(request: ModelValidation, model: Model) -> None:
             baseline = getattr(model.fitted_estimator, "baseline", None)
             if baseline is not None:
                 baseline.at(model.horizons)
+            else:
+                max_day = getattr(model.fitted_estimator, "max_day", None)
+                if isinstance(max_day, int) and not isinstance(max_day, bool):
+                    beyond = [h for h in model.horizons if h > max_day]
+                    if beyond:
+                        raise DataError(
+                            message(
+                                f"Horizon(s) {beyond} exceed the fitted follow-up range "
+                                f"[1, {max_day}].",
+                                f"The model was fitted on follow-up up to day {max_day}.",
+                                f"Request horizons up to {max_day} days at risk.",
+                                beyond,
+                            )
+                        )
         return
     if model.outcome_type == "binary":
         if isinstance(request.horizons, (str, bytes)) or tuple(request.horizons) != tuple(
@@ -426,6 +440,19 @@ def _check_request_horizons(request: ModelValidation, model: Model) -> None:
     baseline = getattr(model.fitted_estimator, "baseline", None)
     if baseline is not None:
         baseline.at(used)
+    else:
+        max_day = getattr(model.fitted_estimator, "max_day", None)
+        if isinstance(max_day, int) and not isinstance(max_day, bool):
+            beyond = [h for h in used if h > max_day]
+            if beyond:
+                raise DataError(
+                    message(
+                        f"Horizon(s) {beyond} exceed the fitted follow-up range [1, {max_day}].",
+                        f"The model was fitted on follow-up up to day {max_day}.",
+                        f"Request horizons up to {max_day} days at risk.",
+                        beyond,
+                    )
+                )
 
 
 def _recalibration_method(request: ModelValidation) -> Literal["intercept", "slope"] | None:

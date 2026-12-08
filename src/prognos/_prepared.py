@@ -978,7 +978,13 @@ class PreparedSplit:
             cv_horizons = _cv_horizons(cv_base, self._train_days, fold_idx) if survival else cv_base
             grid = survival_grid(cv_horizons[-1]) if survival else ()
             days = _risk_days(cv_horizons, grid) if survival else None
-            scorer = _scorer(tuning.metric, outcome_type, cv_horizons[-1] if survival else None)
+            scorer = _scorer(
+                tuning.metric,
+                outcome_type,
+                cv_horizons[-1] if survival else None,
+                days=days,
+                grid=grid,
+            )
 
             if use_adaptive:
                 variance_range = searched["variance"]
@@ -1055,6 +1061,23 @@ class PreparedSplit:
                     model_horizons = (baseline.last_day,)
                 else:
                     baseline.at(model_horizons)
+            else:
+                max_day = getattr(fitted_estimator, "max_day", None)
+                if isinstance(max_day, int) and not isinstance(max_day, bool):
+                    if horizons is None and max_day < model_horizons[-1]:
+                        model_horizons = (max_day,)
+                    else:
+                        beyond = [h for h in model_horizons if h > max_day]
+                        if beyond:
+                            raise DataError(
+                                message(
+                                    f"Horizon(s) {beyond} exceed the fitted follow-up range "
+                                    f"[1, {max_day}].",
+                                    f"The model was fitted on follow-up up to day {max_day}.",
+                                    f"Request horizons up to {max_day} days at risk.",
+                                    beyond,
+                                )
+                            )
         return self._assemble_model(
             final_estimator=final_estimator,
             fitted_estimator=fitted_estimator,
@@ -1173,6 +1196,123 @@ class PreparedSplit:
         n_rows = training.full_train.features.n_rows
         n_opts = len(options)
         n_cols = None if horizons is None else len(horizons)
+        fold_rounds: list[list[int]] = [[] for _ in range(n_opts)]
+        failed: dict[int, DataError] = {}
+        group = np.full(n_rows, -1, dtype=np.int64)
+        for fold in training.folds:
+            group[fold.held_out_indices] = fold.fold_index
+
+        def _score_survival(
+            risk_arr: NDArray[np.float64], lp_arr: NDArray[np.float64] | None
+        ) -> float:
+            if scorer is survival_log_likelihood and lp_arr is not None:
+                return float(
+                    survival_log_likelihood(
+                        risk_arr,
+                        self._train_outcome,
+                        self._train_days,
+                        group,
+                        linear_predictor=lp_arr,
+                    )
+                )
+            return float(
+                cast("SurvivalScorer", scorer)(
+                    risk_arr, self._train_outcome, self._train_days, group
+                )
+            )
+
+        # For large multi-horizon survival grids with multiple candidates, loop candidate-outer
+        # so at most two (n_rows, n_cols) OOF buffers live in RAM at once instead of n_opts.
+        if (
+            n_cols is not None
+            and n_opts > 1
+            and n_rows * n_cols * n_opts > _PREPARED_OOF_STREAM_CELLS
+        ):
+            scores: list[float] = []
+            best_idx: int | None = None
+            best_score = float("-inf")
+            best_oof: NDArray[np.float64] | None = None
+            for c_idx, cand in enumerate(options):
+                cand_oof = np.empty((n_rows, n_cols), dtype=np.float64)
+                cand_lp = np.full(n_rows, np.nan, dtype=np.float64)
+                cand_failed = False
+                est = cand.estimator
+                val_frac = float(type(est).validation_fraction)
+                for fold in training.folds:
+                    k = fold.fold_index
+                    fcache = self._cyclops_fold_caches[k] if self._cache_backends else None
+                    if fcache is not None:
+                        reset_cyclops_warm_starts(fcache)
+                    cm_cyclops = (
+                        cyclops_fold_cache(fcache, reset_warm_starts=True)
+                        if fcache is not None
+                        else contextlib.nullcontext()
+                    )
+                    cm_boost = (
+                        boosting_fold_cache(
+                            self._boosting_entries, self._boosting_prepared, max_entries=8
+                        )
+                        if self._cache_backends
+                        else contextlib.nullcontext()
+                    )
+                    cm_lgb = (
+                        lightgbm_fold_cache(
+                            self._lightgbm_entries, self._lightgbm_prepared, max_entries=8
+                        )
+                        if self._cache_backends
+                        else contextlib.nullcontext()
+                    )
+                    fit_seed = derive_seed(seed, f"fit.fold_{k}.estimator")
+                    val_seed = derive_seed(seed, f"fit.fold_{k}.validation_rows")
+                    with cm_cyclops, cm_boost, cm_lgb:
+                        if val_frac > 0:
+                            td = dataclasses.replace(
+                                fold.validation_split(val_frac, val_seed),
+                                seed=fit_seed,
+                                threads=threads,
+                            )
+                        else:
+                            td = dataclasses.replace(fold.train, seed=fit_seed, threads=threads)
+                        try:
+                            fitted = est.fit(td)
+                        except DataError as error:
+                            failed[c_idx] = error
+                            cand_failed = True
+                            break
+                        br = getattr(fitted, "best_rounds", None)
+                        if isinstance(br, int) and not isinstance(br, bool) and br >= 1:
+                            fold_rounds[c_idx].append(br)
+                        cand_oof[fold.held_out_indices] = np.asarray(
+                            fitted.predict_risk(fold.held_out, horizons=horizons),
+                            dtype=np.float64,
+                        )
+                        lp_fn = getattr(fitted, "linear_predictor", None)
+                        if callable(lp_fn):
+                            cand_lp[fold.held_out_indices] = np.asarray(
+                                lp_fn(fold.held_out), dtype=np.float64
+                            )
+                if cand_failed:
+                    scores.append(float("-inf"))
+                    continue
+                s = _score_survival(cand_oof, cand_lp)
+                scores.append(s)
+                eff = s if np.isfinite(s) else float("-inf")
+                if best_oof is None or eff > best_score:
+                    best_score = eff
+                    best_idx = c_idx
+                    best_oof = cand_oof
+            if len(failed) == n_opts and n_opts > 0:
+                raise failed[0]
+            assert best_idx is not None and best_oof is not None
+            rounds = fold_rounds[best_idx]
+            med_rounds = round(float(np.median(rounds))) if rounds else None
+            return CrossValidation(
+                selected=best_idx,
+                scores=tuple(scores),
+                risk=best_oof,
+                selected_rounds=med_rounds,
+            )
+
         oof: list[NDArray[np.float64]] = [
             np.empty(n_rows, dtype=np.float64)
             if n_cols is None
@@ -1183,13 +1323,9 @@ class PreparedSplit:
             np.full(n_rows, np.nan, dtype=np.float64) if horizons is not None else None
             for _ in range(n_opts)
         ]
-        fold_rounds: list[list[int]] = [[] for _ in range(n_opts)]
-        failed: dict[int, DataError] = {}
-        group = np.full(n_rows, -1, dtype=np.int64)
 
         for fold in training.folds:
             k = fold.fold_index
-            group[fold.held_out_indices] = k
             fcache = self._cyclops_fold_caches[k] if self._cache_backends else None
             if fcache is not None:
                 reset_cyclops_warm_starts(fcache)
@@ -1252,7 +1388,7 @@ class PreparedSplit:
         if len(failed) == n_opts and n_opts > 0:
             raise failed[0]
 
-        scores: list[float] = []
+        scores = []
         for c_idx in range(n_opts):
             if c_idx in failed:
                 scores.append(float("-inf"))
@@ -1260,24 +1396,7 @@ class PreparedSplit:
             if horizons is None:
                 scores.append(float(cast("Scorer", scorer)(oof[c_idx], self._train_outcome)))
             else:
-                lp_arr = oof_lp[c_idx]
-                if scorer is survival_log_likelihood and lp_arr is not None:
-                    s = float(
-                        survival_log_likelihood(
-                            oof[c_idx],
-                            self._train_outcome,
-                            self._train_days,
-                            group,
-                            linear_predictor=lp_arr,
-                        )
-                    )
-                else:
-                    s = float(
-                        cast("SurvivalScorer", scorer)(
-                            oof[c_idx], self._train_outcome, self._train_days, group
-                        )
-                    )
-                scores.append(s)
+                scores.append(_score_survival(oof[c_idx], oof_lp[c_idx]))
 
         best_idx = max(
             range(n_opts),
@@ -1391,6 +1510,9 @@ class PreparedSplit:
             f"PreparedSplit(train_rows={self._train_rows.size}, folds={n_folds}, "
             f"tier={self._tier!r}, status={status!r})"
         )
+
+
+_PREPARED_OOF_STREAM_CELLS = 10_000_000
 
 
 def _empty_covariate_summary() -> pa.Table:

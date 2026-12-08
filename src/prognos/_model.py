@@ -885,6 +885,7 @@ class Model:
         """Build features for prediction, pruning unused columns for sparse linear models."""
         from prognos._backends.steps import (
             FittedImputation,
+            FittedLogTransform,
             FittedRemoval,
             FittedRobustScaling,
             FittedScaling,
@@ -895,7 +896,14 @@ class Model:
             type(self._fitted_estimator).__name__ in ("LogisticFitted", "CoxFitted")
             and not covariate_data._has_dated_events()
             and all(
-                type(step) in (FittedRemoval, FittedScaling, FittedRobustScaling, FittedImputation)
+                type(step)
+                in (
+                    FittedRemoval,
+                    FittedLogTransform,
+                    FittedScaling,
+                    FittedRobustScaling,
+                    FittedImputation,
+                )
                 for step in self._fitted_steps
             )
         ):
@@ -1490,7 +1498,14 @@ def _can_use_float32_raw(
     return (
         type(estimator).__module__ == "prognos.models"
         and type(estimator).__name__
-        in ("LogisticRegression", "CoxRegression", "XGBoost", "LightGBM")
+        in (
+            "LogisticRegression",
+            "CoxRegression",
+            "XGBoost",
+            "LightGBM",
+            "SurvivalXGBoost",
+            "SurvivalLightGBM",
+        )
         and all(type(step).__module__ == "prognos.preprocessing" for step in steps)
         and not covariate_data._has_dated_events()
     )
@@ -1963,7 +1978,13 @@ def fit(
             cv_horizons = _cv_horizons(cv_base, days_at_risk, folds) if survival else cv_base
             grid = survival_grid(cv_horizons[-1]) if survival else ()
             days = _risk_days(cv_horizons, grid) if survival else None
-            scorer = _scorer(tuning.metric, outcome_type, cv_horizons[-1] if survival else None)
+            scorer = _scorer(
+                tuning.metric,
+                outcome_type,
+                cv_horizons[-1] if survival else None,
+                days=days,
+                grid=grid,
+            )
             if use_adaptive:
                 variance_range = searched["variance"]
                 assert isinstance(variance_range, LogUniform)
@@ -2140,6 +2161,23 @@ def fit(
                 model_horizons = (baseline.last_day,)
             else:
                 baseline.at(model_horizons)
+        else:
+            max_day = getattr(fitted_estimator, "max_day", None)
+            if isinstance(max_day, int) and not isinstance(max_day, bool):
+                if horizons is None and max_day < model_horizons[-1]:
+                    model_horizons = (max_day,)
+                else:
+                    beyond = [h for h in model_horizons if h > max_day]
+                    if beyond:
+                        raise DataError(
+                            message(
+                                f"Horizon(s) {beyond} exceed the fitted follow-up range "
+                                f"[1, {max_day}].",
+                                f"The model was fitted on follow-up up to day {max_day}.",
+                                f"Request horizons up to {max_day} days at risk.",
+                                beyond,
+                            )
+                        )
 
     n_outcomes = int(outcome.sum())
     # A log is pasted elsewhere: no count from 1 to 4 of entries, or of entries with or
@@ -3090,11 +3128,16 @@ def _binary_horizons(problem: Problem) -> tuple[int, ...]:
 
 
 def _scorer(
-    metric: str, outcome_type: OutcomeType = "binary", last_horizon: int | None = None
+    metric: str,
+    outcome_type: OutcomeType = "binary",
+    last_horizon: int | None = None,
+    *,
+    days: tuple[int, ...] | None = None,
+    grid: tuple[int, ...] = (),
 ) -> Scorer | SurvivalScorer:
     """Return a function that scores out-of-fold risks, higher being better."""
     if outcome_type == "survival":
-        return _survival_scorer(metric, last_horizon)
+        return _survival_scorer(metric, last_horizon, days=days, grid=grid)
     if metric in ("auto", "log_loss"):
         return log_likelihood
     if metric == "brier":
@@ -3145,24 +3188,90 @@ class _ConcordanceScorer:
         return total / rows if rows else float("-inf")
 
 
-def _survival_scorer(metric: str, last_horizon: int | None = None) -> SurvivalScorer:
+class _IntegratedBrierScorer:
+    """Survival scorer maximizing minus the censoring-weighted integrated Brier score."""
+
+    _last_horizon_only = False
+
+    def __init__(
+        self,
+        last_horizon: int | None,
+        days: tuple[int, ...] | None,
+        grid: tuple[int, ...],
+    ) -> None:
+        self._last_horizon = last_horizon
+        self._grid = grid
+        if days is not None and grid:
+            where = {day: j for j, day in enumerate(days)}
+            self._grid_cols: tuple[int, ...] | None = tuple(where[d] for d in grid if d in where)
+            if len(self._grid_cols) != len(grid):
+                self._grid_cols = None
+        else:
+            self._grid_cols = None
+
+    def __call__(
+        self,
+        risk: NDArray[np.float64],
+        outcome: NDArray[np.bool_],
+        days_at_risk: NDArray[np.int64],
+        group: NDArray[np.int64],
+    ) -> float:
+        total, rows = 0.0, 0
+        for fold in np.unique(group):
+            held = group == fold
+            horizon = self._last_horizon or int(np.max(days_at_risk[held]))
+            if self._grid_cols is not None and len(self._grid) >= 2:
+                kernel = SurvivalKernel(
+                    days_at_risk[held],
+                    outcome[held],
+                    risk[held, -1:],
+                    (horizon,),
+                    grid_risks=risk[held][:, self._grid_cols],
+                    grid=self._grid,
+                )
+                value = float(
+                    kernel.metrics().values[kernel.names.index(("integrated_brier", None))]
+                )
+            else:
+                kernel = SurvivalKernel(
+                    days_at_risk[held], outcome[held], risk[held, -1:], (horizon,)
+                )
+                value = float(kernel.metrics().values[kernel.names.index(("brier", horizon))])
+            if math.isfinite(value):
+                total += -value * int(held.sum())
+                rows += int(held.sum())
+        return total / rows if rows else float("-inf")
+
+
+def _survival_scorer(
+    metric: str,
+    last_horizon: int | None = None,
+    *,
+    days: tuple[int, ...] | None = None,
+    grid: tuple[int, ...] = (),
+) -> SurvivalScorer:
     """Return the cross-validated score of a survival model's out-of-fold risks.
 
     ``"auto"`` is the cross-validated partial log-likelihood. ``"c_index"`` (Harrell) and
     ``"c_index_uno"`` are the concordance of each fold's held-out rows, ranking on the
     risk by the last horizon and truncated there, averaged over the folds by their
-    number of rows. The folds are scored one by one because each fold's model has its
-    own baseline hazard, so risks of different folds are not on one scale.
+    number of rows. ``"integrated_brier"`` is minus the censoring-weighted integrated
+    Brier score across the survival grid, averaged over folds. The folds are scored one
+    by one because each fold's model has its own baseline hazard, so risks of different
+    folds are not on one scale.
     """
     if metric == "auto":
         return survival_log_likelihood
     if metric in ("c_index", "c_index_uno"):
         return _ConcordanceScorer(metric, last_horizon)
+    if metric == "integrated_brier":
+        return _IntegratedBrierScorer(last_horizon, days, grid)
     raise SpecError(
         message(
             f"The tuning metric {metric!r} cannot score a survival model.",
             "It is a metric for binary models.",
-            "Use 'auto' (the cross-validated partial log-likelihood), 'c_index' or 'c_index_uno'.",
+            "Use 'auto' (the cross-validated partial log-likelihood), 'c_index', "
+            "'c_index_uno' or 'integrated_brier'.",
             metric,
         )
     )

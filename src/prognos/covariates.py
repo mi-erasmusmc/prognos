@@ -12,7 +12,7 @@ import html
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 from prognos._errors import SpecError, message
 from prognos._errors import check_bool as _check_bool
@@ -30,12 +30,15 @@ __all__ = [
     "AgeEncoding",
     "CohortPresence",
     "ConceptCounts",
+    "ConceptValue",
     "Concepts",
     "CovariateAnalysis",
     "Covariates",
     "Demographics",
     "Domain",
     "Events",
+    "MeasurementAggregate",
+    "MeasurementDomain",
     "MeasurementValues",
     "RiskScore",
     "Window",
@@ -45,9 +48,16 @@ Domain = Literal["condition", "drug", "procedure", "measurement", "observation",
 """An OMOP clinical domain."""
 
 AgeEncoding = Literal["five_year_groups", "years", "none"]
+ConceptValue = Literal["presence", "count"]
+MeasurementAggregate = Literal["last", "first", "min", "max", "mean", "count", "sum", "std"]
+MeasurementDomain = Literal["measurement", "observation"]
 
 _DOMAINS = ("condition", "drug", "procedure", "measurement", "observation", "device", "visit")
 _AGE_ENCODINGS = ("five_year_groups", "years", "none")
+_CONCEPT_VALUES = ("presence", "count")
+_MEASUREMENT_AGGREGATES = ("last", "first", "min", "max", "mean", "count", "sum", "std")
+_RANGE_GROUP_AGGREGATES = ("last", "first", "min", "max", "mean")
+_MEASUREMENT_DOMAINS = ("measurement", "observation")
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,12 +284,16 @@ class Concepts(CovariateAnalysis):
     eras: bool = field(default=False, kw_only=True)
     ancestors: bool = field(default=False, kw_only=True)
     include_concepts: Sequence[int] = field(default=(), kw_only=True)
+    value: ConceptValue = field(
+        default="presence", kw_only=True, metadata={"omit_if_default": True}
+    )
 
     def __post_init__(self) -> None:
         _check_analysis(self, needs_window=True)
         _check_choice("Concepts", "domain", self.domain, _DOMAINS)
         _check_bool("Concepts", "eras", self.eras)
         _check_bool("Concepts", "ancestors", self.ancestors)
+        _check_choice("Concepts", "value", self.value, _CONCEPT_VALUES)
         object.__setattr__(
             self,
             "include_concepts",
@@ -386,16 +400,35 @@ class MeasurementValues(CovariateAnalysis):
     missing_means_zero: ClassVar[bool] = False
 
     window: Window = Window(-365, -1)
-    aggregate: Literal["last", "min", "max", "mean"] = "last"
+    aggregate: MeasurementAggregate = "last"
     as_range_groups: bool = False
     include_concepts: Sequence[int] = ()
+    domain: MeasurementDomain = field(default="measurement", metadata={"omit_if_default": True})
 
     def __post_init__(self) -> None:
         _check_analysis(self, needs_window=True)
-        _check_choice(
-            "MeasurementValues", "aggregate", self.aggregate, ("last", "min", "max", "mean")
-        )
+        _check_choice("MeasurementValues", "aggregate", self.aggregate, _MEASUREMENT_AGGREGATES)
         _check_bool("MeasurementValues", "as_range_groups", self.as_range_groups)
+        _check_choice("MeasurementValues", "domain", self.domain, _MEASUREMENT_DOMAINS)
+        if self.as_range_groups and self.domain != "measurement":
+            _fail(
+                "MeasurementValues",
+                "as_range_groups",
+                f"cannot be True for domain={self.domain!r}",
+                "Only the OMOP measurement table stores range_low and range_high.",
+                "Set as_range_groups=False, or use domain='measurement'.",
+                self,
+            )
+        if self.as_range_groups and self.aggregate not in _RANGE_GROUP_AGGREGATES:
+            _fail(
+                "MeasurementValues",
+                "aggregate",
+                f"{self.aggregate!r} cannot be combined with as_range_groups=True",
+                "Range groups classify measured values against normal bounds; counts, sums, "
+                "and standard deviations are not comparable to normal ranges.",
+                "Set as_range_groups=False, or use one of 'last', 'first', 'min', 'max', 'mean'.",
+                self,
+            )
         object.__setattr__(
             self,
             "include_concepts",
@@ -765,6 +798,146 @@ class Covariates:
             exclude_descendants=exclude_descendants,
         )
 
+    @classmethod
+    def meds_tab(
+        cls,
+        *,
+        end_day: int = -1,
+        windows: Sequence[int | None] = (-1, -7, -30, -60, -365, None),
+        domains: Sequence[Domain] = _DOMAINS,
+        measurement_aggregates: Sequence[MeasurementAggregate] = (
+            "count",
+            "last",
+            "min",
+            "max",
+            "mean",
+            "std",
+        ),
+        include_observation_values: bool = True,
+        ancestors: bool = False,
+        allow_index_day: bool = False,
+        exclude_concepts: Sequence[int] = (),
+        exclude_descendants: bool = True,
+    ) -> Covariates:
+        """Return a MEDS-Tab-style multi-window count and numeric summary covariate set.
+
+        Extracts continuous age and sex, per-concept event counts across each lookback
+        window and clinical domain, and numeric value summaries from ``measurement``
+        (and optionally ``observation``) across the same windows.
+
+        Args:
+            end_day: Last day of every window, at most ``0``. Defaults to ``-1`` for
+                strict zero-lookahead features.
+            windows: Start days for the lookback windows (``None`` means all history).
+                Defaults to 1d, 7d, 30d, 60d, 365d, and all-time lookbacks.
+            domains: OMOP clinical domains to extract per-concept counts for.
+            measurement_aggregates: Summary statistics to extract per numeric
+                measurement (and observation) concept and unit in each window. Pass
+                ``()`` to omit numeric value summaries.
+            include_observation_values: Also extract numeric ``observation.value_as_number``
+                summaries alongside ``measurement.value_as_number``.
+            ancestors: Roll up condition and drug counts to SNOMED/ATC ancestor groups.
+            allow_index_day: Allow windows ending on day 0 when time-at-risk starts on
+                day 0. Requires ``end_day=0``.
+            exclude_concepts: Concept ids never to use as covariates.
+            exclude_descendants: Also exclude every descendant of ``exclude_concepts``.
+
+        Returns:
+            A `Covariates` specification matching MEDS-Tab multi-window features.
+
+        Raises:
+            SpecError: If ``end_day``, ``windows``, ``domains``, or
+                ``measurement_aggregates`` are invalid.
+        """
+        _check_int("Covariates.meds_tab", "end_day", end_day)
+        _check_bool("Covariates.meds_tab", "include_observation_values", include_observation_values)
+        _check_bool("Covariates.meds_tab", "ancestors", ancestors)
+        _check_bool("Covariates.meds_tab", "allow_index_day", allow_index_day)
+        if end_day > 0:
+            raise SpecError(
+                message(
+                    f"Covariates.meds_tab got end_day {end_day}, after the index date.",
+                    "Covariates may not use what happens after the index date.",
+                    "Pass -1, or 0 to include the index date.",
+                    end_day,
+                )
+            )
+        if allow_index_day and end_day != 0:
+            raise SpecError(
+                message(
+                    "Covariates.meds_tab got allow_index_day=True, but end_day is not 0.",
+                    "allow_index_day only applies to windows ending on day 0.",
+                    "Pass end_day=0 alongside allow_index_day=True, or leave allow_index_day "
+                    "False.",
+                    end_day,
+                )
+            )
+        raw_windows = _as_tuple("Covariates.meds_tab", "windows", windows)
+        parsed_windows: list[Window] = []
+        seen_windows: set[Window] = set()
+        for start in raw_windows:
+            start_day: int | None
+            if start is not None:
+                _check_int("Covariates.meds_tab", "windows", start)
+                assert isinstance(start, int)
+                start_day = int(start)
+            else:
+                start_day = None
+            win = Window(start_day, end_day)
+            if win not in seen_windows:
+                seen_windows.add(win)
+                parsed_windows.append(win)
+        raw_domains = _as_tuple("Covariates.meds_tab", "domains", domains, empty=True)
+        parsed_domains: list[Domain] = []
+        for dom in raw_domains:
+            _check_choice("Covariates.meds_tab", "domains", dom, _DOMAINS)
+            typed_dom = cast("Domain", dom)
+            if typed_dom not in parsed_domains:
+                parsed_domains.append(typed_dom)
+        raw_aggs = _as_tuple(
+            "Covariates.meds_tab", "measurement_aggregates", measurement_aggregates, empty=True
+        )
+        parsed_aggs: list[MeasurementAggregate] = []
+        for agg in raw_aggs:
+            _check_choice(
+                "Covariates.meds_tab", "measurement_aggregates", agg, _MEASUREMENT_AGGREGATES
+            )
+            typed_agg = cast("MeasurementAggregate", agg)
+            if typed_agg not in parsed_aggs:
+                parsed_aggs.append(typed_agg)
+        analyses: list[CovariateAnalysis] = [Demographics(age="years", sex=True)]
+        for domain in parsed_domains:
+            use_ancestors = ancestors and domain in ("condition", "drug")
+            for win in parsed_windows:
+                analyses.append(
+                    Concepts(
+                        domain=domain,
+                        window=win,
+                        ancestors=use_ancestors,
+                        value="count",
+                        allow_index_day=allow_index_day,
+                    )
+                )
+        value_domains: tuple[MeasurementDomain, ...] = (
+            ("measurement", "observation") if include_observation_values else ("measurement",)
+        )
+        for vdom in value_domains:
+            for agg in parsed_aggs:
+                for win in parsed_windows:
+                    analyses.append(
+                        MeasurementValues(
+                            window=win,
+                            aggregate=agg,
+                            domain=vdom,
+                            allow_index_day=allow_index_day,
+                        )
+                    )
+        return cls(
+            analyses,
+            exclude_concepts=exclude_concepts,
+            exclude_descendants=exclude_descendants,
+        )
+
     def add(self, *analyses: CovariateAnalysis) -> Covariates:
         """Return a new `Covariates` with ``analyses`` appended.
 
@@ -904,6 +1077,8 @@ class Covariates:
                 detail = f"age={analysis.age}, sex={analysis.sex}"
             elif isinstance(analysis, Concepts):
                 flags = [analysis.domain]
+                if analysis.value != "presence":
+                    flags.append(analysis.value)
                 if analysis.eras:
                     flags.append("eras")
                 if analysis.ancestors:
@@ -914,11 +1089,15 @@ class Covariates:
             elif isinstance(analysis, ConceptCounts):
                 detail = analysis.domain
             elif isinstance(analysis, MeasurementValues):
-                detail = f"aggregate={analysis.aggregate}"
+                parts = []
+                if analysis.domain != "measurement":
+                    parts.append(analysis.domain)
+                parts.append(f"aggregate={analysis.aggregate}")
                 if analysis.as_range_groups:
-                    detail += ", range groups"
+                    parts.append("range groups")
                 if analysis.include_concepts:
-                    detail += f", {len(analysis.include_concepts)} concept(s)"
+                    parts.append(f"{len(analysis.include_concepts)} concept(s)")
+                detail = ", ".join(parts)
             elif isinstance(analysis, RiskScore):
                 detail = analysis.score
             elif isinstance(analysis, CohortPresence):
@@ -1000,8 +1179,8 @@ def _check_overlap(analyses: Sequence[CovariateAnalysis]) -> None:
     """
     cohorts_seen: dict[tuple[Window, tuple[str, int | str]], CovariateAnalysis] = {}
     events_seen: dict[Window, list[Events]] = {}
-    concepts_seen: dict[tuple[str, bool, bool, Window], list[Concepts]] = {}
-    measurements_seen: dict[tuple[str, bool, Window], list[MeasurementValues]] = {}
+    concepts_seen: dict[tuple[str, bool, bool, str, Window], list[Concepts]] = {}
+    measurements_seen: dict[tuple[str, str, bool, Window], list[MeasurementValues]] = {}
     for analysis in analyses:
         if type(analysis) is CohortPresence:
             for cohort in analysis.cohorts:
@@ -1039,7 +1218,13 @@ def _check_overlap(analyses: Sequence[CovariateAnalysis]) -> None:
                     )
             prior_events.append(analysis)
         elif type(analysis) is Concepts:
-            ckey = (analysis.domain, analysis.eras, analysis.ancestors, analysis.window)
+            ckey = (
+                analysis.domain,
+                analysis.eras,
+                analysis.ancestors,
+                analysis.value,
+                analysis.window,
+            )
             prior_concepts = concepts_seen.setdefault(ckey, [])
             for prev in prior_concepts:
                 if analysis.ancestors or _concepts_overlap(
@@ -1059,7 +1244,7 @@ def _check_overlap(analyses: Sequence[CovariateAnalysis]) -> None:
                     )
             prior_concepts.append(analysis)
         elif type(analysis) is MeasurementValues:
-            mkey = (analysis.aggregate, analysis.as_range_groups, analysis.window)
+            mkey = (analysis.domain, analysis.aggregate, analysis.as_range_groups, analysis.window)
             prior_meas = measurements_seen.setdefault(mkey, [])
             for prev in prior_meas:
                 if _concepts_overlap(prev.include_concepts, analysis.include_concepts):

@@ -48,8 +48,16 @@ BAD: dict[str, Callable[[], object]] = {
     "concepts_domain_unknown": lambda: Concepts(domain="lab"),  # type: ignore[arg-type]
     "concepts_eras_for_procedures": lambda: Concepts(domain="procedure", eras=True),
     "concepts_ancestors_not_bool": lambda: Concepts(domain="drug", ancestors=None),  # type: ignore[arg-type]
+    "concepts_value_unknown": lambda: Concepts(domain="drug", value="sum"),  # type: ignore[arg-type]
     "concept_counts_domain_unknown": lambda: ConceptCounts(domain="note"),  # type: ignore[arg-type]
-    "measurement_aggregate_unknown": lambda: MeasurementValues(aggregate="first"),  # type: ignore[arg-type]
+    "measurement_aggregate_unknown": lambda: MeasurementValues(aggregate="median"),  # type: ignore[arg-type]
+    "measurement_domain_unknown": lambda: MeasurementValues(domain="drug"),  # type: ignore[arg-type]
+    "measurement_range_groups_observation": lambda: MeasurementValues(
+        domain="observation", as_range_groups=True
+    ),
+    "measurement_range_groups_std": lambda: MeasurementValues(
+        aggregate="std", as_range_groups=True
+    ),
     "measurement_range_groups_not_bool": lambda: MeasurementValues(as_range_groups=0),  # type: ignore[arg-type]
     "risk_score_unknown": lambda: RiskScore(score="elixhauser"),  # type: ignore[arg-type]
     "cohort_presence_empty": lambda: CohortPresence(cohorts=[]),
@@ -84,9 +92,15 @@ GOOD: dict[str, Callable[[], object]] = {
         age="years", race=True, ethnicity=True, index_year=True, index_month=True
     ),
     "concepts_eras_for_drugs": lambda: Concepts(domain="drug", eras=True, ancestors=True),
+    "concepts_count": lambda: Concepts(domain="drug", value="count", ancestors=True),
     "concepts_visits": lambda: Concepts(domain="visit"),
     "concept_counts": lambda: ConceptCounts(domain="visit"),
     "measurement_values": lambda: MeasurementValues(aggregate="mean", as_range_groups=True),
+    "measurement_values_std": lambda: MeasurementValues(aggregate="std"),
+    "measurement_values_observation": lambda: MeasurementValues(
+        domain="observation", aggregate="first"
+    ),
+    "meds_tab_preset": lambda: Covariates.meds_tab(),
     "risk_score": lambda: RiskScore(score="chads2"),
     "cohort_presence": lambda: CohortPresence(cohorts=[Cohort(1), Cohort(2)]),
     "events_one_domain": lambda: Events(domains=["drug"]),

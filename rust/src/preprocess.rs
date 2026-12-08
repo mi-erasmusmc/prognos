@@ -1330,3 +1330,125 @@ pub(crate) fn impute_csr(
     let py_data = PyArray1::from_vec(py, out_data).into_any().unbind();
     Ok((py_indptr, py_indices, py_data))
 }
+
+#[inline]
+fn signed_log1p(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else if v > 0.0 {
+        v.ln_1p()
+    } else {
+        -(-v).ln_1p()
+    }
+}
+
+/// Apply ``sign(x) * log1p(|x|)`` to CSR entries whose column has ``apply_mask[col] == true``.
+/// Preserves exact sparsity pattern and input float precision (f32 / f64).
+#[pyfunction]
+pub(crate) fn log_transform_csr<'py>(
+    py: Python<'py>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    apply_mask: PyReadonlyArray1<'_, bool>,
+) -> PyResult<Py<PyAny>> {
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+    let mask_s = cow_slice(&apply_mask);
+    let nnz = data_v.len();
+    if indices_v.len() != nnz {
+        return Err(PyValueError::new_err("indices and data lengths differ"));
+    }
+    let n_cols = mask_s.len();
+    match &data_v {
+        ValSlice::F32(src) => {
+            let src_s = src.as_ref();
+            let out = py.detach(|| {
+                let mut out = vec![0.0_f32; nnz];
+                if nnz >= PARALLEL_THRESHOLD {
+                    match &indices_v {
+                        IntSlice::I32(idx) => {
+                            out.par_iter_mut().enumerate().for_each(|(i, slot)| {
+                                let c = idx[i] as usize;
+                                let v = src_s[i];
+                                *slot = if c < n_cols && mask_s[c] {
+                                    signed_log1p(f64::from(v)) as f32
+                                } else {
+                                    v
+                                };
+                            });
+                        }
+                        IntSlice::I64(idx) => {
+                            out.par_iter_mut().enumerate().for_each(|(i, slot)| {
+                                let c = idx[i] as usize;
+                                let v = src_s[i];
+                                *slot = if c < n_cols && mask_s[c] {
+                                    signed_log1p(f64::from(v)) as f32
+                                } else {
+                                    v
+                                };
+                            });
+                        }
+                    }
+                } else {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let c = indices_v.get_usize(i);
+                        let v = src_s[i];
+                        *slot = if c < n_cols && mask_s[c] {
+                            signed_log1p(f64::from(v)) as f32
+                        } else {
+                            v
+                        };
+                    }
+                }
+                out
+            });
+            Ok(PyArray1::from_vec(py, out).into_any().unbind())
+        }
+        ValSlice::F64(src) => {
+            let src_s = src.as_ref();
+            let out = py.detach(|| {
+                let mut out = vec![0.0_f64; nnz];
+                if nnz >= PARALLEL_THRESHOLD {
+                    match &indices_v {
+                        IntSlice::I32(idx) => {
+                            out.par_iter_mut().enumerate().for_each(|(i, slot)| {
+                                let c = idx[i] as usize;
+                                let v = src_s[i];
+                                *slot = if c < n_cols && mask_s[c] {
+                                    signed_log1p(v)
+                                } else {
+                                    v
+                                };
+                            });
+                        }
+                        IntSlice::I64(idx) => {
+                            out.par_iter_mut().enumerate().for_each(|(i, slot)| {
+                                let c = idx[i] as usize;
+                                let v = src_s[i];
+                                *slot = if c < n_cols && mask_s[c] {
+                                    signed_log1p(v)
+                                } else {
+                                    v
+                                };
+                            });
+                        }
+                    }
+                } else {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let c = indices_v.get_usize(i);
+                        let v = src_s[i];
+                        *slot = if c < n_cols && mask_s[c] {
+                            signed_log1p(v)
+                        } else {
+                            v
+                        };
+                    }
+                }
+                out
+            });
+            Ok(PyArray1::from_vec(py, out).into_any().unbind())
+        }
+    }
+}

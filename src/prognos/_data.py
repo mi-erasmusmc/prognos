@@ -1351,6 +1351,7 @@ class PredictionData:
                     child.domain != parent.domain
                     or child.eras != parent.eras
                     or child.ancestors != parent.ancestors
+                    or child.value != parent.value
                 ):
                     return False
                 if child.ancestors:
@@ -1364,7 +1365,8 @@ class PredictionData:
                 return child.domain == parent.domain
             if isinstance(child, MeasurementValues) and isinstance(parent, MeasurementValues):
                 if (
-                    child.aggregate != parent.aggregate
+                    child.domain != parent.domain
+                    or child.aggregate != parent.aggregate
                     or child.as_range_groups != parent.as_range_groups
                 ):
                     return False

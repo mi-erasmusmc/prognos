@@ -278,6 +278,7 @@ def concepts_sql(
     )
     included = _included_condition(f"x.{concept_column}", analysis.include_concepts)
     where = f"WHERE {condition} AND x.{concept_column} <> 0{excluded}{included}\n"
+    is_count = analysis.value == "count"
     one = d.cast("1", "real")
     hint = cohort_select_hint(context)
     if analysis.ancestors:
@@ -285,6 +286,76 @@ def concepts_sql(
             "(\n"
             + concept_groups_sql(d, context.cdm_schema, analysis.domain, eras=analysis.eras)
             + "\n)"
+        )
+    if is_count:
+        cnt_val = d.cast("COUNT(*)", "real")
+        if not names and not analysis.ancestors:
+            return (
+                f"SELECT {hint}c.row_id AS row_id,\n"
+                f"  {d.cast(f'x.{concept_column}', 'bigint')} AS covariate_key,\n"
+                f"  {cnt_val} AS value\n"
+                f"{source}{where}"
+                f"GROUP BY c.row_id, x.{concept_column}"
+            )
+        if not names:
+            return (
+                f"WITH base AS (\n"
+                f"  SELECT {hint}c.row_id AS row_id, x.{concept_column} AS concept_id,\n"
+                f"    COUNT(*) AS cnt\n"
+                f"  {source.rstrip()}\n"
+                f"  {where.rstrip()}\n"
+                f"  GROUP BY c.row_id, x.{concept_column}\n"
+                f")\n"
+                f"SELECT e.row_id AS row_id, {d.cast('e.concept_id', 'bigint')} AS covariate_key,\n"
+                f"  {d.cast('SUM(e.cnt)', 'real')} AS value\n"
+                f"FROM (\n"
+                f"  SELECT row_id, concept_id, cnt FROM base\n"
+                f"  UNION ALL\n"
+                f"  SELECT b.row_id AS row_id, g.ancestor_concept_id AS concept_id, b.cnt AS cnt\n"
+                f"  FROM base b\n"
+                f"  INNER JOIN {groups} g\n"
+                f"    ON g.descendant_concept_id = b.concept_id\n"
+                f"   AND g.ancestor_concept_id <> b.concept_id\n"
+                f") e\n"
+                f"GROUP BY e.row_id, e.concept_id"
+            )
+        if not analysis.ancestors:
+            key = f"x.{concept_column}"
+            fallback = d.concat(d.literal("concept "), d.cast(key, "text"))
+            name = d.cast(f"COALESCE(MAX(k.concept_name), {fallback})", "text")
+            return (
+                f"SELECT {hint}c.row_id AS row_id, {d.cast(key, 'bigint')} AS covariate_key,\n"
+                f"  {name} AS covariate_name,\n"
+                f"  {cnt_val} AS value\n"
+                f"{source}"
+                f"LEFT JOIN {concept} k ON k.concept_id = {key}\n"
+                f"{where}"
+                f"GROUP BY c.row_id, {key}"
+            )
+        fallback = d.concat(d.literal("concept "), d.cast("e.concept_id", "text"))
+        name = d.cast(f"COALESCE(MAX(k.concept_name), {fallback})", "text")
+        return (
+            f"WITH base AS (\n"
+            f"  SELECT {hint}c.row_id AS row_id, x.{concept_column} AS concept_id,\n"
+            f"    COUNT(*) AS cnt\n"
+            f"  {source.rstrip()}\n"
+            f"  {where.rstrip()}\n"
+            f"  GROUP BY c.row_id, x.{concept_column}\n"
+            f")\n"
+            f"SELECT e.row_id AS row_id, {d.cast('e.concept_id', 'bigint')} AS covariate_key,\n"
+            f"  {name} AS covariate_name,\n"
+            f"  {d.cast('SUM(e.cnt)', 'real')} AS value\n"
+            f"FROM (\n"
+            f"  SELECT row_id, concept_id, cnt FROM base\n"
+            f"  UNION ALL\n"
+            f"  SELECT b.row_id AS row_id, g.ancestor_concept_id AS concept_id, b.cnt AS cnt\n"
+            f"  FROM base b\n"
+            f"  INNER JOIN {groups} g\n"
+            f"    ON g.descendant_concept_id = b.concept_id\n"
+            f"   AND g.ancestor_concept_id <> b.concept_id\n"
+            f") e\n"
+            f"LEFT JOIN {concept} k ON k.concept_id = e.concept_id\n"
+            f"GROUP BY e.row_id, e.concept_id"
         )
     if not names and not analysis.ancestors:
         return (
@@ -377,6 +448,7 @@ def _concepts_window_preamble(
         a.domain != first.domain
         or a.eras != first.eras
         or a.ancestors != first.ancestors
+        or a.value != first.value
         or tuple(sorted(set(a.include_concepts))) != first_included
         for a in analyses[1:]
     ):
@@ -411,7 +483,6 @@ def _concepts_window_preamble(
         ),
         None,
     )
-    flag_indices = [j for j in range(len(analyses)) if j != enclosing_idx]
     where_cond = (
         conds[enclosing_idx]
         if enclosing_idx is not None
@@ -424,9 +495,24 @@ def _concepts_window_preamble(
     excluded = _excluded_condition(
         d, context.cdm_schema, f"x.{concept_column}", exclude_concepts, exclude_descendants
     ) + _included_condition(f"x.{concept_column}", first.include_concepts)
-    flag_exprs = ",\n  ".join(
-        f"MAX(CASE WHEN {conds[j]} THEN 1 ELSE 0 END) AS _w{j}" for j in flag_indices
-    )
+    if first.value == "count":
+        flag_indices = list(range(len(analyses)))
+        exprs = [
+            (
+                f"{d.cast('COUNT(*)', 'real')} AS _w{j}"
+                if j == enclosing_idx
+                else f"{d.cast(f'SUM(CASE WHEN {conds[j]} THEN 1 ELSE 0 END)', 'real')} AS _w{j}"
+            )
+            for j in flag_indices
+        ]
+        flag_exprs = ",\n  ".join(exprs)
+        enclosing_out: int | None = None
+    else:
+        flag_indices = [j for j in range(len(analyses)) if j != enclosing_idx]
+        flag_exprs = ",\n  ".join(
+            f"MAX(CASE WHEN {conds[j]} THEN 1 ELSE 0 END) AS _w{j}" for j in flag_indices
+        )
+        enclosing_out = enclosing_idx
     return (
         d,
         table,
@@ -434,7 +520,7 @@ def _concepts_window_preamble(
         source,
         where_cond,
         conds,
-        enclosing_idx,
+        enclosing_out,
         flag_indices,
         excluded,
         flag_exprs,
@@ -450,9 +536,10 @@ def concepts_base_sql(
 ) -> tuple[str, int | None, list[int]]:
     """Return the unexpanded base concept query for client-side ancestor expansion.
 
-    Emits ``row_id``, ``concept_id``, and ``_w{j}`` indicator columns for each non-enclosing
+    Emits ``row_id``, ``concept_id``, and ``_w{j}`` indicator (or count) columns for each
     window in ``flag_indices``, returning ``(sql, enclosing_idx, flag_indices)``.
     """
+    first = analyses[0]
     (
         d,
         _table,
@@ -472,7 +559,7 @@ def concepts_base_sql(
     )
     cid_expr = d.cast(f"x.{concept_column}", "bigint")
     hint = cohort_select_hint(context)
-    if len(analyses) == 1:
+    if len(analyses) == 1 and first.value != "count":
         sql = (
             f"SELECT {hint}DISTINCT c.row_id AS row_id,\n"
             f"  {cid_expr} AS concept_id\n"
@@ -501,8 +588,9 @@ def concepts_multi_window_sql(
 ) -> tuple[str, int | None]:
     """Return one consolidated SQL query across ``Concepts`` windows on the same domain/table.
 
-    Emits ``row_id``, ``covariate_key``, and ``_w{j}`` indicator columns for every window index
-    not covered unconditionally by a single enclosing window, returning ``(sql, enclosing_idx)``.
+    Emits ``row_id``, ``covariate_key``, and ``_w{j}`` indicator (or count) columns for every
+    window index not covered unconditionally by a single enclosing window, returning
+    ``(sql, enclosing_idx)``.
     """
     if len(analyses) < 2:
         raise ValueError("concepts_multi_window_sql requires at least two Concepts analyses")
@@ -541,7 +629,12 @@ def concepts_multi_window_sql(
     )
     b_flags = ", ".join(f"_w{j}" for j in flag_indices)
     b_prefixed = ", ".join(f"b._w{j}" for j in flag_indices)
-    max_flags = ", ".join(f"MAX(_w{j}) AS _w{j}" for j in flag_indices)
+    is_count = first.value == "count"
+    agg_flags = ", ".join(
+        (f"{d.cast(f'SUM(_w{j})', 'real')} AS _w{j}" if is_count else f"MAX(_w{j}) AS _w{j}")
+        for j in flag_indices
+    )
+    self_guard = " AND g.ancestor_concept_id <> b.concept_id" if is_count else ""
     sql = (
         f"WITH base AS (\n"
         f"  SELECT {hint}c.row_id AS row_id, x.{concept_column} AS concept_id,\n"
@@ -557,9 +650,9 @@ def concepts_multi_window_sql(
         f"  SELECT b.row_id AS row_id, "
         f"{d.cast('g.ancestor_concept_id', 'bigint')} AS covariate_key, {b_prefixed}\n"
         f"  FROM base b\n"
-        f"  INNER JOIN {groups} g ON g.descendant_concept_id = b.concept_id\n"
+        f"  INNER JOIN {groups} g ON g.descendant_concept_id = b.concept_id{self_guard}\n"
         f")\n"
-        f"SELECT row_id, covariate_key, {max_flags}\n"
+        f"SELECT row_id, covariate_key, {agg_flags}\n"
         f"FROM expanded\n"
         f"GROUP BY row_id, covariate_key"
     )
@@ -807,31 +900,28 @@ def concept_counts_sql(
     )
 
 
+_MEASUREMENT_SOURCES: dict[str, tuple[str, str, str]] = {
+    "measurement": ("measurement", "measurement_concept_id", "measurement_date"),
+    "observation": ("observation", "observation_concept_id", "observation_date"),
+}
+
+
 def measurement_values_sql(analysis: MeasurementValues, context: ExtractionContext) -> str:
     """Return the query for `MeasurementValues`.
 
-    A measurement counts if it is dated in the window, has a concept and a numeric value.
-    Covariates are per entry, measurement concept and unit (a missing unit is unit 0);
+    Every row is one entry, one concept and one unit (0 when ``unit_concept_id`` is null);
     the query returns ``unit_concept_id`` beside ``covariate_key``.
 
-    ``aggregate`` picks the value when an entry has several: ``"last"`` is the value of
-    the latest date, and of two values on that date the lower one (as R
-    FeatureExtraction does), so the result is the same on every platform and in every
-    row order; ``"min"``, ``"max"`` and ``"mean"`` are what they say.
-
-    With ``as_range_groups`` each measurement that has a value and both ends of its
-    normal range is classed as below (value under ``range_low``), within, or above
-    (value over ``range_high``); the ends belong to the range. The query returns one
-    binary covariate per entry, concept and unit, with the class in ``value_concept_id``
-    (`RANGE_GROUPS`). The class is picked by ``aggregate``: ``"last"`` takes the
-    class of the last measurement (same tie-break), ``"min"`` the lowest class seen,
-    ``"max"`` the highest, and ``"mean"`` compares the mean value with the mean ends of
-    the ranges.
+    ``aggregate`` picks the summary when an entry has several values in the window:
+    ``"last"`` takes the latest date (lowest value tie-break), ``"first"`` takes the
+    earliest date (lowest value tie-break), ``"min"``, ``"max"``, ``"mean"``, ``"sum"``,
+    ``"count"``, and ``"std"`` (sample standard deviation, omitted when count < 2).
     """
     d = dialect_for(context.dialect)
-    measurement = d.qualify(context.cdm_schema, "measurement")
+    table_name, concept_col, date_col = _MEASUREMENT_SOURCES[analysis.domain]
+    table_ref = d.qualify(context.cdm_schema, table_name)
     concept = d.qualify(context.cdm_schema, "concept")
-    condition = in_window(d, "x.measurement_date", analysis.window)
+    condition = in_window(d, f"x.{date_col}", analysis.window)
     ranges = analysis.as_range_groups
     range_columns = (
         f",\n    {d.cast('x.range_low', 'double')} AS range_low,\n"
@@ -842,17 +932,17 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
     range_filter = (
         "\n    AND x.range_low IS NOT NULL AND x.range_high IS NOT NULL" if ranges else ""
     )
-    included = _included_condition("x.measurement_concept_id", analysis.include_concepts)
+    included = _included_condition(f"x.{concept_col}", analysis.include_concepts)
     hint = cohort_select_hint(context)
     source = (
         "WITH m AS (\n"
-        f"  SELECT {hint}c.row_id AS row_id, x.measurement_concept_id AS concept_id,\n"
+        f"  SELECT {hint}c.row_id AS row_id, x.{concept_col} AS concept_id,\n"
         f"    {d.cast('COALESCE(x.unit_concept_id, 0)', 'bigint')} AS unit_concept_id,\n"
-        "    x.measurement_date AS measurement_date,\n"
+        f"    x.{date_col} AS event_date,\n"
         f"    {d.cast('x.value_as_number', 'double')} AS value{range_columns}\n"
         f"  FROM {context.cohort_table} c\n"
-        f"  INNER JOIN {measurement} x ON x.person_id = c.person_id\n"
-        f"  WHERE {condition} AND x.measurement_concept_id <> 0\n"
+        f"  INNER JOIN {table_ref} x ON x.person_id = c.person_id\n"
+        f"  WHERE {condition} AND x.{concept_col} <> 0\n"
         f"    AND x.value_as_number IS NOT NULL{range_filter}{included}\n"
         ")"
     )
@@ -865,13 +955,15 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
             f"ELSE {within} END"
         )
 
-    if analysis.aggregate == "last":
+    having_non_null = ""
+    if analysis.aggregate in ("last", "first"):
+        order_dir = "DESC" if analysis.aggregate == "last" else "ASC"
         group = group_of("value", "range_low", "range_high") if ranges else "0"
         aggregated = (
             ",\nranked AS (\n"
             f"  SELECT {keys}, value, {group} AS range_group,\n"
             f"    ROW_NUMBER() OVER (PARTITION BY {keys}\n"
-            "      ORDER BY measurement_date DESC, value ASC) AS rn\n"
+            f"      ORDER BY event_date {order_dir}, value ASC) AS rn\n"
             "  FROM m\n"
             "),\n"
             f"a AS (SELECT {keys}, value, range_group FROM ranked WHERE rn = 1)\n"
@@ -887,9 +979,16 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
             f",\na AS (\n  SELECT {keys}, {group} AS range_group\n  FROM m\n  GROUP BY {keys}\n)\n"
         )
     else:
-        function = {"min": "MIN", "max": "MAX", "mean": "AVG"}[analysis.aggregate]
+        if analysis.aggregate == "count":
+            agg_expr = d.cast("COUNT(*)", "double")
+        elif analysis.aggregate == "std":
+            agg_expr = d.stddev_samp("value")
+            having_non_null = "\nWHERE a.value IS NOT NULL"
+        else:
+            function = {"min": "MIN", "max": "MAX", "mean": "AVG", "sum": "SUM"}[analysis.aggregate]
+            agg_expr = f"{function}(value)"
         aggregated = (
-            f",\na AS (\n  SELECT {keys}, {function}(value) AS value, 0 AS range_group\n"
+            f",\na AS (\n  SELECT {keys}, {agg_expr} AS value, 0 AS range_group\n"
             f"  FROM m\n  GROUP BY {keys}\n)\n"
         )
     fallback = d.concat(d.literal("concept "), d.cast("a.concept_id", "text"))
@@ -922,6 +1021,105 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
         "FROM a\n"
         f"LEFT JOIN {concept} k ON k.concept_id = a.concept_id\n"
         f"LEFT JOIN {concept} u ON u.concept_id = a.unit_concept_id"
+        f"{having_non_null}"
+    )
+
+
+def measurement_values_multi_sql(
+    analyses: Sequence[MeasurementValues],
+    context: ExtractionContext,
+    *,
+    exclude_concepts: Sequence[int] = (),
+    exclude_descendants: bool = True,
+) -> str:
+    """Return one single-pass SQL query across multiple ``MeasurementValues`` analyses.
+
+    All analyses must have ``as_range_groups=False`` and share ``(domain, include_concepts)``.
+    On DuckDB, all aggregates (including ``"last"`` and ``"first"`` via ``arg_min``) are fused
+    into a single ``GROUP BY`` hash aggregate; on other dialects, pure aggregates
+    (``count``, ``min``, ``max``, ``mean``, ``sum``, ``std``) are fused.
+    """
+    if not analyses:
+        raise ValueError("At least one MeasurementValues analysis is required")
+    first = analyses[0]
+    first_included = tuple(sorted(set(first.include_concepts)))
+    if first.as_range_groups or any(
+        a.as_range_groups
+        or a.domain != first.domain
+        or tuple(sorted(set(a.include_concepts))) != first_included
+        for a in analyses[1:]
+    ):
+        raise ValueError("All analyses passed to measurement_values_multi_sql must match shape")
+
+    d = dialect_for(context.dialect)
+    is_duckdb = context.dialect == "duckdb"
+    if not is_duckdb and any(a.aggregate in ("last", "first") for a in analyses):
+        raise ValueError("last/first multi-aggregate fusion requires the duckdb dialect")
+
+    table_name, concept_col, date_col = _MEASUREMENT_SOURCES[first.domain]
+    table_ref = d.qualify(context.cdm_schema, table_name)
+    conds = [in_window(d, f"x.{date_col}", a.window) for a in analyses]
+    enclosing_idx = next(
+        (
+            i
+            for i, a in enumerate(analyses)
+            if all(_window_contains(a.window, b.window) for b in analyses)
+        ),
+        None,
+    )
+    where_cond = (
+        conds[enclosing_idx]
+        if enclosing_idx is not None
+        else "(" + " OR ".join(f"({c})" for c in conds) + ")"
+    )
+    excluded = _excluded_condition(
+        d, context.cdm_schema, f"x.{concept_col}", exclude_concepts, exclude_descendants
+    )
+    included = _included_condition(f"x.{concept_col}", first.include_concepts)
+    val_expr = d.cast("x.value_as_number", "double")
+    day_num = f"date_diff('day', DATE '1970-01-01', CAST(x.{date_col} AS DATE))"
+
+    agg_cols: list[str] = []
+    for j, a in enumerate(analyses):
+        is_enclosing = j == enclosing_idx or (
+            enclosing_idx is not None and a.window == analyses[enclosing_idx].window
+        )
+        v_j = val_expr if is_enclosing else f"CASE WHEN {conds[j]} THEN {val_expr} ELSE NULL END"
+        if a.aggregate == "count":
+            if is_enclosing:
+                expr = d.cast("COUNT(*)", "real")
+            else:
+                expr = d.cast(f"NULLIF(SUM(CASE WHEN {conds[j]} THEN 1 ELSE 0 END), 0)", "real")
+        elif a.aggregate in ("last", "first"):
+            ord_day = f"-({day_num})" if a.aggregate == "last" else day_num
+            key_struct = f"struct_pack(d := {ord_day}, v := {val_expr})"
+            if is_enclosing:
+                expr = d.cast(f"arg_min({val_expr}, {key_struct})", "real")
+            else:
+                expr = d.cast(
+                    f"arg_min({val_expr}, CASE WHEN {conds[j]} THEN {key_struct} ELSE NULL END)",
+                    "real",
+                )
+        elif a.aggregate == "std":
+            expr = d.cast(d.stddev_samp(v_j), "real")
+        else:
+            fn = {"min": "MIN", "max": "MAX", "mean": "AVG", "sum": "SUM"}[a.aggregate]
+            expr = d.cast(f"{fn}({v_j})", "real")
+        agg_cols.append(f"  {expr} AS _m{j}")
+
+    hint = cohort_select_hint(context)
+    unit_expr = d.cast("COALESCE(x.unit_concept_id, 0)", "bigint")
+    aggs_sql = ",\n".join(agg_cols)
+    return (
+        f"SELECT {hint}c.row_id AS row_id,\n"
+        f"  {d.cast(f'x.{concept_col}', 'bigint')} AS covariate_key,\n"
+        f"  {unit_expr} AS unit_concept_id,\n"
+        f"{aggs_sql}\n"
+        f"FROM {context.cohort_table} c\n"
+        f"INNER JOIN {table_ref} x ON x.person_id = c.person_id\n"
+        f"WHERE {where_cond} AND x.{concept_col} <> 0\n"
+        f"  AND x.value_as_number IS NOT NULL{excluded}{included}\n"
+        f"GROUP BY c.row_id, x.{concept_col}, COALESCE(x.unit_concept_id, 0)"
     )
 
 
@@ -1043,7 +1241,16 @@ _LABEL_FIELDS = frozenset({"name", "description"})
 
 def _params(analysis: CovariateAnalysis, builtin: str | None) -> dict[str, Any]:
     if builtin is not None:
-        return {field: getattr(analysis, field) for field in IDENTITY_SETTINGS[builtin]}
+        params = {field: getattr(analysis, field) for field in IDENTITY_SETTINGS[builtin]}
+        if builtin == "Concepts":
+            val = getattr(analysis, "value", "presence")
+            if val != "presence":
+                params["value"] = val
+        elif builtin == "MeasurementValues":
+            dom = getattr(analysis, "domain", "measurement")
+            if dom != "measurement":
+                params["domain"] = dom
+        return params
     # An analysis from outside prognos: every init field except name, window and allow_index_day,
     # with the labels of nested values (such as a cohort's name) left out.
     return {
@@ -1132,14 +1339,20 @@ def analysis_label(analysis: CovariateAnalysis) -> str:
         span = f" (days {window.start} to {window.end})"
     if isinstance(analysis, Concepts):
         kind = "era" if analysis.eras else "occurrence"
+        if analysis.value == "count":
+            kind += " count"
         if analysis.ancestors:
             kind += " or group"
         return f"{analysis.domain} {kind}{span}"
     if isinstance(analysis, ConceptCounts):
         return f"{analysis.domain} count{span}"
     if isinstance(analysis, MeasurementValues):
-        kind = "range group" if analysis.as_range_groups else "value"
-        return f"measurement {analysis.aggregate} {kind}{span}"
+        prefix = analysis.domain
+        if analysis.as_range_groups:
+            return f"{prefix} {analysis.aggregate} range group{span}"
+        if analysis.aggregate == "count":
+            return f"{prefix} value count{span}"
+        return f"{prefix} {analysis.aggregate} value{span}"
     if isinstance(analysis, CohortPresence):
         return f"cohort{span}"
     if isinstance(analysis, RiskScore):
@@ -1221,11 +1434,17 @@ def _keyed_by_concept(analysis: CovariateAnalysis) -> bool:
 
 def _covariate_kind(analysis: CovariateAnalysis, key: int) -> tuple[bool, bool]:
     """Return ``is_binary`` and ``missing_means_zero`` of one covariate of an analysis."""
-    from prognos.covariates import Demographics, MeasurementValues
+    from prognos.covariates import Concepts, Demographics, MeasurementValues
 
-    if isinstance(analysis, MeasurementValues) and analysis.as_range_groups:
-        # Indicators: a person not in a group has 0 for it.
-        return True, True
+    if isinstance(analysis, Concepts) and analysis.value == "count":
+        return False, True
+    if isinstance(analysis, MeasurementValues):
+        if analysis.as_range_groups:
+            # Indicators: a person not in a group has 0 for it.
+            return True, True
+        if analysis.aggregate == "count":
+            return False, True
+        return False, False
     if isinstance(analysis, Demographics) and key == AGE_YEARS_KEY:
         return False, bool(analysis.missing_means_zero)
     return bool(analysis.is_binary), bool(analysis.missing_means_zero)
@@ -1477,12 +1696,12 @@ def _sort_long_covariates(data_parts: list[pa.Table]) -> pa.Table:
     duckdb = import_duckdb()
     schema = covariates_schema()
     threads = max(1, min(os.cpu_count() or 4, 8))
-    with tempfile.TemporaryDirectory(prefix="prognos_sort_") as tmp_dir:
+    with _make_spill_dir("prognos_sort_") as tmp_dir:
         con = duckdb.connect(":memory:")
         try:
             escaped_tmp = tmp_dir.replace("'", "''")
             con.execute(f"SET temp_directory = '{escaped_tmp}'")
-            con.execute("SET memory_limit = '2GB'")
+            con.execute(f"SET memory_limit = '{_external_sort_memory_limit()}'")
             con.execute(f"SET threads = {threads}")
             con.register("__prognos_raw", data)
             sorted_rel = con.sql(
@@ -1504,6 +1723,36 @@ def _sort_long_covariates(data_parts: list[pa.Table]) -> pa.Table:
     return sorted_table
 
 
+def _spill_root() -> str | None:
+    """Return optional parent dir for spill/sort temp dirs (honors ``PROGNOS_SCRATCH_DIR``)."""
+    root = os.environ.get("PROGNOS_SCRATCH_DIR")
+    if root:
+        path = Path(root).expanduser()
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+    return None
+
+
+def _make_spill_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:
+    """Create a temporary directory under ``PROGNOS_SCRATCH_DIR`` if set, else system temp."""
+    root = _spill_root()
+    if root is None:
+        return tempfile.TemporaryDirectory(prefix=prefix)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=root)
+
+
+def _external_sort_memory_limit() -> str:
+    """Return a RAM-aware DuckDB memory_limit string for external covariate sorting."""
+    override = os.environ.get("PROGNOS_SORT_MEMORY_LIMIT")
+    if override:
+        return override.strip()
+    avail = _available_memory_bytes()
+    if avail is None:
+        return "2GB"
+    gb = max(2, min(16, int((0.25 * avail) // (1024**3))))
+    return f"{gb}GB"
+
+
 def _sort_spilled_to_parquet(paths: Sequence[str], spill_dir: Path, out_path: Path) -> Path:
     """Sort spilled Parquet chunks via external DuckDB directly into an LZ4 Parquet file."""
     from prognos._db.connection import import_duckdb
@@ -1515,11 +1764,12 @@ def _sort_spilled_to_parquet(paths: Sequence[str], spill_dir: Path, out_path: Pa
     file_list = ", ".join("'" + path.replace("'", "''") + "'" for path in paths)
     partial = out_path.with_name(out_path.name + ".partial")
     escaped_out = str(partial).replace("'", "''")
+    mem_limit = _external_sort_memory_limit().replace("'", "''")
     con = duckdb.connect(":memory:")
     try:
         escaped_tmp = str(duck_tmp).replace("'", "''")
         con.execute(f"SET temp_directory = '{escaped_tmp}'")
-        con.execute("SET memory_limit = '2GB'")
+        con.execute(f"SET memory_limit = '{mem_limit}'")
         con.execute(f"SET threads = {threads}")
         con.execute(
             f"COPY (SELECT CAST(row_id AS INTEGER) AS row_id, "
@@ -1548,11 +1798,12 @@ def _sort_spilled_covariates(paths: Sequence[str], spill_dir: Path) -> pa.Table:
     duck_tmp = spill_dir / "duck_tmp"
     duck_tmp.mkdir(parents=True, exist_ok=True)
     file_list = ", ".join("'" + path.replace("'", "''") + "'" for path in paths)
+    mem_limit = _external_sort_memory_limit().replace("'", "''")
     con = duckdb.connect(":memory:")
     try:
         escaped_tmp = str(duck_tmp).replace("'", "''")
         con.execute(f"SET temp_directory = '{escaped_tmp}'")
-        con.execute("SET memory_limit = '2GB'")
+        con.execute(f"SET memory_limit = '{mem_limit}'")
         con.execute(f"SET threads = {threads}")
         sorted_rel = con.sql(
             "SELECT CAST(row_id AS INTEGER) AS row_id, "
@@ -1729,6 +1980,8 @@ def _group_progress_label(group_analyses: Sequence[Concepts]) -> str:
     """Return a concise human-readable label for a fused ``Concepts`` group."""
     first = group_analyses[0]
     kind = "era" if first.eras else "occurrence"
+    if first.value == "count":
+        kind += " count"
     base = f"{first.domain} {kind}"
     if first.ancestors:
         base += " + ancestors"
@@ -1845,7 +2098,7 @@ def _expand_concepts_group_client_side(
                 if progress is not None:
                     progress.update(f"{progress_prefix} ({format_rows(base_rows)} base rows)")
                 if base_spill_dir is None and base_rows > base_spill_limit:
-                    base_spill_dir = tempfile.TemporaryDirectory(prefix="prognos_base_")
+                    base_spill_dir = _make_spill_dir("prognos_base_")
                     for k_i in range(len(row_chunks)):
                         m_k = (
                             native.pack_flag_columns(
@@ -2056,6 +2309,288 @@ def _expand_concepts_group_client_side(
     return emitted_rows
 
 
+def _expand_concepts_count_group_client_side(
+    adapter: Adapter,
+    context: ExtractionContext,
+    group_analyses: Sequence[Concepts],
+    *,
+    base_sql: str,
+    flag_indices: Sequence[int],
+    native: Any,  # noqa: ANN401
+    excluded_np: NDArray[np.int64] | None,
+    scratch: ScratchSpace,
+    ancestor_edge_cache: dict[
+        tuple[str, bool], tuple[set[int], list[NDArray[np.int64]], list[NDArray[np.int64]]]
+    ],
+    keys_by_id: dict[int, tuple[object, ...]],
+    reference_rows: dict[int, dict[str, Any]],
+    unnamed: list[tuple[int, str, int]],
+    append_part: Any,  # noqa: ANN401
+    progress: ProgressScope | None = None,
+    progress_prefix: str = "",
+) -> int:
+    """Stream unexpanded per-concept count rows and roll up ancestors additively in Rust."""
+    import pyarrow as pa
+
+    concepts = group_analyses[0]
+    n_wins = len(flag_indices)
+    row_chunks: list[NDArray[np.int32]] = []
+    conc_chunks: list[NDArray[np.int64]] = []
+    val_chunks_by_w: list[list[NDArray[np.float32]]] = [[] for _ in flag_indices]
+    obs_cid_chunks: list[NDArray[np.int64]] = []
+    base_rows = 0
+    emitted_rows = 0
+    base_spill_limit = _effective_base_spill_rows()
+    base_spill_dir: tempfile.TemporaryDirectory[str] | None = None
+    base_writers: dict[int, Any] = {}
+    base_bucket_paths: dict[int, Path] = {}
+    base_schema = pa.schema(
+        [
+            pa.field("row_id", pa.int32()),
+            pa.field("concept_id", pa.int64()),
+            *[pa.field(f"_w{j}", pa.float32()) for j in flag_indices],
+        ]
+    )
+
+    def _spill_count_batch(
+        r_arr: NDArray[np.int32],
+        c_arr: NDArray[np.int64],
+        v_arrs: Sequence[NDArray[np.float32]],
+    ) -> None:
+        import pyarrow.parquet as pq
+
+        assert base_spill_dir is not None
+        bids = (r_arr >> 16) & 15
+        for b_id in np.unique(bids).tolist():
+            sel = bids == b_id
+            cols = [
+                pa.array(r_arr[sel], type=pa.int32()),
+                pa.array(c_arr[sel], type=pa.int64()),
+                *[pa.array(va[sel], type=pa.float32()) for va in v_arrs],
+            ]
+            tbl = pa.table(cols, schema=base_schema)
+            writer = base_writers.get(b_id)
+            if writer is None:
+                bpath = Path(base_spill_dir.name) / f"base_cnt_{b_id:02d}.parquet"
+                base_bucket_paths[b_id] = bpath
+                writer = pq.ParquetWriter(bpath, base_schema, compression="lz4")
+                base_writers[b_id] = writer
+            writer.write_table(tbl)
+
+    try:
+        try:
+            for batch in adapter.fetch_batches(f"{COVARIATE_TAG}\n{base_sql}", batch_size=524_288):
+                if batch.num_rows == 0:
+                    continue
+                r_i = batch.schema.get_field_index("row_id")
+                c_i = batch.schema.get_field_index("concept_id")
+                v_idx_cols = [batch.schema.get_field_index(f"_w{j}") for j in flag_indices]
+                r_np = np.asarray(batch.column(r_i).to_numpy(zero_copy_only=False), dtype=np.int32)
+                c_np = np.asarray(batch.column(c_i).to_numpy(zero_copy_only=False), dtype=np.int64)
+                obs_cid_chunks.append(native.unique_int64_chunks([c_np]))
+                v_np: list[NDArray[np.float32]] = []
+                for vi in v_idx_cols:
+                    v_col = batch.column(vi)
+                    if v_col.null_count:
+                        v_col = v_col.fill_null(0.0)
+                    v_np.append(np.asarray(v_col.to_numpy(zero_copy_only=False), dtype=np.float32))
+                base_rows += batch.num_rows
+                if progress is not None:
+                    progress.update(f"{progress_prefix} ({format_rows(base_rows)} base rows)")
+                if base_spill_dir is None and base_rows > base_spill_limit:
+                    base_spill_dir = _make_spill_dir("prognos_base_cnt_")
+                    for k_i in range(len(row_chunks)):
+                        _spill_count_batch(
+                            row_chunks[k_i],
+                            conc_chunks[k_i],
+                            [val_chunks_by_w[w][k_i] for w in range(n_wins)],
+                        )
+                    row_chunks.clear()
+                    conc_chunks.clear()
+                    for vc_list in val_chunks_by_w:
+                        vc_list.clear()
+                if base_spill_dir is not None:
+                    _spill_count_batch(r_np, c_np, v_np)
+                else:
+                    row_chunks.append(r_np)
+                    conc_chunks.append(c_np)
+                    for w_pos, v_arr in enumerate(v_np):
+                        val_chunks_by_w[w_pos].append(v_arr)
+        finally:
+            for writer in base_writers.values():
+                writer.close()
+            base_writers.clear()
+
+        if base_rows == 0:
+            return 0
+        obs_uniq = native.unique_int64_chunks(obs_cid_chunks)
+        del obs_cid_chunks
+        gkey = (concepts.domain, concepts.eras and concepts.domain == "drug")
+        cached = ancestor_edge_cache.get(gkey)
+        if cached is None:
+            queried_cids: set[int] = set()
+            desc_parts: list[NDArray[np.int64]] = []
+            anc_parts: list[NDArray[np.int64]] = []
+            ancestor_edge_cache[gkey] = (queried_cids, desc_parts, anc_parts)
+        else:
+            queried_cids, desc_parts, anc_parts = cached
+        unseen = [int(c) for c in obs_uniq.tolist() if int(c) not in queried_cids]
+        del obs_uniq
+        if unseen:
+            if progress is not None:
+                progress.update(f"{progress_prefix}: looking up {len(unseen):,} concept ancestors")
+            if not adapter.dialect.has_temporary_tables:
+                edge_tables: list[pa.Table] = []
+                for start in range(0, len(unseen), _IN_CLAUSE_CHUNK_SIZE):
+                    chunk = unseen[start : start + _IN_CLAUSE_CHUNK_SIZE]
+                    part_edges = adapter.fetch_arrow(
+                        concept_groups_for_descendants_sql(
+                            adapter.dialect,
+                            context.cdm_schema,
+                            concepts.domain,
+                            eras=concepts.eras,
+                            descendant_ids=chunk,
+                        )
+                    )
+                    if part_edges.num_rows > 0:
+                        edge_tables.append(part_edges)
+                edges = (
+                    pa.concat_tables(edge_tables)
+                    if len(edge_tables) > 1
+                    else (
+                        edge_tables[0]
+                        if edge_tables
+                        else pa.table(
+                            {
+                                "descendant_concept_id": pa.array([], type=pa.int64()),
+                                "ancestor_concept_id": pa.array([], type=pa.int64()),
+                            }
+                        )
+                    )
+                )
+            else:
+                obs_ref = scratch.upload(
+                    _OBS_CONCEPTS_TABLE,
+                    pa.table({"concept_id": pa.array(unseen, type=pa.int64())}),
+                    indexes=(("concept_id",),),
+                )
+                try:
+                    edges = adapter.fetch_arrow(
+                        concept_groups_for_descendants_sql(
+                            adapter.dialect,
+                            context.cdm_schema,
+                            concepts.domain,
+                            eras=concepts.eras,
+                            descendants_table=obs_ref,
+                        )
+                    )
+                finally:
+                    scratch.drop(_OBS_CONCEPTS_TABLE)
+            queried_cids.update(unseen)
+            if edges.num_rows > 0:
+                desc_parts.append(
+                    np.asarray(
+                        edges.column("descendant_concept_id").to_numpy(zero_copy_only=False),
+                        dtype=np.int64,
+                    )
+                )
+                anc_parts.append(
+                    np.asarray(
+                        edges.column("ancestor_concept_id").to_numpy(zero_copy_only=False),
+                        dtype=np.int64,
+                    )
+                )
+        if desc_parts:
+            all_desc = desc_parts[0] if len(desc_parts) == 1 else np.concatenate(desc_parts)
+            all_anc = anc_parts[0] if len(anc_parts) == 1 else np.concatenate(anc_parts)
+            desc_keys, edge_off, edge_anc = native.build_ancestor_csr(
+                all_desc, all_anc, excluded_np
+            )
+        else:
+            empty = np.empty(0, dtype=np.int64)
+            desc_keys, edge_off, edge_anc = empty, np.zeros(1, dtype=np.int64), empty
+
+        win_maps: list[dict[int, int]] = [{} for _ in flag_indices]
+        expander = native.ConceptExpander(desc_keys, edge_off, edge_anc, excluded_np)
+
+        def _expand_count_bucket(
+            b_rows: NDArray[np.int32],
+            b_concs: NDArray[np.int64],
+            b_counts: list[NDArray[np.float32]],
+        ) -> None:
+            win_triples, win_uniqs = expander.expand_count_bucket(b_rows, b_concs, b_counts)
+            for w_pos, a_pos in enumerate(flag_indices):
+                c_analysis = group_analyses[a_pos]
+                out_r, out_k, out_v = win_triples[w_pos]
+                if out_r.size == 0:
+                    continue
+                uniq_arr = win_uniqs[w_pos]
+                uniq_list = uniq_arr.tolist()
+                kmap = win_maps[w_pos]
+                new_keys = [int(k) for k in uniq_list if int(k) not in kmap]
+                if new_keys:
+                    new_ids = _register_covariates(
+                        c_analysis,
+                        [(k, None, None) for k in new_keys],
+                        [None] * len(new_keys),
+                        named=False,
+                        keys_by_id=keys_by_id,
+                        reference_rows=reference_rows,
+                        unnamed=unnamed,
+                    )
+                    for k, cid in zip(new_keys, new_ids.tolist(), strict=True):
+                        kmap[k] = int(cid)
+                all_cids = np.array([kmap[int(k)] for k in uniq_list], dtype=np.int64)
+                mapped_ids = native.map_int64_chunks_to_ids([out_k], uniq_arr, all_cids)
+                n_kept = out_r.size
+                nonlocal emitted_rows
+                emitted_rows += n_kept
+                append_part(
+                    pa.table(
+                        [
+                            pa.array(out_r, type=pa.int32()),
+                            pa.array(mapped_ids, type=pa.int64()),
+                            pa.array(out_v, type=pa.float32()),
+                            pa.nulls(n_kept, pa.int32()),
+                        ],
+                        schema=covariates_schema(),
+                    )
+                )
+
+        if progress is not None:
+            progress.update(
+                f"{progress_prefix}: expanding count ancestors ({format_rows(base_rows)} base rows)"
+            )
+        if base_spill_dir is None:
+            all_r = row_chunks[0] if len(row_chunks) == 1 else np.concatenate(row_chunks)
+            all_c = conc_chunks[0] if len(conc_chunks) == 1 else np.concatenate(conc_chunks)
+            all_vs = [vc[0] if len(vc) == 1 else np.concatenate(vc) for vc in val_chunks_by_w]
+            del row_chunks, conc_chunks, val_chunks_by_w
+            _expand_count_bucket(all_r, all_c, all_vs)
+        else:
+            import pyarrow.parquet as pq
+
+            for b_id in sorted(base_bucket_paths):
+                bpath = base_bucket_paths[b_id]
+                bt = pq.read_table(bpath)
+                bpath.unlink(missing_ok=True)
+                br = np.asarray(bt.column("row_id").to_numpy(zero_copy_only=False), dtype=np.int32)
+                bc = np.asarray(
+                    bt.column("concept_id").to_numpy(zero_copy_only=False), dtype=np.int64
+                )
+                bvs = [
+                    np.asarray(bt.column(f"_w{j}").to_numpy(zero_copy_only=False), dtype=np.float32)
+                    for j in flag_indices
+                ]
+                del bt
+                _expand_count_bucket(br, bc, bvs)
+    finally:
+        if base_spill_dir is not None:
+            base_spill_dir.cleanup()
+    pa.default_memory_pool().release_unused()
+    return emitted_rows
+
+
 def _run_analyses(
     adapter: Adapter,
     analyses: Sequence[CovariateAnalysis],
@@ -2075,7 +2610,13 @@ def _run_analyses(
     import pyarrow.compute as pc
 
     from prognos._db.events import events_sql
-    from prognos.covariates import CohortPresence, ConceptCounts, Concepts, Events
+    from prognos.covariates import (
+        CohortPresence,
+        ConceptCounts,
+        Concepts,
+        Events,
+        MeasurementValues,
+    )
 
     excluded = _excluded_concepts(
         adapter, context.cdm_schema, exclude_concepts, exclude_descendants
@@ -2095,6 +2636,7 @@ def _run_analyses(
     reference_rows: dict[int, dict[str, Any]] = {}
     keys_by_id: dict[int, tuple[object, ...]] = {}
     unnamed: list[tuple[int, str, int]] = []
+    unnamed_measurements: list[tuple[int, str, int, int]] = []
     total_rows = 0
     spill_dir: tempfile.TemporaryDirectory[str] | None = None
     spilled_paths: list[str] = []
@@ -2117,7 +2659,7 @@ def _run_analyses(
         if spill_dir is None and total_rows > spill_limit:
             import pyarrow.parquet as pq
 
-            spill_dir = tempfile.TemporaryDirectory(prefix="prognos_sort_")
+            spill_dir = _make_spill_dir("prognos_sort_")
             for existing in data_parts:
                 spill_path = Path(spill_dir.name) / f"part_{len(spilled_paths):04d}.parquet"
                 pq.write_table(existing, spill_path, compression="lz4")
@@ -2133,17 +2675,36 @@ def _run_analyses(
         else:
             data_parts.append(part)
 
-    concept_groups: dict[tuple[str, bool, bool, tuple[int, ...]], list[int]] = {}
+    concept_groups: dict[tuple[str, bool, bool, str, tuple[int, ...]], list[int]] = {}
+    measurement_groups: dict[tuple[str, tuple[int, ...]], list[int]] = {}
+    measurement_group_idx: set[int] = set()
     for idx, analysis in enumerate(analyses):
         if type(analysis).build_sql is Concepts.build_sql:
             c = cast("Concepts", analysis)
             concept_groups.setdefault(
-                (c.domain, c.eras, c.ancestors, tuple(sorted(set(c.include_concepts)))), []
+                (c.domain, c.eras, c.ancestors, c.value, tuple(sorted(set(c.include_concepts)))),
+                [],
             ).append(idx)
+        elif type(analysis).build_sql is MeasurementValues.build_sql:
+            mv = cast("MeasurementValues", analysis)
+            can_fuse = not mv.as_range_groups and (
+                context.dialect == "duckdb" or mv.aggregate not in ("last", "first")
+            )
+            if can_fuse:
+                measurement_groups.setdefault(
+                    (mv.domain, tuple(sorted(set(mv.include_concepts)))), []
+                ).append(idx)
+                measurement_group_idx.add(idx)
     handled: set[int] = set()
     out_temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    total_units = len(concept_groups) + sum(
-        1 for a in analyses if type(a).build_sql is not Concepts.build_sql
+    total_units = (
+        len(concept_groups)
+        + len(measurement_groups)
+        + sum(
+            1
+            for i, a in enumerate(analyses)
+            if type(a).build_sql is not Concepts.build_sql and i not in measurement_group_idx
+        )
     )
     unit_idx = 0
 
@@ -2161,6 +2722,7 @@ def _run_analyses(
                             concepts.domain,
                             concepts.eras,
                             concepts.ancestors,
+                            concepts.value,
                             tuple(sorted(set(concepts.include_concepts))),
                         )
                     ]
@@ -2178,6 +2740,34 @@ def _run_analyses(
                             exclude_concepts=sql_exclude_concepts,
                             exclude_descendants=sql_exclude_descendants,
                         )
+                        if concepts.value == "count":
+                            handled.update(group_indices)
+                            group_rows = _expand_concepts_count_group_client_side(
+                                adapter,
+                                context,
+                                group_analyses,
+                                base_sql=base_sql,
+                                flag_indices=flag_indices,
+                                native=native,
+                                excluded_np=excluded_np,
+                                scratch=scratch,
+                                ancestor_edge_cache=ancestor_edge_cache,
+                                keys_by_id=keys_by_id,
+                                reference_rows=reference_rows,
+                                unnamed=unnamed,
+                                append_part=_append_part,
+                                progress=prog,
+                                progress_prefix=unit_prefix,
+                            )
+                            logger.info(
+                                "Covariates [%d/%d] %s: %s rows in %.1fs",
+                                unit_idx,
+                                total_units,
+                                group_label,
+                                safe_log_count(group_rows),
+                                time.perf_counter() - t_unit0,
+                            )
+                            continue
                         if len(flag_indices) <= 64:
                             handled.update(group_indices)
                             group_rows = _expand_concepts_group_client_side(
@@ -2221,6 +2811,7 @@ def _run_analyses(
                             exclude_concepts=sql_exclude_concepts,
                             exclude_descendants=sql_exclude_descendants,
                         )
+                        is_count_group = concepts.value == "count"
                         seen_win_keys: list[dict[int, int]] = [{} for _ in group_analyses]
                         streamed_group_rows = 0
                         for result in _stream_query_tables(adapter, sql):
@@ -2233,7 +2824,8 @@ def _run_analyses(
                             row_col = result.column("row_id").cast(pa.int32())
                             batches = [b for b in result.to_batches() if b.num_rows > 0]
                             use_native = (
-                                native is not None
+                                not is_count_group
+                                and native is not None
                                 and key_col.null_count == 0
                                 and row_col.null_count == 0
                             )
@@ -2339,6 +2931,85 @@ def _run_analyses(
                                 else:
                                     flag_name = f"_w{j}"
                                     flag_col = result.column(flag_name)
+                                    if is_count_group:
+                                        assert keys_arr is not None and rows_arr is not None
+                                        if flag_col.null_count:
+                                            flag_col = flag_col.fill_null(0.0)
+                                        val_arr = np.asarray(
+                                            flag_col.to_numpy(zero_copy_only=False),
+                                            dtype=np.float32,
+                                        )
+                                        mask = val_arr > 0.0
+                                        if not bool(np.any(mask)):
+                                            continue
+                                        kept_rows = rows_arr[mask]
+                                        kept_keys = keys_arr[mask]
+                                        kept_vals = val_arr[mask]
+                                        if native is not None:
+                                            uniq = native.unique_int64_chunks([kept_keys])
+                                            uniq_list = uniq.tolist()
+                                            new_keys = [
+                                                int(k) for k in uniq_list if int(k) not in kmap
+                                            ]
+                                            if new_keys:
+                                                new_ids = _register_covariates(
+                                                    c_analysis,
+                                                    [(k, None, None) for k in new_keys],
+                                                    [None] * len(new_keys),
+                                                    named=False,
+                                                    keys_by_id=keys_by_id,
+                                                    reference_rows=reference_rows,
+                                                    unnamed=unnamed,
+                                                )
+                                                for k, cid in zip(
+                                                    new_keys, new_ids.tolist(), strict=True
+                                                ):
+                                                    kmap[k] = int(cid)
+                                            all_ids = np.array(
+                                                [kmap[int(k)] for k in uniq_list], dtype=np.int64
+                                            )
+                                            mapped_ids = native.map_int64_chunks_to_ids(
+                                                [kept_keys], uniq, all_ids
+                                            )
+                                        else:
+                                            unique_keys, inverse = np.unique(
+                                                kept_keys, return_inverse=True
+                                            )
+                                            uniq_list = unique_keys.tolist()
+                                            new_keys = [
+                                                int(k) for k in uniq_list if int(k) not in kmap
+                                            ]
+                                            if new_keys:
+                                                new_ids = _register_covariates(
+                                                    c_analysis,
+                                                    [(k, None, None) for k in new_keys],
+                                                    [None] * len(new_keys),
+                                                    named=False,
+                                                    keys_by_id=keys_by_id,
+                                                    reference_rows=reference_rows,
+                                                    unnamed=unnamed,
+                                                )
+                                                for k, cid in zip(
+                                                    new_keys, new_ids.tolist(), strict=True
+                                                ):
+                                                    kmap[k] = int(cid)
+                                            all_ids = np.array(
+                                                [kmap[int(k)] for k in uniq_list], dtype=np.int64
+                                            )
+                                            mapped_ids = all_ids[inverse]
+                                        n_kept = kept_rows.size
+                                        _append_part(
+                                            pa.table(
+                                                [
+                                                    pa.array(kept_rows, type=pa.int32()),
+                                                    pa.array(mapped_ids, type=pa.int64()),
+                                                    pa.array(kept_vals, type=pa.float32()),
+                                                    pa.nulls(n_kept, pa.int32()),
+                                                ],
+                                                schema=covariates_schema(),
+                                            )
+                                        )
+                                        continue
                                     if (
                                         native is not None
                                         and key_chunks_all is not None
@@ -2439,6 +3110,122 @@ def _run_analyses(
                             time.perf_counter() - t_unit0,
                         )
                         continue
+
+                if idx in measurement_group_idx:
+                    mv = cast("MeasurementValues", analysis)
+                    m_indices = measurement_groups[
+                        (mv.domain, tuple(sorted(set(mv.include_concepts))))
+                    ]
+                    handled.update(m_indices)
+                    m_analyses = [cast("MeasurementValues", analyses[g]) for g in m_indices]
+                    m_label = (
+                        f"{mv.domain} values ({len(m_analyses)} summaries)"
+                        if len(m_analyses) > 1
+                        else analysis_label(mv)
+                    )
+                    m_prefix = f"Covariates [{unit_idx}/{total_units}] {m_label}"
+                    prog.update(m_prefix)
+                    rows_before = total_rows
+                    sql = measurement_values_multi_sql(
+                        m_analyses,
+                        context,
+                        exclude_concepts=sql_exclude_concepts,
+                        exclude_descendants=sql_exclude_descendants,
+                    )
+                    seen_mv_pairs: list[dict[tuple[int, int], int]] = [{} for _ in m_analyses]
+                    streamed_mv_rows = 0
+                    for result in _stream_query_tables(adapter, sql):
+                        streamed_mv_rows += result.num_rows
+                        prog.update(f"{m_prefix} ({format_rows(streamed_mv_rows)} rows)")
+                        result = _filter_excluded_keys(result, excluded_array, mv)
+                        if result.num_rows == 0:
+                            continue
+                        rows_arr = np.asarray(
+                            result.column("row_id").cast(pa.int32()).to_numpy(zero_copy_only=False),
+                            dtype=np.int32,
+                        )
+                        keys_arr = np.asarray(
+                            result.column("covariate_key")
+                            .cast(pa.int64())
+                            .to_numpy(zero_copy_only=False),
+                            dtype=np.int64,
+                        )
+                        units_arr = np.asarray(
+                            result.column("unit_concept_id")
+                            .cast(pa.int64())
+                            .fill_null(pa.scalar(0, type=pa.int64()))
+                            .to_numpy(zero_copy_only=False),
+                            dtype=np.int64,
+                        )
+                        for j, m_analysis in enumerate(m_analyses):
+                            col = result.column(f"_m{j}")
+                            if col.null_count == result.num_rows:
+                                continue
+                            valid_mask = np.asarray(
+                                pc.invert(col.is_null()).to_numpy(zero_copy_only=False),
+                                dtype=np.bool_,
+                            )
+                            val_arr = np.asarray(
+                                col.cast(pa.float32()).to_numpy(zero_copy_only=False),
+                                dtype=np.float32,
+                            )
+                            valid_mask &= np.isfinite(val_arr)
+                            if not bool(np.any(valid_mask)):
+                                continue
+                            kept_rows = rows_arr[valid_mask]
+                            kept_keys = keys_arr[valid_mask]
+                            kept_units = units_arr[valid_mask]
+                            kept_vals = val_arr[valid_mask]
+                            stacked = np.column_stack([kept_keys, kept_units])
+                            unique_pairs, inverse = np.unique(stacked, axis=0, return_inverse=True)
+                            pmap = seen_mv_pairs[j]
+                            pair_list = [
+                                (int(c_id), int(u_id)) for c_id, u_id in unique_pairs.tolist()
+                            ]
+                            new_pairs = [p for p in pair_list if p not in pmap]
+                            if new_pairs:
+                                m_analysis_label = analysis_label(m_analysis)
+                                new_ids = _register_covariates(
+                                    m_analysis,
+                                    [(c_id, u_id, None) for c_id, u_id in new_pairs],
+                                    [None] * len(new_pairs),
+                                    named=True,
+                                    keys_by_id=keys_by_id,
+                                    reference_rows=reference_rows,
+                                    unnamed=unnamed,
+                                )
+                                for (c_id, u_id), cid in zip(
+                                    new_pairs, new_ids.tolist(), strict=True
+                                ):
+                                    pmap[(c_id, u_id)] = int(cid)
+                                    unnamed_measurements.append(
+                                        (int(cid), m_analysis_label, c_id, u_id)
+                                    )
+                            all_ids = np.array([pmap[p] for p in pair_list], dtype=np.int64)
+                            mapped_ids = all_ids[inverse.reshape(-1)]
+                            n_kept = kept_rows.size
+                            _append_part(
+                                pa.table(
+                                    [
+                                        pa.array(kept_rows, type=pa.int32()),
+                                        pa.array(mapped_ids, type=pa.int64()),
+                                        pa.array(kept_vals, type=pa.float32()),
+                                        pa.nulls(n_kept, pa.int32()),
+                                    ],
+                                    schema=covariates_schema(),
+                                )
+                            )
+                        del result, rows_arr, keys_arr, units_arr
+                    pa.default_memory_pool().release_unused()
+                    logger.info(
+                        "Covariates [%d/%d] %s: %s rows in %.1fs",
+                        unit_idx,
+                        total_units,
+                        m_label,
+                        safe_log_count(total_rows - rows_before),
+                        time.perf_counter() - t_unit0,
+                    )
+                    continue
 
                 single_label = analysis_label(analysis)
                 single_prefix = f"Covariates [{unit_idx}/{total_units}] {single_label}"
@@ -2623,7 +3410,7 @@ def _run_analyses(
             if spilled_paths:
                 assert spill_dir is not None
                 if allow_disk_backed:
-                    out_temp_dir = tempfile.TemporaryDirectory(prefix="prognos_sorted_")
+                    out_temp_dir = _make_spill_dir("prognos_sorted_")
                     out_path = _sort_spilled_to_parquet(
                         spilled_paths,
                         Path(spill_dir.name),
@@ -2648,12 +3435,19 @@ def _run_analyses(
             spill_dir.cleanup()
 
     try:
-        concept_names = _concept_names(
-            adapter, context.cdm_schema, {key for _, _, key in unnamed}, scratch
-        )
+        needed_concept_ids = {key for _, _, key in unnamed}
+        for _, _, c_id, u_id in unnamed_measurements:
+            needed_concept_ids.add(c_id)
+            if u_id != 0:
+                needed_concept_ids.add(u_id)
+        concept_names = _concept_names(adapter, context.cdm_schema, needed_concept_ids, scratch)
         for cid, label, key in unnamed:
             if key in concept_names:
                 reference_rows[cid]["name"] = f"{label}: {concept_names[key]}"
+        for cid, label, c_id, u_id in unnamed_measurements:
+            c_name = concept_names.get(c_id, f"concept {c_id}")
+            u_name = "no unit" if u_id == 0 else concept_names.get(u_id, f"unit {u_id}")
+            reference_rows[cid]["name"] = f"{label}: {c_name} ({u_name})"
         reference = pa.Table.from_pylist(
             [reference_rows[k] for k in sorted(reference_rows)], schema=reference_schema()
         )

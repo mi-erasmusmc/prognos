@@ -289,20 +289,310 @@ def _prepare_csr_filled(
     return matrix
 
 
-def _prepare_csr(features: Features) -> csr_matrix:
-    """Return a sparse CSR matrix suitable for ``xgb.DMatrix(..., missing=np.nan)``."""
+def _is_sparse_count_columns(features: Features) -> NDArray[np.bool_]:
+    """Return, per column, whether the covariate is a sparse per-concept count."""
+    reference = features.reference
+    n_cols = features.shape[1]
+    if "analysis" not in reference.column_names:
+        return np.zeros(n_cols, dtype=np.bool_)
+    analyses = reference.column("analysis").to_pylist()
+    out = np.zeros(n_cols, dtype=np.bool_)
+    for j, ident in enumerate(analyses):
+        if isinstance(ident, str) and (
+            (ident.startswith("Concepts{") and '"value":"count"' in ident)
+            or (ident.startswith("MeasurementValues{") and '"aggregate":"count"' in ident)
+        ):
+            out[j] = True
+    return out
+
+
+def _xgboost_fill_masks(features: Features) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Return ``(fill_mask, drop_zero)`` for XGBoost ``missing=np.nan`` CSR preparation.
+
+    Binary indicators and sparse per-concept count columns stay implicit (sparse) under
+    ``missing=np.nan`` so wide MEDS-Tab count matrices remain O(nnz) at multi-million scale;
+    small dense ``missing_means_zero=True`` scalar columns (age, comorbidity scores, domain
+    counts) materialize explicit ``0.0``.
+    """
     unknown = _absence_is_unknown(features)
     is_binary = _is_binary_columns(features)
+    is_sparse_count = _is_sparse_count_columns(features)
+    fill_mask = (~is_binary) & (~unknown) & (~is_sparse_count)
+    drop_zero = (is_binary | is_sparse_count) & (~unknown)
+    return fill_mask, drop_zero
+
+
+def _prepare_csr_slice(
+    matrix: csr_matrix,
+    *,
+    fill_mask: NDArray[np.bool_],
+    drop_zero: NDArray[np.bool_],
+    fill_value: float,
+    estimator_label: str,
+    dtype: Literal["float32", "float64"] = "float32",
+) -> csr_matrix:
+    """Prepare one CSR row slice with explicit ``fill_value`` on ``fill_mask`` columns."""
+    from scipy.sparse import csr_matrix as csr_cls
+
+    if matrix.data.size and not np.all(np.isfinite(matrix.data)):
+        raise DataError(
+            message(
+                "The covariates contain an infinite or NaN value.",
+                f"{estimator_label} requires finite stored covariate values; missing values are "
+                "represented by absence on missing_means_zero=False columns.",
+                "Clean, clip, or remove non-finite covariate values before fitting or predicting.",
+                "non-finite",
+            )
+        )
+    out_dtype = np.float32 if dtype == "float32" else np.float64
+    as_f32 = dtype == "float32"
+    n_rows, n_cols = matrix.shape
+    fill_cols = np.flatnonzero(fill_mask)
+    if fill_cols.size > 0 and n_rows > 0:
+        native = native_module()
+        if native is not None:
+            indptr, indices, data = native.prepare_csr_dense_zeros(
+                matrix.indptr,
+                matrix.indices,
+                matrix.data,
+                np.ascontiguousarray(fill_cols, dtype=np.int64),
+                np.ascontiguousarray(drop_zero, dtype=np.bool_),
+                n_cols,
+                fill_value,
+                as_float32=as_f32,
+            )
+            return canonical_csr(indptr, indices, data, (n_rows, n_cols))
+        k = int(fill_cols.size)
+        dense_rank = np.full(n_cols, -1, dtype=np.int32)
+        dense_rank[fill_cols] = np.arange(k, dtype=np.int32)
+        sub = np.full((n_rows, k), fill_value, dtype=out_dtype)
+        row_nnz = np.diff(matrix.indptr)
+        rows = np.repeat(np.arange(n_rows, dtype=np.int64), row_nnz)
+        ranks = dense_rank[matrix.indices]
+        in_fill = ranks >= 0
+        if bool(np.any(in_fill)):
+            sub[rows[in_fill], ranks[in_fill]] = matrix.data[in_fill].astype(out_dtype, copy=False)
+        keep_sparse = (~in_fill) & ~((matrix.data == 0.0) & drop_zero[matrix.indices])
+        sparse_rows = rows[keep_sparse]
+        sparse_cols = matrix.indices[keep_sparse]
+        sparse_vals = matrix.data[keep_sparse].astype(out_dtype, copy=False)
+        dense_rows = np.repeat(np.arange(n_rows, dtype=np.int64), k)
+        dense_cols = np.tile(fill_cols.astype(np.int32, copy=False), n_rows)
+        all_rows = np.concatenate([sparse_rows, dense_rows])
+        all_cols = np.concatenate([sparse_cols.astype(np.int32, copy=False), dense_cols])
+        all_vals = np.concatenate([sparse_vals, sub.reshape(-1)])
+        order = np.lexsort((all_cols, all_rows))
+        all_rows = all_rows[order]
+        all_cols = all_cols[order]
+        all_vals = all_vals[order]
+        counts = np.bincount(all_rows, minlength=n_rows)
+        indptr = np.empty(n_rows + 1, dtype=np.int64)
+        indptr[0] = 0
+        np.cumsum(counts, out=indptr[1:])
+        return canonical_csr(indptr, all_cols, all_vals, (n_rows, n_cols))
+    if matrix.data.size and bool(np.any(matrix.data == 0.0)):
+        drop_mask = (matrix.data == 0.0) & drop_zero[matrix.indices]
+        if bool(np.any(drop_mask)):
+            keep = ~drop_mask
+            rows = np.repeat(np.arange(n_rows, dtype=np.int64), np.diff(matrix.indptr))
+            row_counts = np.bincount(rows[keep], minlength=n_rows)
+            indptr = np.empty(n_rows + 1, dtype=np.int64)
+            indptr[0] = 0
+            np.cumsum(row_counts, out=indptr[1:])
+            filtered = csr_cls(
+                (matrix.data[keep].astype(out_dtype, copy=False), matrix.indices[keep], indptr),
+                shape=matrix.shape,
+                copy=False,
+            )
+            filtered.has_sorted_indices = matrix.has_sorted_indices
+            return filtered
+    if matrix.data.dtype != out_dtype:
+        casted = csr_cls(
+            (matrix.data.astype(out_dtype, copy=False), matrix.indices, matrix.indptr),
+            shape=matrix.shape,
+            copy=False,
+        )
+        casted.has_sorted_indices = matrix.has_sorted_indices
+        casted.has_canonical_format = matrix.has_canonical_format
+        return casted
+    return matrix
+
+
+def _prepare_csr(features: Features) -> csr_matrix:
+    """Return a sparse CSR matrix suitable for ``xgb.DMatrix(..., missing=np.nan)``."""
+    fill_mask, drop_zero = _xgboost_fill_masks(features)
     return _prepare_csr_filled(
         features,
-        fill_mask=(~is_binary) & (~unknown),
-        drop_zero=is_binary & (~unknown),
+        fill_mask=fill_mask,
+        drop_zero=drop_zero,
         fill_value=0.0,
         estimator_label="XGBoost",
         limit_subject="non-binary missing_means_zero=True",
         limit_fix="Reduce the number of non-binary count covariates or filter rare covariates.",
         dtype="float32",
     )
+
+
+def _build_xgboost_matrices(
+    xgb: Any,
+    train_features: Features,
+    train_label: NDArray[np.float32],
+    val_features: Features | None,
+    val_label: NDArray[np.float32] | None,
+    *,
+    nthread: int,
+    train_weight: NDArray[np.float32] | None = None,
+    train_margin: NDArray[np.float32] | None = None,
+    val_weight: NDArray[np.float32] | None = None,
+    val_margin: NDArray[np.float32] | None = None,
+) -> tuple[Any, Any | None]:
+    """Build XGBoost train/val matrices, streaming via ``DataIter`` if dense fills exceed 50M."""
+    fill_mask, drop_zero = _xgboost_fill_masks(train_features)
+    fill_cols = np.flatnonzero(fill_mask)
+    if fill_cols.size > _MAX_DENSE_ZERO_COLUMNS:
+        raise DataError(
+            message(
+                f"Too many non-binary missing_means_zero=True covariate columns "
+                f"({fill_cols.size}).",
+                f"Materializing explicit zeros is capped at {_MAX_DENSE_ZERO_COLUMNS} columns.",
+                "Reduce the number of dense numeric covariates or use Concepts(value='count').",
+                {"columns": int(fill_cols.size)},
+            )
+        )
+    train_dense = int(train_features.n_rows) * int(fill_cols.size)
+    val_dense = int(val_features.n_rows) * int(fill_cols.size) if val_features is not None else 0
+    if train_dense <= _MAX_DENSE_ZERO_ELEMENTS and val_dense <= _MAX_DENSE_ZERO_ELEMENTS:
+        dtrain = xgb.QuantileDMatrix(
+            _prepare_csr(train_features),
+            label=train_label,
+            weight=train_weight,
+            base_margin=train_margin,
+            missing=np.nan,
+            nthread=nthread,
+        )
+        dval = (
+            xgb.DMatrix(
+                _prepare_csr(val_features),
+                label=val_label,
+                weight=val_weight,
+                base_margin=val_margin,
+                missing=np.nan,
+                nthread=nthread,
+            )
+            if val_features is not None
+            else None
+        )
+        return dtrain, dval
+
+    chunk_rows = max(1, min(65_536, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(fill_cols.size))))
+
+    class _ChunkedCsrIter(xgb.DataIter):  # type: ignore[misc]
+        def __init__(
+            self,
+            mat: csr_matrix,
+            lbl: NDArray[np.float32],
+            wt: NDArray[np.float32] | None,
+            mgn: NDArray[np.float32] | None,
+        ) -> None:
+            super().__init__()
+            self._mat = mat
+            self._lbl = lbl
+            self._wt = wt
+            self._mgn = mgn
+            self._pos = 0
+
+        def reset(self) -> None:
+            self._pos = 0
+
+        def next(self, input_data: Any) -> int:
+            if self._pos >= self._mat.shape[0]:
+                return 0
+            end = min(self._pos + chunk_rows, self._mat.shape[0])
+            chunk = _prepare_csr_slice(
+                self._mat[self._pos : end],
+                fill_mask=fill_mask,
+                drop_zero=drop_zero,
+                fill_value=0.0,
+                estimator_label="XGBoost",
+                dtype="float32",
+            )
+            kw: dict[str, Any] = {"data": chunk, "label": self._lbl[self._pos : end]}
+            if self._wt is not None:
+                kw["weight"] = self._wt[self._pos : end]
+            if self._mgn is not None:
+                kw["base_margin"] = self._mgn[self._pos : end]
+            input_data(**kw)
+            self._pos = end
+            return 1
+
+    dtrain = xgb.QuantileDMatrix(
+        _ChunkedCsrIter(train_features.to_csr(), train_label, train_weight, train_margin),
+        missing=np.nan,
+        nthread=nthread,
+    )
+    dval = None
+    if val_features is not None and val_label is not None:
+        dval = xgb.QuantileDMatrix(
+            _ChunkedCsrIter(val_features.to_csr(), val_label, val_weight, val_margin),
+            ref=dtrain,
+            missing=np.nan,
+            nthread=nthread,
+        )
+    return dtrain, dval
+
+
+def _xgboost_predict_rows(
+    booster: Any,
+    features: Features,
+    *,
+    n_trees: int,
+    output_margin: bool = False,
+) -> NDArray[np.float64]:
+    """Run ``inplace_predict``, chunking rows automatically when dense fills exceed 50M cells."""
+    fill_mask, drop_zero = _xgboost_fill_masks(features)
+    fill_cols = np.flatnonzero(fill_mask)
+    if fill_cols.size > _MAX_DENSE_ZERO_COLUMNS:
+        raise DataError(
+            message(
+                f"Too many non-binary missing_means_zero=True covariate columns "
+                f"({fill_cols.size}).",
+                f"Materializing explicit zeros is capped at {_MAX_DENSE_ZERO_COLUMNS} columns.",
+                "Reduce the number of dense numeric covariates or use Concepts(value='count').",
+                {"columns": int(fill_cols.size)},
+            )
+        )
+    predict_type = "margin" if output_margin else "value"
+    if int(features.n_rows) * int(fill_cols.size) <= _MAX_DENSE_ZERO_ELEMENTS:
+        prepared = _prepare_csr_cached(features)
+        return np.asarray(
+            booster.inplace_predict(
+                prepared,
+                iteration_range=(0, n_trees),
+                predict_type=predict_type,
+                missing=np.nan,
+            ),
+            dtype=np.float64,
+        )
+    chunk_rows = max(1, min(65_536, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(fill_cols.size))))
+    mat = features.to_csr()
+    out = np.empty(features.n_rows, dtype=np.float64)
+    for start in range(0, features.n_rows, chunk_rows):
+        end = min(start + chunk_rows, features.n_rows)
+        chunk = _prepare_csr_slice(
+            mat[start:end],
+            fill_mask=fill_mask,
+            drop_zero=drop_zero,
+            fill_value=0.0,
+            estimator_label="XGBoost",
+            dtype="float32",
+        )
+        out[start:end] = booster.inplace_predict(
+            chunk,
+            iteration_range=(0, n_trees),
+            predict_type=predict_type,
+            missing=np.nan,
+        )
+    return out
 
 
 def _validate_tree_predict(
@@ -569,10 +859,7 @@ class BoostingFitted(FittedEstimator):
         if self._constant_risk is not None:
             return np.full(features.n_rows, self._constant_risk, dtype=np.float64)
         assert self._booster is not None
-        prepared = _prepare_csr_cached(features)
-        predicted = self._booster.inplace_predict(
-            prepared, iteration_range=(0, self._n_trees), missing=np.nan
-        )
+        predicted = _xgboost_predict_rows(self._booster, features, n_trees=self._n_trees)
         return _check_predicted_risks(
             predicted,
             features.n_rows,
@@ -670,21 +957,13 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
     ):
         dtrain, dval = cached[0], cached[1]
     else:
-        dtrain = xgb.QuantileDMatrix(
-            _prepare_csr(training.features),
-            label=training.outcome.astype(np.float32),
-            missing=np.nan,
+        dtrain, dval = _build_xgboost_matrices(
+            xgb,
+            training.features,
+            training.outcome.astype(np.float32),
+            val.features if val is not None else None,
+            val.outcome.astype(np.float32) if val is not None else None,
             nthread=nthread,
-        )
-        dval = (
-            xgb.DMatrix(
-                _prepare_csr(val.features),
-                label=val.outcome.astype(np.float32),
-                missing=np.nan,
-                nthread=nthread,
-            )
-            if val is not None
-            else None
         )
         if cache is not None:
             while len(cache) >= max_entries:

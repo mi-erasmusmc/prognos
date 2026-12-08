@@ -89,6 +89,10 @@ class Dialect:
         """Return the character length of a SQL string expression."""
         return f"LENGTH({expression})"
 
+    def stddev_samp(self, expression: str) -> str:
+        """Return the sample standard deviation aggregate of a numeric expression."""
+        return f"STDDEV_SAMP({expression})"
+
     def select_limit(self, projection: str, rest: str, n: int) -> str:
         """Return a ``SELECT`` statement capped at at most ``n`` rows."""
         return f"SELECT {projection} {rest} LIMIT {int(n)}"
@@ -310,6 +314,9 @@ class SqlServerDialect(Dialect):
 
     def string_length(self, expression: str) -> str:
         return f"LEN({expression})"
+
+    def stddev_samp(self, expression: str) -> str:
+        return f"STDEV({expression})"
 
     def select_limit(self, projection: str, rest: str, n: int) -> str:
         return f"SELECT TOP ({int(n)}) {projection} {rest}"

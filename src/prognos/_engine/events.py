@@ -220,6 +220,24 @@ class EventArrays:
             event_columns=self.event_columns,
         )
 
+    def log_transform_values(self, apply_mask: NDArray[np.bool_]) -> EventArrays:
+        """Apply ``sign(x) * log1p(|x|)`` on columns where ``apply_mask`` is true."""
+        if self.nnz == 0 or not bool(np.any(apply_mask)):
+            return self
+        hit = apply_mask[self.indices]
+        if not bool(np.any(hit)):
+            return self
+        transformed = self.data.astype(np.float64, copy=True)
+        vals = transformed[hit]
+        transformed[hit] = np.sign(vals) * np.log1p(np.abs(vals))
+        return EventArrays(
+            indptr=self.indptr,
+            indices=self.indices,
+            data=transformed,
+            day_offsets=self.day_offsets,
+            event_columns=self.event_columns,
+        )
+
     def append_static_columns(self, n_added: int) -> EventArrays:
         """Append ``n_added`` non-event (static) columns to ``event_columns``."""
         if n_added <= 0:

@@ -61,6 +61,7 @@ from prognos._report.html import (
 )
 from prognos.preprocessing import (
     Impute,
+    LogTransform,
     Normalize,
     RemoveRareCovariates,
     RemoveRedundantCovariates,
@@ -136,6 +137,9 @@ def _recipes(model: Model) -> tuple[dict[int, list[tuple[Any, ...]]], dict[int, 
                 operations.setdefault(int(covariate), []).append(
                     ("robust", float(median), float(iqr), bool(mmz))
                 )
+        elif isinstance(spec, LogTransform):
+            for covariate in state["covariate_ids"]:
+                operations.setdefault(int(covariate), []).append(("log1p",))
         elif isinstance(spec, Impute):
             for covariate, value in zip(state["covariate_ids"], state["values"], strict=True):
                 operations.setdefault(int(covariate), []).append(("fill", float(value)))
@@ -151,6 +155,8 @@ def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
     for step in steps:
         if step[0] == "scale":
             parts.append(f"divide by {_plain_number(step[1])}")
+        elif step[0] == "log1p":
+            parts.append("sign(x) * log(1 + |x|)")
         elif step[0] == "fill":
             parts.append(f"when not recorded, use {_plain_number(step[1])}")
         else:
@@ -637,6 +643,8 @@ class _Report:
             LogisticRegression,
             ResNet,
             SklearnClassifier,
+            SurvivalLightGBM,
+            SurvivalXGBoost,
             Transformer,
             XGBoost,
         )
@@ -650,7 +658,7 @@ class _Report:
                 f"Covariates enter the model linearly after the preprocessing steps ({steps}). "
                 "Coefficients apply to the preprocessed covariates."
             )
-        if isinstance(estimator, (XGBoost, LightGBM)):
+        if isinstance(estimator, (XGBoost, LightGBM, SurvivalXGBoost, SurvivalLightGBM)):
             missing_note = (
                 " Missing values were imputed in preprocessing."
                 if any(isinstance(s, Impute) for s in self.model.preprocessing)

@@ -1,0 +1,573 @@
+"""Tests for SurvivalXGBoost and SurvivalLightGBM, subsampling, and survival tuning."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pytest
+from scipy.sparse import csr_matrix
+
+import prognos as pg
+from prognos._backends import survival_boosting as sb_mod
+from prognos._codec import from_json, to_json
+from prognos._data import PredictionData
+from prognos._db.covariates import reference_schema
+from prognos._errors import DataError, SpecError
+from prognos.extend import Features, TrainingData
+
+SITE = pg.DataSource(
+    name="synthetic",
+    cdm_source_name="Synthetic",
+    cdm_version="v5.4",
+    vocabulary_version=None,
+    source_release_date=None,
+    dialect="duckdb",
+)
+
+SURV_PROBLEM = pg.Problem(
+    target=pg.Cohort(1),
+    outcome=pg.Cohort(3),
+    time_at_risk=pg.TimeAtRisk(1, 365),
+    incomplete_follow_up="keep",
+)
+
+
+def _synthetic_survival_data(
+    *,
+    n: int = 500,
+    seed: int = 11,
+    max_follow_up: int = 365,
+    with_labs: bool = True,
+    non_ph: bool = False,
+) -> PredictionData:
+    """Generate synthetic right-censored survival data with sparse + lab covariates."""
+    rng = np.random.default_rng(seed)
+    x_bin = (rng.random(n) < 0.45).astype(np.float64)
+    x_cnt = rng.poisson(1.5, size=n).astype(np.float64)
+    x_lab = np.where(rng.random(n) < 0.7, rng.normal(0.0, 1.0, size=n), np.nan)
+    x_lab_eff = np.where(np.isnan(x_lab), 0.8, x_lab)
+
+    if non_ph:
+        # Non-proportional hazards: x_bin drives early risk (< 120d), x_lab drives late risk.
+        t_early = np.ceil(rng.exponential(scale=np.where(x_bin > 0, 120.0, 900.0))).astype(np.int64)
+        t_late = 120 + np.ceil(
+            rng.exponential(scale=400.0 * np.exp(-0.8 * x_lab_eff - 0.15 * x_cnt))
+        ).astype(np.int64)
+        event_time = np.minimum(t_early, t_late)
+    else:
+        eta = 1.1 * x_bin + 0.25 * np.log1p(x_cnt) + 0.7 * x_lab_eff
+        scale = 450.0 * np.exp(-eta / 1.4)
+        event_time = np.ceil(scale * rng.weibull(1.4, size=n)).astype(np.int64)
+
+    # Realistic administrative censoring: 60% observed to max_follow_up, 40% censored earlier.
+    censor_time = np.where(
+        rng.random(n) < 0.6,
+        max_follow_up,
+        rng.integers(30, max_follow_up + 1, size=n, dtype=np.int64),
+    )
+    days = np.minimum(event_time, censor_time).clip(1, max_follow_up)
+    outcome = event_time <= censor_time
+
+    rows: list[dict[str, Any]] = []
+    for i in range(n):
+        if x_bin[i] > 0:
+            rows.append({"row_id": i, "covariate_id": 101, "value": 1.0, "day_offset": None})
+        if x_cnt[i] > 0:
+            rows.append(
+                {"row_id": i, "covariate_id": 102, "value": float(x_cnt[i]), "day_offset": None}
+            )
+        if with_labs and not np.isnan(x_lab[i]):
+            rows.append(
+                {"row_id": i, "covariate_id": 103, "value": float(x_lab[i]), "day_offset": None}
+            )
+
+    cov_schema = pa.schema(
+        [
+            pa.field("row_id", pa.int32()),
+            pa.field("covariate_id", pa.int64()),
+            pa.field("value", pa.float32()),
+            pa.field("day_offset", pa.int32()),
+        ]
+    )
+    ref_rows = [
+        {
+            "covariate_id": 101,
+            "name": "risk condition",
+            "analysis": "Concepts",
+            "concept_id": 101,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -365,
+            "window_end": -1,
+            "is_binary": True,
+            "missing_means_zero": True,
+        },
+        {
+            "covariate_id": 102,
+            "name": "visit count",
+            "analysis": "Concepts(condition, value='count', -365..-1)",
+            "concept_id": 102,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -365,
+            "window_end": -1,
+            "is_binary": False,
+            "missing_means_zero": True,
+        },
+    ]
+    if with_labs:
+        ref_rows.append(
+            {
+                "covariate_id": 103,
+                "name": "biomarker",
+                "analysis": "MeasurementValues",
+                "concept_id": 103,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -365,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": False,
+            }
+        )
+    pop = pa.table(
+        {
+            "row_id": pa.array(range(n), pa.int32()),
+            "person_id": pa.array(range(n), pa.int64()),
+            "index_date": pa.array(np.zeros(n, dtype=np.int32)).cast(pa.date32()),
+            "outcome": pa.array(outcome, pa.bool_()),
+            "days_to_outcome": pa.array(
+                [
+                    int(d) if y else None
+                    for d, y in zip(days.tolist(), outcome.tolist(), strict=True)
+                ],
+                type=pa.int32(),
+            ),
+            "days_at_risk": pa.array(days, pa.int32()),
+            "follow_up_complete": pa.array(days >= max_follow_up, type=pa.bool_()),
+            "days_of_prior_observation": pa.array(np.full(n, 400, dtype=np.int32)),
+            "age": pa.array(np.full(n, 50, dtype=np.int16())),
+            "sex": pa.array(["female"] * n),
+            "race": pa.array(["unknown"] * n),
+            "ethnicity": pa.array(["unknown"] * n),
+        }
+    )
+    return PredictionData.from_arrow(
+        SURV_PROBLEM,
+        population=pop,
+        covariates=pa.Table.from_pylist(rows, schema=cov_schema),
+        covariate_reference=pa.Table.from_pylist(ref_rows, schema=reference_schema()),
+        source=SITE,
+    )
+
+
+def test_survival_boosting_specs_and_codec() -> None:
+    """SurvivalXGBoost and SurvivalLightGBM validate parameters and round-trip JSON."""
+    xgb_s = pg.SurvivalXGBoost(method="poisson", n_intervals=8, binning="uniform", n_trees=50)
+    lgb_s = pg.SurvivalLightGBM(
+        method="discrete",
+        n_intervals=6,
+        binning="quantile",
+        max_person_periods=None,
+        num_leaves=pg.Choice((15, 31)),
+    )
+    assert (
+        from_json(to_json(xgb_s, kind="estimator"), pg.SurvivalXGBoost, kind="estimator") == xgb_s
+    )
+    assert (
+        from_json(to_json(lgb_s, kind="estimator"), pg.SurvivalLightGBM, kind="estimator") == lgb_s
+    )
+    assert xgb_s.with_rounds(20).n_trees == 20
+    assert lgb_s.with_rounds(25).n_trees == 25
+    assert pg.SurvivalXGBoost.outcome_type == "survival"
+    assert pg.SurvivalLightGBM.outcome_type == "survival"
+
+    with pytest.raises(SpecError):
+        pg.SurvivalXGBoost(method="invalid")  # type: ignore[arg-type]
+    with pytest.raises(SpecError):
+        pg.SurvivalLightGBM(method="cox")  # type: ignore[arg-type]
+    with pytest.raises(SpecError):
+        pg.SurvivalXGBoost(n_intervals=0)
+    with pytest.raises(SpecError):
+        pg.SurvivalLightGBM(binning="log")  # type: ignore[arg-type]
+    with pytest.raises(SpecError):
+        pg.SurvivalXGBoost(max_person_periods=0)
+    with pytest.raises(SpecError):
+        pg.SurvivalLightGBM(max_person_periods=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("estimator", "method_label"),
+    [
+        (
+            pg.SurvivalXGBoost(
+                method="discrete", n_intervals=6, n_trees=35, max_depth=3, learning_rate=0.1
+            ),
+            "xgb_discrete",
+        ),
+        (
+            pg.SurvivalXGBoost(
+                method="poisson", n_intervals=6, n_trees=35, max_depth=3, learning_rate=0.1
+            ),
+            "xgb_poisson",
+        ),
+        (pg.SurvivalXGBoost(method="cox", n_trees=35, max_depth=3, learning_rate=0.1), "xgb_cox"),
+        (
+            pg.SurvivalLightGBM(
+                method="discrete", n_intervals=6, n_trees=35, num_leaves=15, learning_rate=0.1
+            ),
+            "lgb_discrete",
+        ),
+        (
+            pg.SurvivalLightGBM(
+                method="poisson", n_intervals=6, n_trees=35, num_leaves=15, learning_rate=0.1
+            ),
+            "lgb_poisson",
+        ),
+    ],
+)
+def test_survival_boosting_all_methods_monotonic_discriminative_and_save_load(
+    estimator: pg.extend.Estimator, method_label: str, tmp_path: Path
+) -> None:
+    """All 5 survival GBDT methods produce monotone [0, 1] risks, good C-index & exact save."""
+    data = _synthetic_survival_data(
+        n=600, seed=13, max_follow_up=365, non_ph=(method_label.endswith("discrete"))
+    )
+    res = pg.develop(
+        SURV_PROBLEM,
+        data,
+        estimator=estimator,
+        horizons=[90, 180, 365],
+        split=pg.Split(test_fraction=0.25, folds=2),
+        seed=7,
+    )
+    c_idx = res.evaluation["test"].metric("c_index").value
+    assert c_idx is not None and np.isfinite(c_idx) and c_idx > 0.65, (
+        f"{method_label} c_index={c_idx}"
+    )
+
+    # Check predictions across horizons and grid are in [0, 1] and non-decreasing in horizon.
+    preds = pg.predict(res.model, data, horizons=[30, 90, 180, 300, 365], label="train")
+    tbl = preds.to_arrow()
+    r_mat = np.column_stack([tbl.column(f"risk_{h}").to_numpy() for h in (30, 90, 180, 300, 365)])
+    assert np.all(np.isfinite(r_mat))
+    assert np.all((r_mat >= 0.0) & (r_mat <= 1.0))
+    assert np.all(np.diff(r_mat, axis=1) >= -1e-12)
+
+    # Synthetic time columns must NEVER appear in importance()!
+    imp = res.model.fitted_estimator.importance()
+    assert set(imp).issubset({101, 102, 103})
+
+    # Exact save/load round-trip
+    save_dir = tmp_path / method_label
+    res.model.save(save_dir)
+    loaded = pg.Model.load(save_dir)
+    preds_loaded = pg.predict(loaded, data, horizons=[30, 90, 180, 300, 365], label="train")
+    tbl_loaded = preds_loaded.to_arrow()
+    r_loaded = np.column_stack(
+        [tbl_loaded.column(f"risk_{h}").to_numpy() for h in (30, 90, 180, 300, 365)]
+    )
+    assert np.max(np.abs(r_mat - r_loaded)) == 0.0
+    assert loaded.fitted_estimator.importance() == pytest.approx(imp, rel=1e-12)
+
+    # Horizon beyond max_day raises DataError on predict AND ModelValidation
+    max_day = int(getattr(res.model.fitted_estimator, "max_day", 365))
+    with pytest.raises(DataError):
+        pg.predict(res.model, data, horizons=[max_day + 50], label="train")
+    with pytest.raises((DataError, SpecError)):
+        pg.ModelValidation(model=res.model, horizons=[max_day + 50])
+
+
+@pytest.mark.parametrize(
+    "estimator",
+    [
+        pg.SurvivalXGBoost(
+            method="discrete", n_intervals=4, n_trees=5, max_depth=2, learning_rate=0.1
+        ),
+        pg.SurvivalXGBoost(
+            method="poisson", n_intervals=4, n_trees=5, max_depth=2, learning_rate=0.1
+        ),
+        pg.SurvivalXGBoost(method="cox", n_trees=5, max_depth=2, learning_rate=0.1),
+        pg.SurvivalLightGBM(
+            method="discrete", n_intervals=4, n_trees=5, num_leaves=7, learning_rate=0.1
+        ),
+        pg.SurvivalLightGBM(
+            method="poisson", n_intervals=4, n_trees=5, num_leaves=7, learning_rate=0.1
+        ),
+    ],
+)
+def test_zero_covariate_survival_boosting_fallback_saves_and_loads(
+    estimator: pg.extend.Estimator, tmp_path: Path
+) -> None:
+    """Zero-covariate survival boosting falls back to constant hazards and round-trips cleanly."""
+    n = 60
+    rng = np.random.default_rng(5)
+    days = rng.integers(10, 200, size=n, dtype=np.int64)
+    outcome = rng.random(n) < 0.3
+    empty_ref = pa.Table.from_pylist([], schema=reference_schema())
+    empty_feats = Features.from_csr(
+        csr_matrix((n, 0), dtype=np.float32), empty_ref, row_ids=np.arange(n, dtype=np.int64)
+    )
+    td = TrainingData(
+        features=empty_feats,
+        outcome=outcome,
+        days_at_risk=days,
+        validation=None,
+        seed=1,
+        threads=1,
+    )
+    fitted = estimator.fit(td)
+    r1 = fitted.predict_risk(empty_feats, horizons=[30, 100])
+    assert r1.shape == (n, 2)
+    assert np.all((r1 >= 0.0) & (r1 <= 1.0))
+    assert np.all(r1[:, 1] >= r1[:, 0] - 1e-12)
+
+    save_dir = tmp_path / f"{type(estimator).__name__}_{getattr(estimator, 'method', 'x')}"
+    save_dir.mkdir()
+    fitted.save(save_dir)
+    loaded = estimator.load_fitted(save_dir)
+    r2 = loaded.predict_risk(empty_feats, horizons=[30, 100])
+    assert np.array_equal(r1, r2)
+
+
+def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
+    """Non-event subsampling keeps unbiased event risks (no base_score double-counting)."""
+    rng = np.random.default_rng(99)
+    n = 2500
+    # Pure constant-hazard exponential survival (rate = 0.002/day) over 100 days.
+    # True 100-day cumulative risk = 1 - exp(-0.2) ~= 0.18127.
+    true_rate = 0.002
+    event_time = np.ceil(rng.exponential(1.0 / true_rate, size=n)).astype(np.int64)
+    days = np.minimum(event_time, 100)
+    outcome = event_time <= 100
+    emp_risk_100 = float(np.mean(outcome))
+
+    # One uninformative noise feature so trees fit without constant-hazard shortcut.
+    x = rng.normal(size=(n, 1)).astype(np.float32)
+    ref = pa.Table.from_pylist(
+        [
+            {
+                "covariate_id": 1,
+                "name": "noise",
+                "analysis": "MeasurementValues",
+                "concept_id": 1,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": False,
+            }
+        ],
+        schema=reference_schema(),
+    )
+    feats = Features.from_csr(csr_matrix(x), ref, row_ids=np.arange(n, dtype=np.int64))
+    td = TrainingData(
+        features=feats, outcome=outcome, days_at_risk=days, validation=None, seed=3, threads=2
+    )
+
+    # Full expansion has ~2500 * 10 = ~22,500 person-period rows.
+    # Cap at 3,000 -> q ~= 0.11 (almost 10x subsampling!).
+    for est in (
+        pg.SurvivalXGBoost(
+            method="discrete",
+            n_intervals=10,
+            max_person_periods=3_000,
+            n_trees=15,
+            max_depth=2,
+            learning_rate=0.05,
+        ),
+        pg.SurvivalXGBoost(
+            method="poisson",
+            n_intervals=10,
+            max_person_periods=3_000,
+            n_trees=15,
+            max_depth=2,
+            learning_rate=0.05,
+        ),
+        pg.SurvivalLightGBM(
+            method="discrete",
+            n_intervals=10,
+            max_person_periods=3_000,
+            n_trees=15,
+            num_leaves=4,
+            learning_rate=0.05,
+        ),
+        pg.SurvivalLightGBM(
+            method="poisson",
+            n_intervals=10,
+            max_person_periods=3_000,
+            n_trees=15,
+            num_leaves=4,
+            learning_rate=0.05,
+        ),
+    ):
+        fitted = est.fit(td)
+        mean_pred = float(np.mean(fitted.predict_risk(feats, horizons=[100])[:, 0]))
+        assert abs(mean_pred - emp_risk_100) < 0.025, (
+            f"{est} subsampled mean risk {mean_pred:.4f} far from empirical {emp_risk_100:.4f}"
+        )
+
+
+def test_survival_lightgbm_hybrid_sequence_matches_monolithic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forced hybrid Sequence + add_features_from matches monolithic SurvivalLightGBM."""
+    data = _synthetic_survival_data(n=240, seed=21, max_follow_up=365, with_labs=True)
+    spec = pg.SurvivalLightGBM(
+        method="discrete", n_intervals=5, n_trees=20, num_leaves=15, learning_rate=0.1
+    )
+    sp = pg.Split(test_fraction=0.25, folds=2)
+    res_mono = pg.develop(SURV_PROBLEM, data, estimator=spec, horizons=[180, 365], split=sp, seed=4)
+    p_mono = (
+        pg.predict(res_mono.model, data, horizons=[180, 365], label="train")
+        .to_arrow()
+        .column("risk_365")
+        .to_numpy()
+    )
+
+    monkeypatch.setattr(sb_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
+    res_hyb = pg.develop(SURV_PROBLEM, data, estimator=spec, horizons=[180, 365], split=sp, seed=4)
+    p_hyb = (
+        pg.predict(res_hyb.model, data, horizons=[180, 365], label="train")
+        .to_arrow()
+        .column("risk_365")
+        .to_numpy()
+    )
+    save_dir = tmp_path / "slgb_hybrid"
+    res_hyb.model.save(save_dir)
+    loaded = pg.Model.load(save_dir)
+    p_loaded = (
+        pg.predict(loaded, data, horizons=[180, 365], label="train")
+        .to_arrow()
+        .column("risk_365")
+        .to_numpy()
+    )
+    monkeypatch.undo()
+
+    assert np.max(np.abs(p_mono - p_hyb)) < 1e-12
+    assert np.max(np.abs(p_hyb - p_loaded)) == 0.0
+    assert res_mono.model.fitted_estimator.importance() == pytest.approx(
+        loaded.fitted_estimator.importance(), rel=1e-12
+    )
+
+
+def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path) -> None:
+    """Eunomia survival GBDT: develop, validate, recalibrate, integrated_brier, Study & report."""
+    cdm = pg.eunomia()
+    cov = pg.Covariates(
+        analyses=[
+            pg.covariates.Demographics(),
+            pg.covariates.Concepts("condition", window=pg.covariates.Window(-365, -1)),
+        ]
+    )
+    data = pg.extract(SURV_PROBLEM, cdm, covariates=cov)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+
+    # 1. Tuning with metric='integrated_brier' + HTML report
+    res_xgb = pg.develop(
+        SURV_PROBLEM,
+        data,
+        estimator=pg.SurvivalXGBoost(
+            method="discrete",
+            n_intervals=5,
+            n_trees=20,
+            max_depth=pg.Choice((2, 4)),
+            learning_rate=0.1,
+        ),
+        tuning=pg.Tuning(metric="integrated_brier"),
+        split=sp,
+        seed=1,
+    )
+    assert res_xgb.model.tuning is not None
+    assert res_xgb.model.tuning.num_rows == 2
+    ib = res_xgb.evaluation["test"].metric("integrated_brier").value
+    assert ib is not None and np.isfinite(ib)
+    report_path = res_xgb.report(tmp_path / "sxgb_report.html")
+    html = report_path.read_text(encoding="utf-8")
+    assert "gradient-boosted decision trees" in html
+    assert "integrated Brier score" in html
+
+    # 2. Validate & recalibrate (intercept & slope) on non-Cox SurvivalXGBoost
+    val_res = pg.validate(res_xgb.model, data, seed=1)
+    vc = val_res.evaluation.metric("c_index").value
+    assert vc is not None and np.isfinite(vc)
+    recal_int = pg.recalibrate(val_res, method="intercept")
+    recal_slp = pg.recalibrate(val_res, method="slope")
+    assert recal_int.model.outcome_type == "survival"
+    assert recal_slp.model.outcome_type == "survival"
+
+    # 3. PreparedSplit parity with SurvivalLightGBM + Choice search (including streamed OOF path)
+    import prognos._prepared as prepared_mod
+
+    partition = pg.split(data, sp, seed=1)
+    with pg.prepare(
+        data, partition, preprocessing=pg.SurvivalLightGBM().default_preprocessing(), seed=1
+    ) as prep:
+        slgb_search = pg.SurvivalLightGBM(
+            method="discrete",
+            n_intervals=5,
+            n_trees=20,
+            num_leaves=pg.Choice((7, 15)),
+            learning_rate=0.1,
+        )
+        m_prep = pg.fit(
+            slgb_search,
+            prep,
+            tuning=pg.Tuning(metric="integrated_brier"),
+            seed=1,
+        )
+        assert m_prep.outcome_type == "survival"
+        assert m_prep.tuning is not None and m_prep.tuning.num_rows == 2
+
+        orig_cap = prepared_mod._PREPARED_OOF_STREAM_CELLS
+        prepared_mod._PREPARED_OOF_STREAM_CELLS = 100
+        try:
+            m_prep_stream = pg.fit(
+                slgb_search,
+                prep,
+                tuning=pg.Tuning(metric="integrated_brier"),
+                seed=1,
+            )
+        finally:
+            prepared_mod._PREPARED_OOF_STREAM_CELLS = orig_cap
+        assert m_prep_stream.tuning is not None
+        assert m_prep.tuning.to_pylist() == m_prep_stream.tuning.to_pylist()
+
+    # 4. Multi-model Study comparing CoxRegression + SurvivalXGBoost + SurvivalLightGBM
+    study = pg.Study(
+        name="survival_comparison",
+        analyses=[
+            pg.Analysis(
+                name="cox",
+                problem=SURV_PROBLEM,
+                covariates=cov,
+                estimator=pg.CoxRegression(variance=0.1),
+                split=sp,
+            ),
+            pg.Analysis(
+                name="sxgb",
+                problem=SURV_PROBLEM,
+                covariates=cov,
+                estimator=pg.SurvivalXGBoost(
+                    method="discrete", n_intervals=5, n_trees=15, max_depth=3, learning_rate=0.1
+                ),
+                split=sp,
+            ),
+            pg.Analysis(
+                name="slgb",
+                problem=SURV_PROBLEM,
+                covariates=cov,
+                estimator=pg.SurvivalLightGBM(
+                    method="poisson", n_intervals=5, n_trees=15, num_leaves=15, learning_rate=0.1
+                ),
+                split=sp,
+            ),
+        ],
+    )
+    study_res = pg.run(study, cdm)
+    assert len(study_res.developments) == 3
+    assert study_res.failures.num_rows == 0

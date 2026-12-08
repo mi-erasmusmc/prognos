@@ -72,6 +72,8 @@ from prognos.models import (
     LogisticRegression,
     ResNet,
     SklearnClassifier,
+    SurvivalLightGBM,
+    SurvivalXGBoost,
     Transformer,
     XGBoost,
 )
@@ -118,6 +120,8 @@ __all__ = [
     "Split",
     "Study",
     "StudyResult",
+    "SurvivalLightGBM",
+    "SurvivalXGBoost",
     "TimeAtRisk",
     "Transformer",
     "Tuning",

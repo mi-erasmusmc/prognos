@@ -2542,7 +2542,7 @@ def _tables_needed(covariates: Covariates) -> set[str]:
         elif isinstance(analysis, ConceptCounts):
             tables.add(COUNT_SOURCES[analysis.domain][0])
         elif isinstance(analysis, MeasurementValues):
-            tables |= {"measurement", "concept"}
+            tables |= {analysis.domain, "concept"}
         elif isinstance(analysis, RiskScore):
             tables |= {"condition_era", "concept", "concept_ancestor"}
             if analysis.score == "dcsi":

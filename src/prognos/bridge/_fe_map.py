@@ -1192,13 +1192,24 @@ def prognos_to_fe_settings(covariates: Covariates) -> ExportedFeSpec:
                     type(analysis).__name__,
                 )
             )
-        if isinstance(analysis, MeasurementValues) and analysis.aggregate != "last":
+        if isinstance(analysis, Concepts) and analysis.value != "presence":
             raise DataError(
                 message(
-                    f"MeasurementValues(aggregate={analysis.aggregate!r}) is not supported by "
-                    "R FeatureExtraction.",
-                    "R FeatureExtraction always takes the last measurement in the window.",
-                    "Use aggregate='last' to export to R.",
+                    f"Concepts(value={analysis.value!r}) is not supported by R FeatureExtraction.",
+                    "R FeatureExtraction extracts binary presence indicators for concept analyses.",
+                    "Use value='presence' to export to R.",
+                    analysis,
+                )
+            )
+        if isinstance(analysis, MeasurementValues) and (
+            analysis.aggregate != "last" or analysis.domain != "measurement"
+        ):
+            raise DataError(
+                message(
+                    f"MeasurementValues(domain={analysis.domain!r}, "
+                    f"aggregate={analysis.aggregate!r}) is not supported by R FeatureExtraction.",
+                    "R FeatureExtraction only exports the last value from the measurement table.",
+                    "Use domain='measurement' and aggregate='last' to export to R.",
                     analysis,
                 )
             )

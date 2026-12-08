@@ -24,13 +24,16 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FittedImputation",
+    "FittedLogTransform",
     "FittedRemoval",
     "FittedScaling",
     "fit_impute",
+    "fit_log_transform",
     "fit_normalize_max",
     "fit_remove_rare",
     "fit_remove_redundant",
     "load_imputation",
+    "load_log_transform",
     "load_removal",
     "load_scaling",
 ]
@@ -291,6 +294,105 @@ class FittedScaling(FittedStep):
             "covariate_ids": [int(i) for i in self._ids],
             "factors": [float(f) for f in self._factors],
         }
+
+
+class FittedLogTransform(FittedStep):
+    """A fitted step that applies ``sign(x) * log1p(|x|)`` to listed covariates.
+
+    Zeros stay zero, absent entries stay absent, and the sparsity pattern is preserved.
+    """
+
+    __slots__ = ("_ids",)
+
+    def __init__(self, covariate_ids: Sequence[int]) -> None:
+        ids = np.unique(np.asarray(covariate_ids, dtype=np.int64))
+        ids.flags.writeable = False
+        self._ids = ids
+
+    def transform(self, features: Features) -> Features:
+        """Return features with each listed covariate transformed by ``sign(x) * log1p(|x|)``."""
+        ids = _covariate_ids(features)
+        if not self._ids.size or not ids.size:
+            return features
+        where = np.minimum(np.searchsorted(self._ids, ids), self._ids.size - 1)
+        apply_mask = self._ids[where] == ids
+        if not bool(np.any(apply_mask)):
+            return features
+        matrix = features.to_csr()
+        events = getattr(features, "_events", None)
+        if matrix.nnz == 0:
+            if events is None:
+                return features
+            matrix.has_canonical_format = True
+            return Features._from_canonical_csr(
+                matrix,
+                features.reference,
+                row_ids=features.row_ids,
+                events=events.log_transform_values(apply_mask),
+            )
+        native = native_module()
+        if native is not None:
+            data = native.log_transform_csr(matrix.indices, matrix.data, apply_mask)
+        else:
+            hit = apply_mask[matrix.indices]
+            if not bool(np.any(hit)):
+                if events is None:
+                    return features
+                matrix.has_canonical_format = True
+                return Features._from_canonical_csr(
+                    matrix,
+                    features.reference,
+                    row_ids=features.row_ids,
+                    events=events.log_transform_values(apply_mask),
+                )
+            if matrix.data.dtype == np.float32:
+                data = matrix.data.astype(np.float32, copy=True)
+                vals = data[hit].astype(np.float64)
+                data[hit] = (np.sign(vals) * np.log1p(np.abs(vals))).astype(np.float32)
+            else:
+                data = matrix.data.astype(np.float64, copy=True)
+                vals = data[hit]
+                data[hit] = np.sign(vals) * np.log1p(np.abs(vals))
+        transformed = canonical_csr(matrix.indptr, matrix.indices, data, matrix.shape)
+        return Features._from_canonical_csr(
+            transformed,
+            features.reference,
+            row_ids=features.row_ids,
+            events=None if events is None else events.log_transform_values(apply_mask),
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return ``{"covariate_ids": [...]}``."""
+        return {"covariate_ids": [int(i) for i in self._ids]}
+
+
+def fit_log_transform(features: Features, columns: str = "counts") -> FittedLogTransform:
+    """Select non-binary covariates to log1p-transform from training metadata."""
+    ids = _covariate_ids(features)
+    n_cols = ids.size
+    if n_cols == 0:
+        return FittedLogTransform(())
+    reference = features.reference
+    if "is_binary" in reference.column_names:
+        is_binary = np.array(
+            [bool(flag) for flag in reference.column("is_binary").to_pylist()],
+            dtype=np.bool_,
+        )
+    else:
+        matrix = features.to_csr()
+        is_binary = np.ones(n_cols, dtype=np.bool_)
+        if matrix.nnz:
+            non_one = matrix.data != 1.0
+            if bool(np.any(non_one)):
+                is_binary[matrix.indices[non_one]] = False
+    unknown = _absence_is_unknown(features)
+    selected = (~is_binary) & (~unknown) if columns == "counts" else ~is_binary
+    return FittedLogTransform(ids[selected].tolist())
+
+
+def load_log_transform(state: Mapping[str, Any]) -> FittedLogTransform:
+    """Rebuild a `FittedLogTransform` from its state."""
+    return FittedLogTransform(_int_list(state, "covariate_ids"))
 
 
 def fit_remove_rare(

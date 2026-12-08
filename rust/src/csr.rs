@@ -6717,6 +6717,190 @@ impl ConceptExpander {
             .collect();
         Ok((py_pairs, py_uniqs))
     }
+
+    /// Expand and additively roll up per-concept counts across ancestor groups in parallel.
+    #[allow(clippy::type_complexity)]
+    fn expand_count_bucket<'py>(
+        &self,
+        py: Python<'py>,
+        rows: &Bound<'_, PyAny>,
+        concepts: &Bound<'_, PyAny>,
+        counts: Vec<PyReadonlyArray1<'_, f32>>,
+    ) -> PyResult<(
+        Vec<(
+            Bound<'py, PyArray1<i32>>,
+            Bound<'py, PyArray1<i64>>,
+            Bound<'py, PyArray1<f32>>,
+        )>,
+        Vec<Bound<'py, PyArray1<i64>>>,
+    )> {
+        let row_h = IntArray::extract(rows, "rows")?;
+        let conc_h = IntArray::extract(concepts, "concepts")?;
+        let row_v = row_h.view();
+        let conc_v = conc_h.view();
+        let n = row_v.len();
+        if conc_v.len() != n {
+            return Err(PyValueError::new_err(
+                "rows and concepts must have the same length",
+            ));
+        }
+        let n_windows = counts.len();
+        let count_slices: Vec<std::borrow::Cow<'_, [f32]>> = counts.iter().map(cow_slice).collect();
+        for s in &count_slices {
+            if s.len() != n {
+                return Err(PyValueError::new_err(
+                    "every count array must match rows length",
+                ));
+            }
+        }
+        if n_windows == 0 || n == 0 {
+            let triples = (0..n_windows)
+                .map(|_| {
+                    (
+                        PyArray1::from_vec(py, Vec::<i32>::new()),
+                        PyArray1::from_vec(py, Vec::<i64>::new()),
+                        PyArray1::from_vec(py, Vec::<f32>::new()),
+                    )
+                })
+                .collect();
+            let uniqs = (0..n_windows)
+                .map(|_| PyArray1::from_vec(py, Vec::<i64>::new()))
+                .collect();
+            return Ok((triples, uniqs));
+        }
+        let index = &self.index;
+        let (win_triples, win_uniqs) = py.detach(|| {
+            let raw_slices: Vec<&[f32]> = count_slices.iter().map(|c| c.as_ref()).collect();
+            let n_parts = if n < 4096 {
+                1usize
+            } else {
+                rayon::current_num_threads().clamp(1, 32)
+            };
+            let mut part_indices: Vec<Vec<usize>> = (0..n_parts).map(|_| Vec::new()).collect();
+            if n_parts == 1 {
+                part_indices[0].extend(0..n);
+            } else {
+                for idx in 0..n {
+                    let r = row_v.get_i64(idx) as u32;
+                    let p = ((r >> 8) as usize) % n_parts;
+                    part_indices[p].push(idx);
+                }
+            }
+            let part_results: Vec<Vec<(Vec<i32>, Vec<i64>, Vec<f32>)>> = part_indices
+                .into_par_iter()
+                .map(|mut idxs| {
+                    idxs.sort_unstable_by_key(|&idx| row_v.get_i64(idx));
+                    let mut out: Vec<(Vec<i32>, Vec<i64>, Vec<f32>)> = (0..n_windows)
+                        .map(|_| (Vec::new(), Vec::new(), Vec::new()))
+                        .collect();
+                    let mut pos_map: FxHashMap<i64, usize> = FxHashMap::default();
+                    let mut keys: Vec<i64> = Vec::new();
+                    let mut acc: Vec<f32> = Vec::new();
+
+                    let mut i = 0usize;
+                    while i < idxs.len() {
+                        let row_id_i64 = row_v.get_i64(idxs[i]);
+                        let row_id = row_id_i64 as i32;
+                        pos_map.clear();
+                        keys.clear();
+                        acc.clear();
+
+                        while i < idxs.len() && row_v.get_i64(idxs[i]) == row_id_i64 {
+                            let idx = idxs[i];
+                            let cid = conc_v.get_i64(idx);
+                            let mut add_target = |target_cid: i64| {
+                                let slot = match pos_map.get(&target_cid) {
+                                    Some(&s) => s,
+                                    None => {
+                                        let s = keys.len();
+                                        pos_map.insert(target_cid, s);
+                                        keys.push(target_cid);
+                                        acc.resize((s + 1) * n_windows, 0.0f32);
+                                        s
+                                    }
+                                };
+                                let base = slot * n_windows;
+                                for w in 0..n_windows {
+                                    acc[base + w] += raw_slices[w][idx];
+                                }
+                            };
+                            if let Some(&d) = index.cid_to_dense.get(&cid) {
+                                let du = d as usize;
+                                if !index.is_excl[du] {
+                                    add_target(cid);
+                                }
+                                let (e0, e1) = index.anc_range[du];
+                                for &anc_d in &index.anc_dense[e0 as usize..e1 as usize] {
+                                    if anc_d == d {
+                                        continue;
+                                    }
+                                    let anc_cid = index.dense_to_orig[anc_d as usize];
+                                    add_target(anc_cid);
+                                }
+                            } else if index.extra_excl.is_empty()
+                                || !index.extra_excl.contains(&cid)
+                            {
+                                add_target(cid);
+                            }
+                            i += 1;
+                        }
+
+                        for (slot, &key) in keys.iter().enumerate() {
+                            let base = slot * n_windows;
+                            for w in 0..n_windows {
+                                let v = acc[base + w];
+                                if v > 0.0 {
+                                    out[w].0.push(row_id);
+                                    out[w].1.push(key);
+                                    out[w].2.push(v);
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+                .collect();
+
+            let mut win_triples: Vec<(Vec<i32>, Vec<i64>, Vec<f32>)> =
+                Vec::with_capacity(n_windows);
+            let mut win_uniqs: Vec<Vec<i64>> = Vec::with_capacity(n_windows);
+            for w in 0..n_windows {
+                let total_len: usize = part_results.iter().map(|p| p[w].0.len()).sum();
+                let mut rows_w = Vec::with_capacity(total_len);
+                let mut keys_w = Vec::with_capacity(total_len);
+                let mut vals_w = Vec::with_capacity(total_len);
+                let mut uniq_set: FxHashSet<i64> = FxHashSet::default();
+                for p in &part_results {
+                    rows_w.extend_from_slice(&p[w].0);
+                    keys_w.extend_from_slice(&p[w].1);
+                    vals_w.extend_from_slice(&p[w].2);
+                    for &k in &p[w].1 {
+                        uniq_set.insert(k);
+                    }
+                }
+                let mut uniq_w: Vec<i64> = uniq_set.into_iter().collect();
+                uniq_w.sort_unstable();
+                win_triples.push((rows_w, keys_w, vals_w));
+                win_uniqs.push(uniq_w);
+            }
+            (win_triples, win_uniqs)
+        });
+        let py_triples = win_triples
+            .into_iter()
+            .map(|(r, k, v)| {
+                (
+                    PyArray1::from_vec(py, r),
+                    PyArray1::from_vec(py, k),
+                    PyArray1::from_vec(py, v),
+                )
+            })
+            .collect();
+        let py_uniqs = win_uniqs
+            .into_iter()
+            .map(|u| PyArray1::from_vec(py, u))
+            .collect();
+        Ok((py_triples, py_uniqs))
+    }
 }
 
 /// Expand and deduplicate one row-partitioned concept bucket across all windows in parallel.

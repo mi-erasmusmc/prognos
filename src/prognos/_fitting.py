@@ -810,7 +810,11 @@ def cross_validate(
     can_defer_horizons = horizons is not None and (
         scorer is survival_log_likelihood or bool(getattr(scorer, "_last_horizon_only", False))
     )
-    is_tree = any(type(option.estimator).__name__ in ("XGBoost", "LightGBM") for option in options)
+    is_tree = any(
+        type(option.estimator).__name__
+        in ("XGBoost", "LightGBM", "SurvivalXGBoost", "SurvivalLightGBM")
+        for option in options
+    )
     run_parallel = (
         threads > 1
         and len(folds) > 1

@@ -93,9 +93,9 @@ class Tuning:
             otherwise.
         candidates: Number of points per range for ``"grid"``, or number of draws for
             ``"random"``.
-        metric: The metric to optimize on the held-out folds. ``"brier"`` and
-            ``"log_loss"`` are minimized; the others are maximized. ``"auto"`` uses the
-            log-likelihood, which works for binary and survival models.
+        metric: The metric to optimize on the held-out folds. ``"brier"``, ``"log_loss"``,
+            and ``"integrated_brier"`` are minimized; the others are maximized. ``"auto"``
+            uses the log-likelihood, which works for binary and survival models.
 
     The performance found during tuning is optimistic, because the same folds chose
     the hyperparameters. The test set gives the honest estimate.
@@ -103,9 +103,16 @@ class Tuning:
 
     strategy: Literal["auto", "grid", "random"] = "auto"
     candidates: int = 10
-    metric: Literal["auto", "auroc", "auprc", "brier", "log_loss", "c_index", "c_index_uno"] = (
-        "auto"
-    )
+    metric: Literal[
+        "auto",
+        "auroc",
+        "auprc",
+        "brier",
+        "log_loss",
+        "c_index",
+        "c_index_uno",
+        "integrated_brier",
+    ] = "auto"
 
     def __post_init__(self) -> None:
         _check_choice("Tuning", "strategy", self.strategy, ("auto", "grid", "random"))
@@ -114,7 +121,16 @@ class Tuning:
             "Tuning",
             "metric",
             self.metric,
-            ("auto", "auroc", "auprc", "brier", "log_loss", "c_index", "c_index_uno"),
+            (
+                "auto",
+                "auroc",
+                "auprc",
+                "brier",
+                "log_loss",
+                "c_index",
+                "c_index_uno",
+                "integrated_brier",
+            ),
         )
 
 

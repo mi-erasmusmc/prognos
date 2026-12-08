@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Impute",
+    "LogTransform",
     "Normalize",
     "PreprocessingStep",
     "RemoveRareCovariates",
@@ -274,3 +275,47 @@ class Impute(PreprocessingStep):
         from prognos._backends.steps import load_imputation
 
         return load_imputation(state)
+
+
+@dataclass(frozen=True, slots=True)
+class LogTransform(PreprocessingStep):
+    """Apply ``sign(x) * log1p(|x|)`` to non-binary covariates while preserving sparsity.
+
+    Maps ``0`` to ``0`` so absent entries stay absent and CSR sparsity is preserved.
+    Unstored entries on ``missing_means_zero=False`` columns (such as numeric
+    measurements) stay unstored. Recommended before ``Normalize(method="max")`` for
+    linear and Cox models fitted on heavy-tailed MEDS-Tab per-concept counts.
+
+    Args:
+        columns: Which non-binary covariates to transform:
+
+            - ``"counts"`` (default): non-binary covariates whose absence means zero
+              (per-concept counts, domain counts, comorbidity scores, continuous age).
+            - ``"non_binary"``: every non-binary covariate, including numeric
+              measurement and observation summaries.
+    """
+
+    columns: Literal["counts", "non_binary"] = "counts"
+
+    def __post_init__(self) -> None:
+        if self.columns not in ("counts", "non_binary"):
+            raise SpecError(
+                message(
+                    "LogTransform columns must be 'counts' or 'non_binary'.",
+                    "It selects which non-binary covariates are log1p-transformed.",
+                    "Pass 'counts' or 'non_binary'.",
+                    self.columns,
+                )
+            )
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Select the training covariates to log1p-transform. See the base class."""
+        from prognos._backends.steps import fit_log_transform
+
+        return fit_log_transform(training.features, self.columns)
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_log_transform
+
+        return load_log_transform(state)

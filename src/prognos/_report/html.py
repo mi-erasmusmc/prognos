@@ -736,6 +736,7 @@ _TUNING_SCORE = {
     "auprc": "the average precision (AUPRC) of the pooled out-of-fold predicted risks",
     "c_index": "the mean Harrell's C-index across the cross-validation folds",
     "c_index_uno": "the mean Uno's C-index across the cross-validation folds",
+    "integrated_brier": "minus the mean integrated Brier score across the cross-validation folds",
 }
 
 

@@ -39,6 +39,8 @@ __all__ = [
     "ResNet",
     "SklearnClassifier",
     "SklearnLike",
+    "SurvivalLightGBM",
+    "SurvivalXGBoost",
     "Transformer",
     "XGBoost",
 ]
@@ -373,13 +375,13 @@ class XGBoost(Estimator):
         return _replace(self, n_trees=max(1, min(int(rounds), bound)))
 
 
-def _check_lightgbm_max_depth(value: object) -> object:
+def _check_lightgbm_max_depth(value: object, *, owner: str = "LightGBM") -> object:
     def _one(item: object) -> int | None:
         if item is None:
             return None
         if not _is_int(item):
             _fail(
-                "LightGBM",
+                owner,
                 "max_depth",
                 "must be None (unlimited) or a whole number at least 1",
                 "Other values are not defined for LightGBM tree depth.",
@@ -389,7 +391,7 @@ def _check_lightgbm_max_depth(value: object) -> object:
         assert isinstance(item, int)
         if item < 1:
             _fail(
-                "LightGBM",
+                owner,
                 "max_depth",
                 "must be None (unlimited) or a whole number at least 1",
                 "Other values are not defined for LightGBM tree depth.",
@@ -403,7 +405,7 @@ def _check_lightgbm_max_depth(value: object) -> object:
     if isinstance(value, Choice):
         return Choice(tuple(_one(v) for v in value.values))
     _fail(
-        "LightGBM",
+        owner,
         "max_depth",
         "takes whole numbers or None, so it can only be searched with Choice",
         "Only Choice is defined for max_depth.",
@@ -483,6 +485,226 @@ class LightGBM(Estimator):
         return load_lightgbm(directory)
 
     def with_rounds(self, rounds: int) -> LightGBM:
+        """Return a copy capped at ``rounds`` trees for early-stopping refit."""
+        bound = int(self.n_trees) if isinstance(self.n_trees, int) else rounds
+        return _replace(self, n_trees=max(1, min(int(rounds), bound)))
+
+
+def _check_max_person_periods(owner: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if not _is_int(value) or not isinstance(value, int) or value < 1:
+        _fail(
+            owner,
+            "max_person_periods",
+            "must be None or a whole number at least 1",
+            "max_person_periods caps the expanded person-period rows before exact subsampling.",
+            "Pass None (exact full expansion) or a positive integer such as 5_000_000.",
+            value,
+        )
+    assert isinstance(value, int)
+    return int(value)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SurvivalXGBoost(Estimator):
+    """Survival gradient-boosted trees, fitted by XGBoost. Needs ``prognos[xgboost]``.
+
+    Models time-to-event outcomes and predicts cumulative risk at any horizon within the
+    fitted follow-up window ``[1, max_day]``. Default preprocessing:
+    ``RemoveRareCovariates()``.
+
+    Supports three survival formulations via ``method``:
+
+    - ``"discrete"`` (default, MEDS-Tab SurvPE): partitions ``(0, max_day]`` into
+      ``n_intervals`` intervals, appends interval midpoint and log-width features, and
+      fits binary logistic trees for the discrete conditional hazard ``h_k(x)``. Allows
+      non-proportional hazards and time-by-covariate interactions.
+    - ``"poisson"`` (piecewise-exponential): uses the same intervals with exact
+      continuous-time exposure offset ``log(delta_{i,k})`` under Poisson loss.
+    - ``"cox"``: fits ``survival:cox`` with ``cox-nloglik`` on unexpanded patient rows
+      and pairs the log-hazard ratio with a Breslow baseline hazard.
+
+    When total person-period rows exceed ``max_person_periods`` (for ``"discrete"`` and
+    ``"poisson"``), 100% of event rows are retained and non-event rows are subsampled at
+    rate ``q`` with exact likelihood correction (``-log(q)`` logistic offset or ``1/q``
+    Horvitz-Thompson Poisson weights).
+
+    Args:
+        method: Survival objective: ``"discrete"`` (default), ``"poisson"``, or ``"cox"``.
+        n_intervals: Number of follow-up intervals for ``"discrete"`` and ``"poisson"``.
+        binning: How interval boundaries are chosen: ``"quantile"`` (event-time quantiles,
+            default) or ``"uniform"`` (equal-width day bins).
+        max_person_periods: Maximum person-period rows before exact non-event subsampling,
+            or ``None`` for exact full expansion. Defaults to ``5_000_000``.
+        n_trees: Upper limit on the number of trees; early stopping may use fewer.
+        max_depth: Maximum depth of a tree.
+        learning_rate: Shrinkage applied to each tree.
+        min_child_weight: Minimum total weight in a leaf.
+        subsample: Share of rows used for each tree.
+        colsample_bytree: Share of features considered for each tree.
+        early_stopping_rounds: Stop when the validation score has not improved for this
+            many trees.
+    """
+
+    outcome_type: ClassVar[OutcomeType] = "survival"
+    parallel_folds: ClassVar[bool] = True
+    validation_fraction: ClassVar[float] = 0.1
+
+    method: Literal["discrete", "poisson", "cox"] = "discrete"
+    n_intervals: int = 10
+    binning: Literal["quantile", "uniform"] = "quantile"
+    max_person_periods: int | None = 5_000_000
+    n_trees: int | Search[int] = 300
+    max_depth: int | Search[int] = Choice((4, 6, 8))
+    learning_rate: float | Search[float] = Choice((0.05, 0.1))
+    min_child_weight: float | Search[float] = 1.0
+    subsample: float | Search[float] = 1.0
+    colsample_bytree: float | Search[float] = 1.0
+    early_stopping_rounds: int = 25
+
+    def __post_init__(self) -> None:
+        _check_choice("SurvivalXGBoost", "method", self.method, ("discrete", "poisson", "cox"))
+        _check_choice("SurvivalXGBoost", "binning", self.binning, ("quantile", "uniform"))
+        object.__setattr__(
+            self,
+            "max_person_periods",
+            _check_max_person_periods("SurvivalXGBoost", self.max_person_periods),
+        )
+        _check_rules(
+            self,
+            {
+                "n_intervals": _COUNT._replace(searchable=False),
+                "n_trees": _COUNT,
+                "max_depth": _COUNT,
+                "learning_rate": _SHARE,
+                "min_child_weight": _NON_NEGATIVE,
+                "subsample": _SHARE,
+                "colsample_bytree": _SHARE,
+                "early_stopping_rounds": _COUNT._replace(searchable=False),
+            },
+        )
+
+    def default_preprocessing(self) -> Sequence[PreprocessingStep]:
+        """Return ``RemoveRareCovariates()``; the trees handle missing values."""
+        return (RemoveRareCovariates(),)
+
+    def fit(self, training: TrainingData) -> FittedEstimator:
+        """Fit survival gradient-boosted trees with XGBoost; see `Estimator.fit`."""
+        from prognos._backends.survival_boosting import fit_survival_xgboost
+
+        return fit_survival_xgboost(self, training)
+
+    def load_fitted(self, directory: str | os.PathLike[str]) -> FittedEstimator:
+        """Read survival trees written by ``save``; see `Estimator.load_fitted`."""
+        from prognos._backends.survival_boosting import load_survival_xgboost
+
+        return load_survival_xgboost(directory)
+
+    def with_rounds(self, rounds: int) -> SurvivalXGBoost:
+        """Return a copy capped at ``rounds`` trees for early-stopping refit."""
+        bound = int(self.n_trees) if isinstance(self.n_trees, int) else rounds
+        return _replace(self, n_trees=max(1, min(int(rounds), bound)))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SurvivalLightGBM(Estimator):
+    """Survival gradient-boosted decision trees, fitted by LightGBM. Needs ``prognos[lightgbm]``.
+
+    Models time-to-event outcomes and predicts cumulative risk at any horizon within the
+    fitted follow-up window ``[1, max_day]``. Default preprocessing:
+    ``RemoveRareCovariates()``.
+
+    Supports ``method="discrete"`` (default, MEDS-Tab SurvPE discrete-time conditional
+    hazard) and ``method="poisson"`` (piecewise-exponential hazard with exact
+    continuous-time exposure offset). Non-event person-period rows are subsampled with
+    exact likelihood correction when total expanded rows exceed ``max_person_periods``.
+
+    Args:
+        method: Survival objective: ``"discrete"`` (default) or ``"poisson"``.
+        n_intervals: Number of follow-up intervals.
+        binning: How interval boundaries are chosen: ``"quantile"`` (event-time quantiles,
+            default) or ``"uniform"`` (equal-width day bins).
+        max_person_periods: Maximum person-period rows before exact non-event subsampling,
+            or ``None`` for exact full expansion. Defaults to ``5_000_000``.
+        n_trees: Upper limit on the number of trees; early stopping may use fewer.
+        num_leaves: Maximum number of leaves in one tree.
+        max_depth: Maximum depth of a tree (``None`` means unlimited).
+        learning_rate: Shrinkage applied to each tree.
+        min_child_samples: Minimum number of rows in one leaf.
+        min_child_weight: Minimum total Hessian weight in a leaf
+            (``min_sum_hessian_in_leaf``).
+        reg_lambda: L2 leaf weight regularization (``lambda_l2``).
+        subsample: Share of rows bagged for each tree iteration.
+        colsample_bytree: Share of features considered for each tree.
+        early_stopping_rounds: Stop when the validation score has not improved for this
+            many trees.
+    """
+
+    outcome_type: ClassVar[OutcomeType] = "survival"
+    validation_fraction: ClassVar[float] = 0.1
+
+    method: Literal["discrete", "poisson"] = "discrete"
+    n_intervals: int = 10
+    binning: Literal["quantile", "uniform"] = "quantile"
+    max_person_periods: int | None = 5_000_000
+    n_trees: int | Search[int] = 300
+    num_leaves: int | Search[int] = Choice((15, 31, 63))
+    max_depth: int | Search[int | None] | None = None
+    learning_rate: float | Search[float] = Choice((0.05, 0.1))
+    min_child_samples: int | Search[int] = 20
+    min_child_weight: float | Search[float] = 1.0
+    reg_lambda: float | Search[float] = 1.0
+    subsample: float | Search[float] = 1.0
+    colsample_bytree: float | Search[float] = 1.0
+    early_stopping_rounds: int = 25
+
+    def __post_init__(self) -> None:
+        _check_choice("SurvivalLightGBM", "method", self.method, ("discrete", "poisson"))
+        _check_choice("SurvivalLightGBM", "binning", self.binning, ("quantile", "uniform"))
+        object.__setattr__(
+            self,
+            "max_person_periods",
+            _check_max_person_periods("SurvivalLightGBM", self.max_person_periods),
+        )
+        object.__setattr__(
+            self,
+            "max_depth",
+            _check_lightgbm_max_depth(self.max_depth, owner="SurvivalLightGBM"),
+        )
+        _check_rules(
+            self,
+            {
+                "n_intervals": _COUNT._replace(searchable=False),
+                "n_trees": _COUNT,
+                "num_leaves": _Rule(whole=True, low=2),
+                "learning_rate": _SHARE,
+                "min_child_samples": _COUNT,
+                "min_child_weight": _NON_NEGATIVE,
+                "reg_lambda": _NON_NEGATIVE,
+                "subsample": _SHARE,
+                "colsample_bytree": _SHARE,
+                "early_stopping_rounds": _COUNT._replace(searchable=False),
+            },
+        )
+
+    def default_preprocessing(self) -> Sequence[PreprocessingStep]:
+        """Return ``RemoveRareCovariates()``; the trees handle missing values."""
+        return (RemoveRareCovariates(),)
+
+    def fit(self, training: TrainingData) -> FittedEstimator:
+        """Fit survival gradient-boosted trees with LightGBM; see `Estimator.fit`."""
+        from prognos._backends.survival_boosting import fit_survival_lightgbm
+
+        return fit_survival_lightgbm(self, training)
+
+    def load_fitted(self, directory: str | os.PathLike[str]) -> FittedEstimator:
+        """Read survival trees written by ``save``; see `Estimator.load_fitted`."""
+        from prognos._backends.survival_boosting import load_survival_lightgbm
+
+        return load_survival_lightgbm(directory)
+
+    def with_rounds(self, rounds: int) -> SurvivalLightGBM:
         """Return a copy capped at ``rounds`` trees for early-stopping refit."""
         bound = int(self.n_trees) if isinstance(self.n_trees, int) else rounds
         return _replace(self, n_trees=max(1, min(int(rounds), bound)))
