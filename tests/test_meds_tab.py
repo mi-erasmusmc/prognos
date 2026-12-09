@@ -529,8 +529,10 @@ def test_log_transform_native_vs_numpy_and_round_trip(
         assert np.array_equal(out_reloaded.to_csr().data, out_rust.to_csr().data)
 
 
-def test_meds_tab_end_to_end_eunomia_cyclops_and_gbdt(tmp_path: Path) -> None:
-    """Covariates.meds_tab runs end-to-end on Eunomia with Cyclops, XGBoost & LightGBM."""
+@pytest.mark.cyclops
+def test_meds_tab_end_to_end_eunomia_cyclops(tmp_path: Path) -> None:
+    """Covariates.meds_tab runs end-to-end on Eunomia with Cyclops + LogTransform."""
+    pytest.importorskip("cyclops")
     cdm = pg.eunomia()
     problem = pg.Problem(
         target=pg.Cohort(1),
@@ -579,7 +581,21 @@ def test_meds_tab_end_to_end_eunomia_cyclops_and_gbdt(tmp_path: Path) -> None:
     c_val = res_cox.evaluation["test"].metric("c_index").value
     assert c_val is not None and np.isfinite(c_val)
 
-    # 3. XGBoost & LightGBM natively on meds_tab counts
+
+@pytest.mark.boosting
+@pytest.mark.lightgbm
+def test_meds_tab_end_to_end_eunomia_gbdt() -> None:
+    """Covariates.meds_tab runs end-to-end on Eunomia with XGBoost and LightGBM."""
+    cdm = pg.eunomia()
+    problem = pg.Problem(
+        target=pg.Cohort(1),
+        outcome=pg.Cohort(3),
+        time_at_risk=pg.TimeAtRisk(1, 365),
+    )
+    meds_cov = Covariates.meds_tab(windows=(-30, -365))
+    data = pg.extract(problem, cdm, covariates=meds_cov)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+
     res_xgb = pg.develop(
         problem,
         data,
@@ -600,6 +616,8 @@ def test_meds_tab_end_to_end_eunomia_cyclops_and_gbdt(tmp_path: Path) -> None:
     assert lgb_auc is not None and np.isfinite(lgb_auc)
 
 
+@pytest.mark.boosting
+@pytest.mark.lightgbm
 def test_large_scale_gbdt_streaming_and_hybrid_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

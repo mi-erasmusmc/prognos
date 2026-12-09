@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -199,6 +200,8 @@ def test_survival_boosting_specs_and_codec() -> None:
         pg.SurvivalLightGBM(max_person_periods=True)  # type: ignore[arg-type]
 
 
+@pytest.mark.boosting
+@pytest.mark.lightgbm
 @pytest.mark.parametrize(
     ("estimator", "method_label"),
     [
@@ -281,6 +284,8 @@ def test_survival_boosting_all_methods_monotonic_discriminative_and_save_load(
         pg.ModelValidation(model=res.model, horizons=[max_day + 50])
 
 
+@pytest.mark.boosting
+@pytest.mark.lightgbm
 @pytest.mark.parametrize(
     "estimator",
     [
@@ -333,6 +338,8 @@ def test_zero_covariate_survival_boosting_fallback_saves_and_loads(
     assert np.array_equal(r1, r2)
 
 
+@pytest.mark.boosting
+@pytest.mark.lightgbm
 def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
     """Non-event subsampling keeps unbiased event risks (no base_score double-counting)."""
     rng = np.random.default_rng(99)
@@ -412,6 +419,7 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
         )
 
 
+@pytest.mark.lightgbm
 def test_survival_lightgbm_hybrid_sequence_matches_monolithic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -455,6 +463,8 @@ def test_survival_lightgbm_hybrid_sequence_matches_monolithic(
     )
 
 
+@pytest.mark.boosting
+@pytest.mark.lightgbm
 def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path) -> None:
     """Eunomia survival GBDT: develop, validate, recalibrate, integrated_brier, Study & report."""
     cdm = pg.eunomia()
@@ -537,10 +547,30 @@ def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path)
         assert m_prep_stream.tuning is not None
         assert m_prep.tuning.to_pylist() == m_prep_stream.tuning.to_pylist()
 
-    # 4. Multi-model Study comparing CoxRegression + SurvivalXGBoost + SurvivalLightGBM
-    study = pg.Study(
-        name="survival_comparison",
-        analyses=[
+    # 4. Multi-model Study comparing survival estimators (CoxRegression when Cyclops is available)
+    study_analyses: list[pg.Analysis] = [
+        pg.Analysis(
+            name="sxgb",
+            problem=SURV_PROBLEM,
+            covariates=cov,
+            estimator=pg.SurvivalXGBoost(
+                method="discrete", n_intervals=5, n_trees=15, max_depth=3, learning_rate=0.1
+            ),
+            split=sp,
+        ),
+        pg.Analysis(
+            name="slgb",
+            problem=SURV_PROBLEM,
+            covariates=cov,
+            estimator=pg.SurvivalLightGBM(
+                method="poisson", n_intervals=5, n_trees=15, num_leaves=15, learning_rate=0.1
+            ),
+            split=sp,
+        ),
+    ]
+    if importlib.util.find_spec("cyclops") is not None:
+        study_analyses.insert(
+            0,
             pg.Analysis(
                 name="cox",
                 problem=SURV_PROBLEM,
@@ -548,26 +578,8 @@ def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path)
                 estimator=pg.CoxRegression(variance=0.1),
                 split=sp,
             ),
-            pg.Analysis(
-                name="sxgb",
-                problem=SURV_PROBLEM,
-                covariates=cov,
-                estimator=pg.SurvivalXGBoost(
-                    method="discrete", n_intervals=5, n_trees=15, max_depth=3, learning_rate=0.1
-                ),
-                split=sp,
-            ),
-            pg.Analysis(
-                name="slgb",
-                problem=SURV_PROBLEM,
-                covariates=cov,
-                estimator=pg.SurvivalLightGBM(
-                    method="poisson", n_intervals=5, n_trees=15, num_leaves=15, learning_rate=0.1
-                ),
-                split=sp,
-            ),
-        ],
-    )
+        )
+    study = pg.Study(name="survival_comparison", analyses=study_analyses)
     study_res = pg.run(study, cdm)
-    assert len(study_res.developments) == 3
+    assert len(study_res.developments) == len(study_analyses)
     assert study_res.failures.num_rows == 0

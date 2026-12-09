@@ -316,7 +316,9 @@ def test_every_statement_of_extract_runs_on_postgresql(
         duck_queries = len(_queries(duck))
     got = pg.extract(PROBLEM, pg_cdm, cache=tmp_path / "pg", **options)
     _same_data(expected, got)
-    assert len(_queries(pg_cdm)) == duck_queries
+    # DuckDB fuses MeasurementValues(aggregate="last") into the multi-aggregate scan via arg_min(),
+    # whereas PostgreSQL runs "last" in its own ROW_NUMBER() query alongside the fused min/max/mean.
+    assert len(_queries(pg_cdm)) == duck_queries + 1
     again = pg.extract(PROBLEM, pg_cdm, cache=tmp_path / "pg", **options)
     _same_data(expected, again)
 
