@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,8 +42,8 @@ from prognos._backends.boosting import (
 )
 from prognos._backends.lightgbm import (
     _SPARSE_CELL_THRESHOLD,
+    _build_streamed_lgb_dataset,
     _lightgbm,
-    _strip_explicit_zeros_f64,
 )
 from prognos._backends.steps import _absence_is_unknown
 from prognos._backends.survival import BaselineHazard, breslow
@@ -75,6 +74,7 @@ _XGB_FORMAT = "prognos.survival_xgboost/{}.{}".format(*_XGB_FORMAT_VERSION)
 _LGB_FORMAT_VERSION = (1, 0)
 _LGB_FORMAT = "prognos.survival_lightgbm/{}.{}".format(*_LGB_FORMAT_VERSION)
 _PP_CHUNK_ROWS = 65_536
+_PP_STREAM_ROWS = 250_000
 
 
 def _compute_cutpoints(
@@ -1274,7 +1274,7 @@ def _build_pp_lightgbm_dataset_pair(
     *,
     dataset_params: Mapping[str, Any],
 ) -> tuple[Any, Any | None, NDArray[np.int64] | None]:
-    """Build LightGBM person-period train/val datasets with hybrid sparse+lab binning if wide."""
+    """Build LightGBM person-period train/val datasets, streaming CSR chunks when wide/large."""
     unknown = _absence_is_unknown(train_features)
     lab_cols = np.flatnonzero(unknown)
     if lab_cols.size > _MAX_DENSE_ZERO_COLUMNS:
@@ -1291,37 +1291,29 @@ def _build_pp_lightgbm_dataset_pair(
     n_cols = train_features.shape[1]
     n_pp_train = train_plan.patient_idx.size
     n_pp_val = val_plan.patient_idx.size if val_plan is not None else 0
-    max_lab_cells = max(n_pp_train, n_pp_val) * int(lab_cols.size)
+    max_pp = max(n_pp_train, n_pp_val)
+    max_lab_cells = max_pp * int(lab_cols.size)
+    drop_zero = ~unknown
 
-    def _expand_sparse_csr(
+    def _expand_slice(
         raw_mat: csr_matrix,
-        plan: _PersonPeriodPlan,
-        *,
-        fill_mask: NDArray[np.bool_],
-        drop_zero: NDArray[np.bool_],
-        fill_value: float,
+        p_idx: NDArray[np.int64],
+        b_idx: NDArray[np.int32],
     ) -> csr_matrix:
-        # Gather person-period rows, prepare NaN/zeros, and append 2 time columns.
-        gathered = raw_mat[plan.patient_idx]
+        gathered = raw_mat[p_idx]
         prepared = _prepare_csr_slice(
             gathered,
-            fill_mask=fill_mask,
+            fill_mask=unknown,
             drop_zero=drop_zero,
-            fill_value=fill_value,
+            fill_value=math.nan,
             estimator_label="SurvivalLightGBM",
             dtype="float64",
         )
-        return _append_two_time_cols(
-            prepared, mids[plan.bin_idx], log_ws[plan.bin_idx], dtype="float64"
-        )
+        return _append_two_time_cols(prepared, mids[b_idx], log_ws[b_idx], dtype="float64")
 
-    if max_lab_cells <= _MAX_DENSE_ZERO_ELEMENTS:
-        train_mat = _expand_sparse_csr(
-            train_features.to_csr(),
-            train_plan,
-            fill_mask=unknown,
-            drop_zero=~unknown,
-            fill_value=math.nan,
+    if max_lab_cells <= _MAX_DENSE_ZERO_ELEMENTS and max_pp <= _PP_STREAM_ROWS:
+        train_mat = _expand_slice(
+            train_features.to_csr(), train_plan.patient_idx, train_plan.bin_idx
         )
         dtrain = lgb.Dataset(
             train_mat,
@@ -1333,13 +1325,7 @@ def _build_pp_lightgbm_dataset_pair(
         ).construct()
         dval = None
         if val_features is not None and val_plan is not None and val_plan.patient_idx.size > 0:
-            val_mat = _expand_sparse_csr(
-                val_features.to_csr(),
-                val_plan,
-                fill_mask=unknown,
-                drop_zero=~unknown,
-                fill_value=math.nan,
-            )
+            val_mat = _expand_slice(val_features.to_csr(), val_plan.patient_idx, val_plan.bin_idx)
             dval = lgb.Dataset(
                 val_mat,
                 label=val_plan.label,
@@ -1351,112 +1337,54 @@ def _build_pp_lightgbm_dataset_pair(
             ).construct()
         return dtrain, dval, None
 
-    # Hybrid path: sparse columns + 2 time columns in CSR, lab columns streamed via lgb.Sequence.
-    sparse_cols = np.flatnonzero(~unknown)
-    lab_rank = np.full(n_cols, -1, dtype=np.int32)
-    lab_rank[lab_cols] = np.arange(lab_cols.size, dtype=np.int32)
-    chunk_rows = max(1, min(32_768, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
-
-    class _PpLabDenseSeq(lgb.Sequence):  # type: ignore[misc]
-        def __init__(self, mat: csr_matrix, p_idx: NDArray[np.int64]) -> None:
-            self._mat = mat
-            self._p_idx = p_idx
-            self.batch_size = chunk_rows
-
-        def __len__(self) -> int:
-            return int(self._p_idx.size)
-
-        def __getitem__(self, idx: int | slice | list[int] | NDArray[Any]) -> NDArray[np.float64]:
-            is_scalar = isinstance(idx, (int, np.integer))
-            sel = self._p_idx[idx]
-            if is_scalar or np.ndim(sel) == 0:
-                sel = np.array([int(sel)], dtype=np.int64)
-            sub = self._mat[sel]
-            n_sub = int(sub.shape[0])
-            if sub.data.size and not np.all(np.isfinite(sub.data)):
-                raise DataError(
-                    message(
-                        "The covariates contain an infinite or NaN value.",
-                        "SurvivalLightGBM requires finite stored covariate values; missing values "
-                        "are represented by absence on missing_means_zero=False columns.",
-                        "Clean, clip, or remove non-finite covariate values before fitting.",
-                        "non-finite",
-                    )
-                )
-            out = np.full((n_sub, int(lab_cols.size)), np.nan, dtype=np.float64)
-            if sub.nnz:
-                ranks = lab_rank[sub.indices]
-                in_lab = ranks >= 0
-                if bool(np.any(in_lab)):
-                    rows = np.repeat(np.arange(n_sub, dtype=np.int64), np.diff(sub.indptr))
-                    out[rows[in_lab], ranks[in_lab]] = sub.data[in_lab].astype(
-                        np.float64, copy=False
-                    )
-            return out[0] if is_scalar else out
-
-    # Feature order in booster: [sparse_cols..., time_mid, time_log_w, lab_cols...]
-    # Store covariate permutation [sparse_cols..., lab_cols...] and append time cols after sparse.
-    perm = np.concatenate([sparse_cols, lab_cols]).astype(np.int64, copy=False)
-
-    def _build_sparse_with_time(raw_mat: csr_matrix, plan: _PersonPeriodPlan) -> csr_matrix:
-        if sparse_cols.size == 0:
-            from scipy.sparse import csr_matrix as csr_cls
-
-            empty = csr_cls((plan.patient_idx.size, 0), dtype=np.float64)
-            return _append_two_time_cols(
-                empty, mids[plan.bin_idx], log_ws[plan.bin_idx], dtype="float64"
-            )
-        sub_sp = _strip_explicit_zeros_f64(raw_mat[:, sparse_cols][plan.patient_idx])
-        return _append_two_time_cols(
-            sub_sp, mids[plan.bin_idx], log_ws[plan.bin_idx], dtype="float64"
-        )
-
+    # Streamed CSR construction: builds one unified train Dataset and derives dval via
+    # LGBM_DatasetCreateByReference so bin mappers and feature groups always align 100%,
+    # while never materializing the full expanded person-period or dense lab matrix.
+    chunk_rows = (
+        max(1, min(32_768, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
+        if lab_cols.size > 0
+        else 32_768
+    )
     train_raw = train_features.to_csr()
-    d_sp = lgb.Dataset(
-        _build_sparse_with_time(train_raw, train_plan),
+    dtrain = _build_streamed_lgb_dataset(
+        lgb,
+        n_rows=n_pp_train,
+        n_cols=n_cols + 2,
+        chunk_fn=lambda a, b: _expand_slice(
+            train_raw, train_plan.patient_idx[a:b], train_plan.bin_idx[a:b]
+        ),
+        sample_fn=lambda idx: _expand_slice(
+            train_raw, train_plan.patient_idx[idx], train_plan.bin_idx[idx]
+        ),
         label=train_plan.label,
         weight=train_plan.weight,
         init_score=train_plan.offset,
-        params=dict(dataset_params),
-        free_raw_data=True,
-    ).construct()
-    d_lab = lgb.Dataset(
-        _PpLabDenseSeq(train_raw, train_plan.patient_idx),
-        label=train_plan.label,
-        weight=train_plan.weight,
-        init_score=train_plan.offset,
-        params=dict(dataset_params),
-        free_raw_data=True,
-    ).construct()
+        dataset_params=dataset_params,
+        chunk_rows=chunk_rows,
+        n_dense_sample_cols=int(lab_cols.size) + 2,
+    )
     dval = None
     if val_features is not None and val_plan is not None and val_plan.patient_idx.size > 0:
         val_raw = val_features.to_csr()
-        v_sp = lgb.Dataset(
-            _build_sparse_with_time(val_raw, val_plan),
+        dval = _build_streamed_lgb_dataset(
+            lgb,
+            n_rows=val_plan.patient_idx.size,
+            n_cols=n_cols + 2,
+            chunk_fn=lambda a, b: _expand_slice(
+                val_raw, val_plan.patient_idx[a:b], val_plan.bin_idx[a:b]
+            ),
+            sample_fn=lambda idx: _expand_slice(
+                val_raw, val_plan.patient_idx[idx], val_plan.bin_idx[idx]
+            ),
             label=val_plan.label,
             weight=val_plan.weight,
             init_score=val_plan.offset,
-            reference=d_sp,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
-        v_lab = lgb.Dataset(
-            _PpLabDenseSeq(val_raw, val_plan.patient_idx),
-            label=val_plan.label,
-            weight=val_plan.weight,
-            init_score=val_plan.offset,
-            reference=d_lab,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            v_sp.add_features_from(v_lab)
-        dval = v_sp
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        d_sp.add_features_from(d_lab)
-    return d_sp, dval, perm
+            dataset_params=dataset_params,
+            reference=dtrain,
+            chunk_rows=chunk_rows,
+            n_dense_sample_cols=int(lab_cols.size) + 2,
+        )
+    return dtrain, dval, None
 
 
 class SurvivalLightGBMFitted(FittedEstimator):

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import math
 import os
 import threading
-import warnings
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,6 +41,9 @@ __all__ = ["LightGBMFitted", "fit_lightgbm", "lightgbm_fold_cache", "load_lightg
 _FORMAT_VERSION = (1, 0)
 _FORMAT = "prognos.lightgbm/{}.{}".format(*_FORMAT_VERSION)
 _SPARSE_CELL_THRESHOLD = 5_000_000_000
+_C_API_DTYPE_FLOAT64 = 1
+_C_API_DTYPE_INT64 = 3
+_SAMPLE_MAX_CELLS = 150_000_000
 _LIGHTGBM_CACHE = threading.local()
 
 
@@ -108,16 +111,192 @@ def _prepare_csr_cached(features: Features) -> csr_matrix:
     return matrix
 
 
-def _strip_explicit_zeros_f64(matrix: csr_matrix) -> csr_matrix:
-    """Drop explicit 0.0 entries from a CSR matrix and cast values to float64."""
-    return _prepare_csr_slice(
-        matrix,
-        fill_mask=np.zeros(matrix.shape[1], dtype=np.bool_),
-        drop_zero=np.ones(matrix.shape[1], dtype=np.bool_),
-        fill_value=0.0,
-        estimator_label="LightGBM",
-        dtype="float64",
+def _lgb_params_bytes(params: Mapping[str, Any]) -> bytes:
+    """Format LightGBM parameter mapping as a UTF-8 C string."""
+    parts: list[str] = []
+    for key, val in params.items():
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            parts.append(f"{key}={'true' if val else 'false'}")
+        else:
+            parts.append(f"{key}={val}")
+    return " ".join(parts).encode("utf-8")
+
+
+def _build_streamed_lgb_dataset(
+    lgb: Any,
+    *,
+    n_rows: int,
+    n_cols: int,
+    chunk_fn: Callable[[int, int], csr_matrix],
+    sample_fn: Callable[[NDArray[np.int64]], csr_matrix],
+    label: NDArray[np.float32],
+    weight: NDArray[np.float32] | None = None,
+    init_score: NDArray[np.float64] | None = None,
+    dataset_params: Mapping[str, Any],
+    reference: Any | None = None,
+    chunk_rows: int = 16_384,
+    n_dense_sample_cols: int = 0,
+) -> Any:
+    """Build a single unified ``lgb.Dataset`` by streaming prepared CSR chunks.
+
+    Unlike horizontal ``add_features_from`` merging (which can misalign feature groups /
+    bin mappers between train and validation datasets), this constructs one unified
+    training dataset via ``LGBM_DatasetCreateFromSampledColumn`` and derives the
+    validation dataset directly via ``LGBM_DatasetCreateByReference``, then pushes CSR
+    row chunks via ``LGBM_DatasetPushRowsByCSR``. Original column order is preserved
+    without ever materializing the full ``n_rows * n_lab_cols`` dense matrix.
+    """
+    lib = lgb.basic._LIB
+    lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
+
+    def _check(ret: int) -> None:
+        if ret != 0:
+            raw_msg = lib.LGBM_GetLastError()
+            text = (
+                raw_msg.decode("utf-8", errors="replace")
+                if isinstance(raw_msg, bytes)
+                else str(raw_msg)
+            )
+            raise lgb_error(text)
+
+    ds = lgb.Dataset(
+        data=None,
+        label=label,
+        weight=weight,
+        init_score=init_score,
+        reference=reference,
+        params=dict(dataset_params),
+        free_raw_data=True,
     )
+    params_bytes = _lgb_params_bytes(dataset_params)
+    handle = ctypes.c_void_p()
+
+    if reference is not None:
+        _check(
+            int(
+                lib.LGBM_DatasetCreateByReference(
+                    reference._handle,
+                    ctypes.c_int64(n_rows),
+                    ctypes.byref(handle),
+                )
+            )
+        )
+    else:
+        default_sample = int(dataset_params.get("bin_construct_sample_cnt", 200_000))
+        sample_cnt = min(n_rows, max(1, default_sample))
+        if n_dense_sample_cols > 0:
+            cap = max(50_000, _SAMPLE_MAX_CELLS // n_dense_sample_cols)
+            sample_cnt = min(sample_cnt, cap)
+        if sample_cnt >= n_rows:
+            sample_rows = np.arange(n_rows, dtype=np.int64)
+        else:
+            seed = int(dataset_params.get("data_random_seed", 1))
+            rng = np.random.default_rng(seed)
+            sample_rows = np.sort(rng.choice(n_rows, size=sample_cnt, replace=False)).astype(
+                np.int64
+            )
+        n_samp = int(sample_rows.size)
+        col_vals: list[list[NDArray[np.float64]]] = [[] for _ in range(n_cols)]
+        col_idxs: list[list[NDArray[np.int32]]] = [[] for _ in range(n_cols)]
+        for s0 in range(0, n_samp, chunk_rows):
+            s1 = min(s0 + chunk_rows, n_samp)
+            csc = sample_fn(sample_rows[s0:s1]).tocsc()
+            indptr = csc.indptr
+            active = np.flatnonzero(np.diff(indptr))
+            c_data = csc.data
+            c_indices = csc.indices
+            for j in active.tolist():
+                p0 = int(indptr[j])
+                p1 = int(indptr[j + 1])
+                vals = c_data[p0:p1].astype(np.float64, copy=False)
+                ridx = c_indices[p0:p1].astype(np.int32, copy=False) + np.int32(s0)
+                keep = (np.abs(vals) > 1e-35) | np.isnan(vals)
+                if not bool(np.all(keep)):
+                    vals = vals[keep]
+                    ridx = ridx[keep]
+                if vals.size:
+                    col_vals[j].append(vals)
+                    col_idxs[j].append(ridx)
+
+        empty_f64 = np.empty(0, dtype=np.float64)
+        empty_i32 = np.empty(0, dtype=np.int32)
+        sample_col_ptr = (ctypes.POINTER(ctypes.c_double) * n_cols)()
+        indices_col_ptr = (ctypes.POINTER(ctypes.c_int32) * n_cols)()
+        num_per_col = np.empty(n_cols, dtype=np.int32)
+        holders: list[tuple[NDArray[np.float64], NDArray[np.int32]]] = []
+        for j in range(n_cols):
+            v_list = col_vals[j]
+            if v_list:
+                i_list = col_idxs[j]
+                d_arr = np.ascontiguousarray(
+                    np.concatenate(v_list) if len(v_list) > 1 else v_list[0],
+                    dtype=np.float64,
+                )
+                i_arr = np.ascontiguousarray(
+                    np.concatenate(i_list) if len(i_list) > 1 else i_list[0],
+                    dtype=np.int32,
+                )
+                num_per_col[j] = i_arr.size
+                holders.append((d_arr, i_arr))
+                sample_col_ptr[j] = d_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                indices_col_ptr[j] = i_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            else:
+                num_per_col[j] = 0
+                sample_col_ptr[j] = empty_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                indices_col_ptr[j] = empty_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        col_vals.clear()
+        col_idxs.clear()
+        _check(
+            int(
+                lib.LGBM_DatasetCreateFromSampledColumn(
+                    sample_col_ptr,
+                    indices_col_ptr,
+                    ctypes.c_int32(n_cols),
+                    num_per_col.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(n_samp),
+                    ctypes.c_int32(n_rows),
+                    ctypes.c_int64(n_rows),
+                    ctypes.c_char_p(params_bytes),
+                    ctypes.byref(handle),
+                )
+            )
+        )
+        del holders
+
+    # Attach handle immediately so Dataset.__del__ always frees C resources if pushing fails.
+    ds._handle = handle
+    for r0 in range(0, n_rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_rows)
+        csr = chunk_fn(r0, r1)
+        indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
+        indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
+        data_arr = np.ascontiguousarray(csr.data, dtype=np.float64)
+        _check(
+            int(
+                lib.LGBM_DatasetPushRowsByCSR(
+                    ds._handle,
+                    indptr_arr.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(_C_API_DTYPE_INT64),
+                    indices_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    data_arr.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(_C_API_DTYPE_FLOAT64),
+                    ctypes.c_int64(indptr_arr.size),
+                    ctypes.c_int64(data_arr.size),
+                    ctypes.c_int64(n_cols),
+                    ctypes.c_int64(r0),
+                )
+            )
+        )
+    if label is not None:
+        ds.set_label(label)
+    if weight is not None:
+        ds.set_weight(weight)
+    if init_score is not None:
+        ds.set_init_score(init_score)
+    ds.set_feature_name("auto")
+    return ds
 
 
 def _build_lightgbm_datasets(
@@ -133,7 +312,7 @@ def _build_lightgbm_datasets(
     val_weight: NDArray[np.float32] | None = None,
     val_init_score: NDArray[np.float64] | None = None,
 ) -> tuple[Any, Any | None, NDArray[np.int64] | None]:
-    """Build LightGBM train/val datasets, using hybrid sparse+Sequence binning above 50M cells."""
+    """Build LightGBM train/val datasets, streaming CSR chunks when lab cells exceed 50M."""
     unknown = _absence_is_unknown(train_features)
     lab_cols = np.flatnonzero(unknown)
     if lab_cols.size > _MAX_DENSE_ZERO_COLUMNS:
@@ -172,121 +351,54 @@ def _build_lightgbm_datasets(
         )
         return dtrain, dval, None
 
-    # Hybrid construction: keep missing_means_zero=True columns in sparse CSR (exact 0.0)
-    # and stream missing_means_zero=False columns as chunked float64 dense NaN blocks.
-    sparse_cols = np.flatnonzero(~unknown)
+    # Streamed CSR construction: keep missing_means_zero=True columns sparse (exact 0.0)
+    # and fill NaN on missing_means_zero=False columns per chunk without add_features_from.
     n_cols = train_features.shape[1]
-    lab_rank = np.full(n_cols, -1, dtype=np.int32)
-    lab_rank[lab_cols] = np.arange(lab_cols.size, dtype=np.int32)
+    drop_zero = ~unknown
     chunk_rows = max(1, min(32_768, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
-
-    class _LabDenseSequence(lgb.Sequence):  # type: ignore[misc]
-        def __init__(self, mat: csr_matrix) -> None:
-            self._mat = mat
-            self.batch_size = chunk_rows
-
-        def __len__(self) -> int:
-            return int(self._mat.shape[0])
-
-        def __getitem__(self, idx: int | slice | list[int] | NDArray[Any]) -> NDArray[np.float64]:
-            is_scalar = isinstance(idx, (int, np.integer))
-            sub = self._mat[idx : idx + 1] if is_scalar else self._mat[idx]
-            n_sub = int(sub.shape[0])
-            if sub.data.size and not np.all(np.isfinite(sub.data)):
-                raise DataError(
-                    message(
-                        "The covariates contain an infinite or NaN value.",
-                        "LightGBM requires finite stored covariate values; missing values are "
-                        "represented by absence on missing_means_zero=False columns.",
-                        "Clean, clip, or remove non-finite covariate values before fitting.",
-                        "non-finite",
-                    )
-                )
-            out = np.full((n_sub, int(lab_cols.size)), np.nan, dtype=np.float64)
-            if sub.nnz:
-                ranks = lab_rank[sub.indices]
-                in_lab = ranks >= 0
-                if bool(np.any(in_lab)):
-                    rows = np.repeat(np.arange(n_sub, dtype=np.int64), np.diff(sub.indptr))
-                    out[rows[in_lab], ranks[in_lab]] = sub.data[in_lab].astype(
-                        np.float64, copy=False
-                    )
-            return out[0] if is_scalar else out
-
     train_mat = train_features.to_csr()
-    val_mat = val_features.to_csr() if val_features is not None else None
-    if sparse_cols.size == 0:
-        dtrain = lgb.Dataset(
-            _LabDenseSequence(train_mat),
-            label=train_label,
-            weight=train_weight,
-            init_score=train_init_score,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
-        dval = (
-            lgb.Dataset(
-                _LabDenseSequence(val_mat),
-                label=val_label,
-                weight=val_weight,
-                init_score=val_init_score,
-                reference=dtrain,
-                params=dict(dataset_params),
-                free_raw_data=True,
-            ).construct()
-            if val_mat is not None
-            else None
+
+    def _prep_slice(mat: csr_matrix, sel: slice | NDArray[np.int64]) -> csr_matrix:
+        return _prepare_csr_slice(
+            mat[sel],
+            fill_mask=unknown,
+            drop_zero=drop_zero,
+            fill_value=math.nan,
+            estimator_label="LightGBM",
+            dtype="float64",
         )
-        return dtrain, dval, None
 
-    perm = np.concatenate([sparse_cols, lab_cols]).astype(np.int64, copy=False)
-    is_identity = bool(np.array_equal(perm, np.arange(n_cols, dtype=np.int64)))
-    feature_perm: NDArray[np.int64] | None = None if is_identity else perm
-
-    d_sparse = lgb.Dataset(
-        _strip_explicit_zeros_f64(train_mat[:, sparse_cols]),
+    dtrain = _build_streamed_lgb_dataset(
+        lgb,
+        n_rows=train_features.n_rows,
+        n_cols=n_cols,
+        chunk_fn=lambda a, b: _prep_slice(train_mat, slice(a, b)),
+        sample_fn=lambda idx: _prep_slice(train_mat, idx),
         label=train_label,
         weight=train_weight,
         init_score=train_init_score,
-        params=dict(dataset_params),
-        free_raw_data=True,
-    ).construct()
-    d_labs = lgb.Dataset(
-        _LabDenseSequence(train_mat),
-        label=train_label,
-        weight=train_weight,
-        init_score=train_init_score,
-        params=dict(dataset_params),
-        free_raw_data=True,
-    ).construct()
+        dataset_params=dataset_params,
+        chunk_rows=chunk_rows,
+        n_dense_sample_cols=int(lab_cols.size),
+    )
     dval = None
-    if val_mat is not None:
-        v_sparse = lgb.Dataset(
-            _strip_explicit_zeros_f64(val_mat[:, sparse_cols]),
+    if val_features is not None and val_label is not None:
+        val_mat = val_features.to_csr()
+        dval = _build_streamed_lgb_dataset(
+            lgb,
+            n_rows=val_features.n_rows,
+            n_cols=n_cols,
+            chunk_fn=lambda a, b: _prep_slice(val_mat, slice(a, b)),
+            sample_fn=lambda idx: _prep_slice(val_mat, idx),
             label=val_label,
             weight=val_weight,
             init_score=val_init_score,
-            reference=d_sparse,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
-        v_labs = lgb.Dataset(
-            _LabDenseSequence(val_mat),
-            label=val_label,
-            weight=val_weight,
-            init_score=val_init_score,
-            reference=d_labs,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            v_sparse.add_features_from(v_labs)
-        dval = v_sparse
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        d_sparse.add_features_from(d_labs)
-    return d_sparse, dval, feature_perm
+            dataset_params=dataset_params,
+            reference=dtrain,
+            chunk_rows=chunk_rows,
+            n_dense_sample_cols=int(lab_cols.size),
+        )
+    return dtrain, dval, None
 
 
 def _lightgbm_predict_rows(

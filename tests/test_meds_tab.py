@@ -779,8 +779,9 @@ def test_large_scale_gbdt_streaming_and_hybrid_parity(
     monkeypatch.undo()
     assert np.max(np.abs(p_xgb_mono - p_xgb_stream)) < 1e-6
 
-    # 2. LightGBM monolithic vs forced hybrid Sequence + add_features_from + save/load + importance:
+    # 2. LightGBM monolithic vs forced streamed CSR + sparse=True + save/load + importance:
     lgb_spec = pg.LightGBM(n_trees=20, num_leaves=15, learning_rate=0.1)
+    monkeypatch.setattr(lightgbm_mod, "_SPARSE_CELL_THRESHOLD", 0)
     res_lgb_mono = pg.develop(problem, data, estimator=lgb_spec, split=sp, seed=42)
     p_lgb_mono = (
         pg.predict(res_lgb_mono.model, data, label="train").to_arrow().column("risk").to_numpy()
@@ -802,3 +803,115 @@ def test_large_scale_gbdt_streaming_and_hybrid_parity(
     assert res_lgb_mono.model.fitted_estimator.importance() == pytest.approx(
         loaded_lgb.fitted_estimator.importance(), rel=1e-12
     )
+
+
+@pytest.mark.lightgbm
+def test_lightgbm_streamed_validation_with_constant_and_empty_cols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: binary LightGBM streamed CSR aligns validation mappers with sparse=True."""
+    rng = np.random.default_rng(19)
+    n_tr, n_va = 400, 100
+    n_sp, n_lab = 12, 8
+    x_tr = np.zeros((n_tr, n_sp + n_lab), dtype=np.float64)
+    x_va = np.zeros((n_va, n_sp + n_lab), dtype=np.float64)
+    x_tr[:, 0] = 1.0  # constant 1.0 sparse col
+    x_va[:, 0] = 1.0
+    x_tr[:, 2:n_sp] = (rng.random((n_tr, n_sp - 2)) < 0.1).astype(np.float64)
+    x_va[:, 2:n_sp] = (rng.random((n_va, n_sp - 2)) < 0.1).astype(np.float64)
+    x_tr[:, n_sp + 1 :] = np.where(
+        rng.random((n_tr, n_lab - 1)) < 0.2, rng.normal(size=(n_tr, n_lab - 1)), 0.0
+    )
+    x_va[:, n_sp + 1 :] = np.where(
+        rng.random((n_va, n_lab - 1)) < 0.2, rng.normal(size=(n_va, n_lab - 1)), 0.0
+    )
+    ref_rows = [
+        {
+            "covariate_id": 500 + j,
+            "name": f"c{j}",
+            "analysis": "Concepts" if j < n_sp else "MeasurementValues",
+            "concept_id": 500 + j,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -30,
+            "window_end": -1,
+            "is_binary": j == 0,
+            "missing_means_zero": j < n_sp,
+        }
+        for j in range(n_sp + n_lab)
+    ]
+    ref = pa.Table.from_pylist(ref_rows, schema=reference_schema())
+    f_tr = Features.from_csr(csr_matrix(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
+    f_va = Features.from_csr(csr_matrix(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
+    y_tr = rng.random(n_tr) < (0.15 + 0.3 * x_tr[:, 2])
+    y_va = rng.random(n_va) < (0.15 + 0.3 * x_va[:, 2])
+    td_va = TrainingData(
+        features=f_va,
+        outcome=y_va,
+        days_at_risk=np.full(n_va, 365, dtype=np.int64),
+        validation=None,
+        seed=1,
+        threads=2,
+    )
+    td_tr = TrainingData(
+        features=f_tr,
+        outcome=y_tr,
+        days_at_risk=np.full(n_tr, 365, dtype=np.int64),
+        validation=td_va,
+        seed=1,
+        threads=2,
+    )
+    spec = pg.LightGBM(n_trees=20, num_leaves=15, learning_rate=0.1, early_stopping_rounds=5)
+
+    monkeypatch.setattr(lightgbm_mod, "_SPARSE_CELL_THRESHOLD", 0)
+    p_mono = spec.fit(td_tr).predict_risk(f_va)
+    monkeypatch.setattr(lightgbm_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
+    p_stream = spec.fit(td_tr).predict_risk(f_va)
+    monkeypatch.undo()
+
+    assert np.max(np.abs(p_mono - p_stream)) < 1e-12
+
+    # Also exercise the subsampled column-binning branch (sample_cnt < n_rows).
+    lgb = lightgbm_mod._lightgbm()
+    dp_sub = {
+        "zero_as_missing": False,
+        "feature_pre_filter": False,
+        "is_enable_sparse": True,
+        "force_row_wise": True,
+        "deterministic": True,
+        "data_random_seed": 7,
+        "bin_construct_sample_cnt": 150,
+        "num_threads": 2,
+        "verbose": -1,
+    }
+    csr_tr = f_tr.to_csr().astype(np.float64)
+    csr_va = f_va.to_csr().astype(np.float64)
+    d_tr = lightgbm_mod._build_streamed_lgb_dataset(
+        lgb,
+        n_rows=n_tr,
+        n_cols=n_sp + n_lab,
+        chunk_fn=lambda a, b: csr_tr[a:b],
+        sample_fn=lambda idx: csr_tr[idx],
+        label=y_tr.astype(np.float32),
+        dataset_params=dp_sub,
+        chunk_rows=100,
+    )
+    d_va = lightgbm_mod._build_streamed_lgb_dataset(
+        lgb,
+        n_rows=n_va,
+        n_cols=n_sp + n_lab,
+        chunk_fn=lambda a, b: csr_va[a:b],
+        sample_fn=lambda idx: csr_va[idx],
+        label=y_va.astype(np.float32),
+        dataset_params=dp_sub,
+        reference=d_tr,
+        chunk_rows=50,
+    )
+    booster = lgb.train(
+        {**dp_sub, "objective": "binary", "num_leaves": 15},
+        d_tr,
+        num_boost_round=5,
+        valid_sets=[d_va],
+        valid_names=["val"],
+    )
+    assert booster.num_trees() == 5

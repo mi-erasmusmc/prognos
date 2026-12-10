@@ -420,10 +420,10 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
 
 
 @pytest.mark.lightgbm
-def test_survival_lightgbm_hybrid_sequence_matches_monolithic(
+def test_survival_lightgbm_streamed_csr_matches_monolithic_with_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Forced hybrid Sequence + add_features_from matches monolithic SurvivalLightGBM."""
+    """Streamed CSR path aligns validation bin mappers even with sparse/constant/all-NaN cols."""
     data = _synthetic_survival_data(n=240, seed=21, max_follow_up=365, with_labs=True)
     spec = pg.SurvivalLightGBM(
         method="discrete", n_intervals=5, n_trees=20, num_leaves=15, learning_rate=0.1
@@ -438,15 +438,18 @@ def test_survival_lightgbm_hybrid_sequence_matches_monolithic(
     )
 
     monkeypatch.setattr(sb_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
-    res_hyb = pg.develop(SURV_PROBLEM, data, estimator=spec, horizons=[180, 365], split=sp, seed=4)
-    p_hyb = (
-        pg.predict(res_hyb.model, data, horizons=[180, 365], label="train")
+    monkeypatch.setattr(sb_mod, "_SPARSE_CELL_THRESHOLD", 0)
+    res_stream = pg.develop(
+        SURV_PROBLEM, data, estimator=spec, horizons=[180, 365], split=sp, seed=4
+    )
+    p_stream = (
+        pg.predict(res_stream.model, data, horizons=[180, 365], label="train")
         .to_arrow()
         .column("risk_365")
         .to_numpy()
     )
-    save_dir = tmp_path / "slgb_hybrid"
-    res_hyb.model.save(save_dir)
+    save_dir = tmp_path / "slgb_streamed"
+    res_stream.model.save(save_dir)
     loaded = pg.Model.load(save_dir)
     p_loaded = (
         pg.predict(loaded, data, horizons=[180, 365], label="train")
@@ -456,11 +459,97 @@ def test_survival_lightgbm_hybrid_sequence_matches_monolithic(
     )
     monkeypatch.undo()
 
-    assert np.max(np.abs(p_mono - p_hyb)) < 1e-12
-    assert np.max(np.abs(p_hyb - p_loaded)) == 0.0
+    assert np.max(np.abs(p_mono - p_stream)) < 1e-12
+    assert np.max(np.abs(p_stream - p_loaded)) == 0.0
     assert res_mono.model.fitted_estimator.importance() == pytest.approx(
         loaded.fitted_estimator.importance(), rel=1e-12
     )
+
+
+@pytest.mark.lightgbm
+@pytest.mark.parametrize("method", ["discrete", "poisson"])
+def test_survival_lightgbm_streamed_validation_with_constant_and_empty_cols(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: streamed train+val with constant/zero/all-NaN cols + sparse=True never fails."""
+    rng = np.random.default_rng(77)
+    n_tr, n_va = 600, 150
+    n_sp, n_lab = 20, 15
+    # Include constant-1.0 sparse col, all-zero sparse col, sparse counts, labs & all-NaN lab.
+    x_tr = np.zeros((n_tr, n_sp + n_lab), dtype=np.float64)
+    x_va = np.zeros((n_va, n_sp + n_lab), dtype=np.float64)
+    x_tr[:, 0] = (
+        1.0  # constant 1.0 (previously triggered num_groups mismatch in add_features_from!)
+    )
+    x_va[:, 0] = 1.0
+    # col 1 stays all 0.0
+    x_tr[:, 2:n_sp] = (rng.random((n_tr, n_sp - 2)) < 0.08).astype(np.float64) * rng.integers(
+        1, 5, size=(n_tr, n_sp - 2)
+    )
+    x_va[:, 2:n_sp] = (rng.random((n_va, n_sp - 2)) < 0.08).astype(np.float64) * rng.integers(
+        1, 5, size=(n_va, n_sp - 2)
+    )
+    # Labs: col n_sp stays all-missing (absent), rest 15% observed
+    lab_tr = np.where(rng.random((n_tr, n_lab - 1)) < 0.15, rng.normal(size=(n_tr, n_lab - 1)), 0.0)
+    lab_va = np.where(rng.random((n_va, n_lab - 1)) < 0.15, rng.normal(size=(n_va, n_lab - 1)), 0.0)
+    x_tr[:, n_sp + 1 :] = lab_tr
+    x_va[:, n_sp + 1 :] = lab_va
+
+    ref_rows = [
+        {
+            "covariate_id": 1000 + j,
+            "name": f"f{j}",
+            "analysis": "Concepts" if j < n_sp else "MeasurementValues",
+            "concept_id": 1000 + j,
+            "unit_concept_id": None,
+            "value_concept_id": None,
+            "window_start": -365,
+            "window_end": -1,
+            "is_binary": j == 0,
+            "missing_means_zero": j < n_sp,
+        }
+        for j in range(n_sp + n_lab)
+    ]
+    ref = pa.Table.from_pylist(ref_rows, schema=reference_schema())
+    f_tr = Features.from_csr(csr_matrix(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
+    f_va = Features.from_csr(csr_matrix(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
+
+    days_tr = rng.integers(10, 366, size=n_tr, dtype=np.int64)
+    days_va = rng.integers(10, 366, size=n_va, dtype=np.int64)
+    y_tr = rng.random(n_tr) < (0.05 + 0.15 * (x_tr[:, 2] > 0))
+    y_va = rng.random(n_va) < (0.05 + 0.15 * (x_va[:, 2] > 0))
+
+    td_va = TrainingData(
+        features=f_va, outcome=y_va, days_at_risk=days_va, validation=None, seed=1, threads=2
+    )
+    td_tr = TrainingData(
+        features=f_tr, outcome=y_tr, days_at_risk=days_tr, validation=td_va, seed=1, threads=2
+    )
+
+    # Uniform binning creates equal-width intervals -> constant log_width time column too!
+    spec = pg.SurvivalLightGBM(
+        method=method,  # type: ignore[arg-type]
+        n_intervals=5,
+        binning="uniform",
+        n_trees=20,
+        num_leaves=15,
+        learning_rate=0.1,
+        early_stopping_rounds=5,
+    )
+    # Monolithic baseline (with sparse=True enabled)
+    monkeypatch.setattr(sb_mod, "_SPARSE_CELL_THRESHOLD", 0)
+    fit_mono = spec.fit(td_tr)
+    r_mono = fit_mono.predict_risk(f_va, horizons=[90, 180, 365])
+
+    # Streamed CSR path (with sparse=True enabled and tiny dense cap)
+    monkeypatch.setattr(sb_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
+    fit_stream = spec.fit(td_tr)
+    r_stream = fit_stream.predict_risk(f_va, horizons=[90, 180, 365])
+    monkeypatch.undo()
+
+    assert np.all(np.isfinite(r_stream))
+    assert np.all((r_stream >= 0.0) & (r_stream <= 1.0))
+    assert np.max(np.abs(r_mono - r_stream)) < 1e-12
 
 
 @pytest.mark.boosting
