@@ -29,6 +29,13 @@ if "PYTEST_XDIST_WORKER" in os.environ:
 
 import pytest
 
+if importlib.util.find_spec("hypothesis") is not None:
+    from hypothesis import settings as _hypothesis_settings
+
+    # Avoid spurious 200 ms deadline flakes from cold imports on contended CI/xdist workers.
+    _hypothesis_settings.register_profile("default", deadline=None)
+    _hypothesis_settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
+
 import prognos as pg
 from prognos._errors import DatabaseError
 from prognos.covariates import Concepts, Covariates, Demographics, Window
