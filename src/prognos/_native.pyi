@@ -528,11 +528,60 @@ def impute_csr(
     indptr: NDArray[Any],
     indices: NDArray[Any],
     data: NDArray[Any],
+    fill_cols: NDArray[np.int64],
+    fill_vals: NDArray[np.float64],
+    ind_cols: NDArray[np.int64],
+    n_cols: int,
+    n_out_cols: int,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def log_transform_csr(
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    apply_mask: NDArray[np.bool_],
+) -> NDArray[Any]: ...
+def fit_presence_indicators_csr(
+    indices: NDArray[Any],
+    data: NDArray[Any],
     n_rows: int,
     n_cols: int,
+    candidate_kind: NDArray[np.uint8],
+) -> NDArray[np.uint8]: ...
+def apply_presence_indicators_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    src_cols: NDArray[np.int64],
+    ind_cols: NDArray[np.int64],
+    emit_on_zero: NDArray[np.bool_],
+    n_cols: int,
+    n_out_cols: int,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def fit_quantile_splines_csr(
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_rows: int,
+    n_cols: int,
+    candidate_cols: NDArray[np.int64],
     missing_means_zero: NDArray[np.bool_],
-    strategy: str,
-) -> tuple[NDArray[np.int64], NDArray[np.float64]]: ...
+    bins: int,
+    min_observations: int,
+    q_low: float,
+    q_high: float,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]: ...
+def apply_quantile_splines_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    src_cols: NDArray[np.int64],
+    edge_offsets: NDArray[np.int64],
+    edges: NDArray[np.float64],
+    centers: NDArray[np.float64],
+    out_col_starts: NDArray[np.int64],
+    old_to_new_col: NDArray[np.int64],
+    missing_means_zero: NDArray[np.bool_],
+    n_cols: int,
+    n_out_cols: int,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def simd_tier() -> str: ...
 def csr_matvec_f64(
     indptr: NDArray[Any],

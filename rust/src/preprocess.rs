@@ -1452,3 +1452,1444 @@ pub(crate) fn log_transform_csr<'py>(
         }
     }
 }
+
+const PLE_EPS: f64 = 1e-7;
+
+trait OutVal: Copy + Send + Sync {
+    const ONE: Self;
+    fn from_f64(v: f64) -> Self;
+}
+
+impl OutVal for f32 {
+    const ONE: Self = 1.0_f32;
+
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+}
+
+impl OutVal for f64 {
+    const ONE: Self = 1.0_f64;
+
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+}
+
+type SplineFitOut<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+);
+
+type PresenceStatsChunk = (Vec<u32>, Vec<u32>, Vec<f64>, Vec<f64>);
+
+fn presence_stats_typed<I: IdxVal, V: ScalarVal>(
+    indices: &[I],
+    data: &[V],
+    candidate_kind: &[u8],
+    n_cols: usize,
+) -> (Vec<i64>, Vec<i64>, Vec<f64>, Vec<f64>) {
+    let nnz = data.len();
+    const MAX_CHUNK: usize = 512_000;
+
+    let scan_chunk = |start: usize, end: usize| -> PresenceStatsChunk {
+        let mut stored = vec![0_u32; n_cols];
+        let mut nz = vec![0_u32; n_cols];
+        let mut low = vec![f64::INFINITY; n_cols];
+        let mut high = vec![f64::NEG_INFINITY; n_cols];
+        for (&idx, &val) in indices[start..end].iter().zip(data[start..end].iter()) {
+            let c = idx.as_usize();
+            let kind = candidate_kind[c];
+            if kind == 0 {
+                continue;
+            }
+            stored[c] += 1;
+            if kind == 1 {
+                let vf = val.to_f64();
+                if vf.is_finite() && vf != 0.0 {
+                    nz[c] += 1;
+                    if vf < low[c] {
+                        low[c] = vf;
+                    }
+                    if vf > high[c] {
+                        high[c] = vf;
+                    }
+                }
+            }
+        }
+        (stored, nz, low, high)
+    };
+
+    if nnz >= 200_000 && n_cols > 0 && n_cols <= 2_000_000 {
+        let bytes_per_worker = n_cols * 24;
+        let max_by_mem = (64_000_000 / bytes_per_worker.max(1)).max(1);
+        let n_threads = crate::simd::mem_bound_workers(32).min(max_by_mem);
+        let step = (nnz.div_ceil(n_threads)).clamp(32_768, MAX_CHUNK);
+        let ranges: Vec<(usize, usize)> = (0..nnz)
+            .step_by(step)
+            .map(|s| (s, (s + step).min(nnz)))
+            .collect();
+        let parts: Vec<PresenceStatsChunk> = ranges
+            .into_par_iter()
+            .map(|(s, e)| scan_chunk(s, e))
+            .collect();
+        let mut stored = vec![0_i64; n_cols];
+        let mut nz = vec![0_i64; n_cols];
+        let mut low = vec![f64::INFINITY; n_cols];
+        let mut high = vec![f64::NEG_INFINITY; n_cols];
+        for (ps, pnz, plo, phi) in parts {
+            for j in 0..n_cols {
+                if candidate_kind[j] == 0 {
+                    continue;
+                }
+                stored[j] += i64::from(ps[j]);
+                nz[j] += i64::from(pnz[j]);
+                if plo[j] < low[j] {
+                    low[j] = plo[j];
+                }
+                if phi[j] > high[j] {
+                    high[j] = phi[j];
+                }
+            }
+        }
+        (stored, nz, low, high)
+    } else {
+        let mut stored = vec![0_i64; n_cols];
+        let mut nz = vec![0_i64; n_cols];
+        let mut low = vec![f64::INFINITY; n_cols];
+        let mut high = vec![f64::NEG_INFINITY; n_cols];
+        for (&idx, &val) in indices.iter().zip(data.iter()) {
+            let c = idx.as_usize();
+            let kind = candidate_kind[c];
+            if kind == 0 {
+                continue;
+            }
+            stored[c] += 1;
+            if kind == 1 {
+                let vf = val.to_f64();
+                if vf.is_finite() && vf != 0.0 {
+                    nz[c] += 1;
+                    if vf < low[c] {
+                        low[c] = vf;
+                    }
+                    if vf > high[c] {
+                        high[c] = vf;
+                    }
+                }
+            }
+        }
+        (stored, nz, low, high)
+    }
+}
+
+/// Select columns that warrant binary presence (`1`: counts with >= 2 distinct non-zero
+/// values and `0 < nz < n_rows`) or recorded (`2`: unknown-absence columns with
+/// `0 < stored < n_rows`) indicators in a single parallel zero-transpose CSR scan.
+#[pyfunction]
+pub(crate) fn fit_presence_indicators_csr<'py>(
+    py: Python<'py>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    n_rows: usize,
+    n_cols: usize,
+    candidate_kind: PyReadonlyArray1<'_, u8>,
+) -> PyResult<Bound<'py, PyArray1<u8>>> {
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+    let kind_s = cow_slice(&candidate_kind);
+
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err("indices and data lengths differ"));
+    }
+    if kind_s.len() != n_cols {
+        return Err(PyValueError::new_err(
+            "candidate_kind length does not match n_cols",
+        ));
+    }
+
+    let selected = py.detach(|| {
+        if n_rows == 0 || n_cols == 0 {
+            return vec![0_u8; n_cols];
+        }
+        let (stored, nz, low, high) = match (&indices_v, &data_v) {
+            (IntSlice::I32(idx), ValSlice::F32(d)) => presence_stats_typed(idx, d, &kind_s, n_cols),
+            (IntSlice::I32(idx), ValSlice::F64(d)) => presence_stats_typed(idx, d, &kind_s, n_cols),
+            (IntSlice::I64(idx), ValSlice::F32(d)) => presence_stats_typed(idx, d, &kind_s, n_cols),
+            (IntSlice::I64(idx), ValSlice::F64(d)) => presence_stats_typed(idx, d, &kind_s, n_cols),
+        };
+        let n_rows_i64 = n_rows as i64;
+        (0..n_cols)
+            .map(|j| match kind_s[j] {
+                1 => {
+                    if nz[j] > 0 && nz[j] < n_rows_i64 && low[j] < high[j] {
+                        1_u8
+                    } else {
+                        0_u8
+                    }
+                }
+                2 => {
+                    if stored[j] > 0 && stored[j] < n_rows_i64 {
+                        2_u8
+                    } else {
+                        0_u8
+                    }
+                }
+                _ => 0_u8,
+            })
+            .collect()
+    });
+    Ok(PyArray1::from_vec(py, selected))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_presence_typed<P: IdxVal, I: IdxVal, V: ScalarVal + OutVal, O: IdxVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    col_map: &[i32],
+    ind_cols: &[usize],
+    emit_on_zero: &[bool],
+    inds_monotone: bool,
+    out_indptr: &[usize],
+    out_i: &mut [O],
+    out_d: &mut [V],
+) {
+    let n_rows = out_indptr.len() - 1;
+    let new_nnz = out_indptr[n_rows];
+
+    let fill_range = |r0: usize, r1: usize, slice_i: &mut [O], slice_d: &mut [V]| {
+        let mut dst = 0usize;
+        let mut row_inds: Vec<usize> = Vec::new();
+        for r in r0..r1 {
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            if inds_monotone {
+                for p in p0..p1 {
+                    slice_i[dst] = O::from_usize_checked(indices[p].as_usize());
+                    slice_d[dst] = data[p];
+                    dst += 1;
+                }
+                for p in p0..p1 {
+                    let c = indices[p].as_usize();
+                    let m = col_map[c];
+                    if m >= 0 {
+                        let mu = m as usize;
+                        if emit_on_zero[mu] || (!data[p].is_nan_val() && data[p].is_nonzero()) {
+                            slice_i[dst] = O::from_usize_checked(ind_cols[mu]);
+                            slice_d[dst] = V::ONE;
+                            dst += 1;
+                        }
+                    }
+                }
+            } else {
+                row_inds.clear();
+                for p in p0..p1 {
+                    let c = indices[p].as_usize();
+                    let v = data[p];
+                    slice_i[dst] = O::from_usize_checked(c);
+                    slice_d[dst] = v;
+                    dst += 1;
+                    let m = col_map[c];
+                    if m >= 0 {
+                        let mu = m as usize;
+                        if emit_on_zero[mu] || (!v.is_nan_val() && v.is_nonzero()) {
+                            row_inds.push(ind_cols[mu]);
+                        }
+                    }
+                }
+                if !row_inds.is_empty() {
+                    row_inds.sort_unstable();
+                    for &ic in &row_inds {
+                        slice_i[dst] = O::from_usize_checked(ic);
+                        slice_d[dst] = V::ONE;
+                        dst += 1;
+                    }
+                }
+            }
+        }
+    };
+
+    if new_nnz >= PARALLEL_THRESHOLD && n_rows > 64 {
+        let block_rows = (n_rows / 128).max(64);
+        let mut tasks = Vec::new();
+        let mut rem_i = out_i;
+        let mut rem_d = out_d;
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let r1 = (r0 + block_rows).min(n_rows);
+            let len = out_indptr[r1] - out_indptr[r0];
+            let (hi, ti) = rem_i.split_at_mut(len);
+            let (hd, td) = rem_d.split_at_mut(len);
+            rem_i = ti;
+            rem_d = td;
+            tasks.push((r0, r1, hi, hd));
+            r0 = r1;
+        }
+        tasks
+            .into_par_iter()
+            .for_each(|(r0, r1, si, sd)| fill_range(r0, r1, si, sd));
+    } else {
+        fill_range(0, n_rows, out_i, out_d);
+    }
+}
+
+/// Zero-transpose CSR binary presence/recorded indicator column append.
+///
+/// Copies every stored input entry verbatim and appends `1.0` at `ind_cols[m]` for each
+/// matching `src_cols[m]` entry (always when `emit_on_zero[m]` is true, else when non-zero),
+/// emitting a canonical sorted CSR preserving the input float dtype (f32 / f64).
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_presence_indicators_csr(
+    py: Python<'_>,
+    indptr: Bound<'_, PyAny>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    src_cols: PyReadonlyArray1<'_, i64>,
+    ind_cols: PyReadonlyArray1<'_, i64>,
+    emit_on_zero: PyReadonlyArray1<'_, bool>,
+    n_cols: usize,
+    n_out_cols: usize,
+) -> PyResult<CsrArraysOut> {
+    let indptr_h = IntArray::extract(&indptr, "indptr")?;
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indptr_v = indptr_h.view();
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+    let src_cols_s = cow_slice(&src_cols);
+    let ind_cols_s = cow_slice(&ind_cols);
+    let emit_zero_s = cow_slice(&emit_on_zero);
+
+    let n_rows = indptr_v.len().saturating_sub(1);
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err("indices and data lengths differ"));
+    }
+    let k = src_cols_s.len();
+    if ind_cols_s.len() != k || emit_zero_s.len() != k {
+        return Err(PyValueError::new_err(
+            "src_cols, ind_cols, and emit_on_zero lengths must match",
+        ));
+    }
+    if n_out_cols < n_cols {
+        return Err(PyValueError::new_err("n_out_cols must be >= n_cols"));
+    }
+    let mut col_map = vec![-1_i32; n_cols];
+    let mut ind_usize = Vec::with_capacity(k);
+    for m in 0..k {
+        let sc = src_cols_s[m];
+        let ic = ind_cols_s[m];
+        if sc < 0 || (sc as usize) >= n_cols {
+            return Err(PyValueError::new_err("src_cols entry out of bounds"));
+        }
+        if ic < 0 || (ic as usize) < n_cols || (ic as usize) >= n_out_cols {
+            return Err(PyValueError::new_err("ind_cols entry out of bounds"));
+        }
+        let scu = sc as usize;
+        if col_map[scu] >= 0 {
+            return Err(PyValueError::new_err("src_cols entries must be unique"));
+        }
+        col_map[scu] = m as i32;
+        ind_usize.push(ic as usize);
+    }
+    // Check if ind_cols is strictly increasing when visited in ascending src_col order.
+    let mut inds_monotone = true;
+    let mut prev_ic: Option<usize> = None;
+    for &m in &col_map {
+        if m >= 0 {
+            let ic = ind_usize[m as usize];
+            if let Some(p) = prev_ic {
+                if ic <= p {
+                    inds_monotone = false;
+                    break;
+                }
+            }
+            prev_ic = Some(ic);
+        }
+    }
+
+    let is_f32 = matches!(data_v, ValSlice::F32(_));
+    let (use_i32, out_indptr, out_i32, out_i64, out_f32, out_f64) = py.detach(|| {
+        let mut row_lens = vec![0usize; n_rows];
+
+        macro_rules! count_rows {
+            ($ip:expr, $idx:expr, $d:expr) => {{
+                let count_one = |r: usize| -> usize {
+                    let p0 = $ip[r].as_usize();
+                    let p1 = $ip[r + 1].as_usize();
+                    let mut added = 0usize;
+                    for p in p0..p1 {
+                        let m = col_map[$idx[p].as_usize()];
+                        if m >= 0 {
+                            let mu = m as usize;
+                            if emit_zero_s[mu] || (!$d[p].is_nan_val() && $d[p].is_nonzero()) {
+                                added += 1;
+                            }
+                        }
+                    }
+                    (p1 - p0) + added
+                };
+                if data_v.len() >= PARALLEL_THRESHOLD && n_rows > 64 {
+                    row_lens
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(r, slot)| *slot = count_one(r));
+                } else {
+                    for (r, slot) in row_lens.iter_mut().enumerate() {
+                        *slot = count_one(r);
+                    }
+                }
+            }};
+        }
+
+        match (&indptr_v, &indices_v, &data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+        }
+
+        let mut out_indptr = vec![0usize; n_rows + 1];
+        let mut acc = 0usize;
+        for (r, &len) in row_lens.iter().enumerate() {
+            acc += len;
+            out_indptr[r + 1] = acc;
+        }
+        let new_nnz = acc;
+        let use_i32 = new_nnz.max(n_out_cols) <= i32::MAX as usize;
+
+        macro_rules! dispatch_fill {
+            ($out_i:expr, $out_d:expr, $d:expr) => {
+                match (&indptr_v, &indices_v) {
+                    (IntSlice::I32(ip), IntSlice::I32(idx)) => apply_presence_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &col_map,
+                        &ind_usize,
+                        &emit_zero_s,
+                        inds_monotone,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I64(ip), IntSlice::I32(idx)) => apply_presence_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &col_map,
+                        &ind_usize,
+                        &emit_zero_s,
+                        inds_monotone,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I32(ip), IntSlice::I64(idx)) => apply_presence_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &col_map,
+                        &ind_usize,
+                        &emit_zero_s,
+                        inds_monotone,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I64(ip), IntSlice::I64(idx)) => apply_presence_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &col_map,
+                        &ind_usize,
+                        &emit_zero_s,
+                        inds_monotone,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                }
+            };
+        }
+
+        match &data_v {
+            ValSlice::F32(d) => {
+                let mut out_f32 = vec![0.0_f32; new_nnz];
+                if use_i32 {
+                    let mut out_i32 = vec![0_i32; new_nnz];
+                    dispatch_fill!(&mut out_i32, &mut out_f32, d);
+                    (true, out_indptr, out_i32, Vec::new(), out_f32, Vec::new())
+                } else {
+                    let mut out_i64 = vec![0_i64; new_nnz];
+                    dispatch_fill!(&mut out_i64, &mut out_f32, d);
+                    (false, out_indptr, Vec::new(), out_i64, out_f32, Vec::new())
+                }
+            }
+            ValSlice::F64(d) => {
+                let mut out_f64 = vec![0.0_f64; new_nnz];
+                if use_i32 {
+                    let mut out_i32 = vec![0_i32; new_nnz];
+                    dispatch_fill!(&mut out_i32, &mut out_f64, d);
+                    (true, out_indptr, out_i32, Vec::new(), Vec::new(), out_f64)
+                } else {
+                    let mut out_i64 = vec![0_i64; new_nnz];
+                    dispatch_fill!(&mut out_i64, &mut out_f64, d);
+                    (false, out_indptr, Vec::new(), out_i64, Vec::new(), out_f64)
+                }
+            }
+        }
+    });
+
+    let (py_indptr, py_indices) = if use_i32 {
+        let ip: Vec<i32> = out_indptr.into_iter().map(|v| v as i32).collect();
+        (
+            PyArray1::from_vec(py, ip).into_any().unbind(),
+            PyArray1::from_vec(py, out_i32).into_any().unbind(),
+        )
+    } else {
+        let ip: Vec<i64> = out_indptr.into_iter().map(|v| v as i64).collect();
+        (
+            PyArray1::from_vec(py, ip).into_any().unbind(),
+            PyArray1::from_vec(py, out_i64).into_any().unbind(),
+        )
+    };
+    let py_data = if is_f32 {
+        PyArray1::from_vec(py, out_f32).into_any().unbind()
+    } else {
+        PyArray1::from_vec(py, out_f64).into_any().unbind()
+    };
+    Ok((py_indptr, py_indices, py_data))
+}
+
+#[inline(always)]
+fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let n = sorted.len();
+    debug_assert!(n >= 1);
+    let pos = p * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f64);
+        sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    }
+}
+
+#[inline(always)]
+fn eval_ple_bin(x: f64, lo: f64, hi: f64, inv_w: f64, med_b: f64) -> f64 {
+    let p = if x <= lo {
+        0.0
+    } else if x >= hi {
+        1.0
+    } else {
+        (x - lo) * inv_w
+    };
+    p - med_b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_splines_typed<I: IdxVal, V: ScalarVal>(
+    indices: &[I],
+    data: &[V],
+    n_rows: usize,
+    col_to_cand: &[i32],
+    cand_cols: &[usize],
+    cand_mmz: &[bool],
+    bins: usize,
+    min_observations: usize,
+    q_low: f64,
+    q_high: f64,
+) -> (Vec<i64>, Vec<i64>, Vec<f64>, Vec<f64>) {
+    let k = cand_cols.len();
+    if k == 0 || n_rows == 0 || data.is_empty() {
+        return (Vec::new(), vec![0_i64], Vec::new(), Vec::new());
+    }
+
+    // Pass 1: count stored / finite / finite-nonzero entries per candidate column.
+    let mut stored_cnt = vec![0usize; k];
+    let mut finite_cnt = vec![0usize; k];
+    let mut finite_nz_cnt = vec![0usize; k];
+    for (&idx, &val) in indices.iter().zip(data.iter()) {
+        let c = col_to_cand[idx.as_usize()];
+        if c >= 0 {
+            let cu = c as usize;
+            stored_cnt[cu] += 1;
+            let vf = val.to_f64();
+            if vf.is_finite() {
+                finite_cnt[cu] += 1;
+                if vf != 0.0 {
+                    finite_nz_cnt[cu] += 1;
+                }
+            }
+        }
+    }
+
+    let mut surv_cand: Vec<usize> = Vec::new();
+    let mut surv_sparse_mmz: Vec<bool> = Vec::new();
+    let mut cand_to_surv = vec![-1_i32; k];
+    let mut bucket_offsets: Vec<usize> = vec![0];
+    for c in 0..k {
+        let sparse_mmz = cand_mmz[c] && stored_cnt[c] < n_rows;
+        let need = if sparse_mmz {
+            finite_nz_cnt[c]
+        } else {
+            finite_cnt[c]
+        };
+        if need >= min_observations {
+            cand_to_surv[c] = surv_cand.len() as i32;
+            surv_cand.push(c);
+            surv_sparse_mmz.push(sparse_mmz);
+            bucket_offsets.push(*bucket_offsets.last().unwrap() + need);
+        }
+    }
+    let n_surv = surv_cand.len();
+    if n_surv == 0 {
+        return (Vec::new(), vec![0_i64], Vec::new(), Vec::new());
+    }
+
+    // Pass 2: scatter surviving candidate values into contiguous per-column buckets.
+    let total_vals = *bucket_offsets.last().unwrap();
+    let mut buckets = vec![0.0_f64; total_vals];
+    let mut write_pos: Vec<usize> = bucket_offsets[..n_surv].to_vec();
+    for (&idx, &val) in indices.iter().zip(data.iter()) {
+        let c = col_to_cand[idx.as_usize()];
+        if c >= 0 {
+            let s = cand_to_surv[c as usize];
+            if s >= 0 {
+                let vf = val.to_f64();
+                let su = s as usize;
+                if vf.is_finite() && (!surv_sparse_mmz[su] || vf != 0.0) {
+                    let dst = write_pos[su];
+                    buckets[dst] = vf;
+                    write_pos[su] = dst + 1;
+                }
+            }
+        }
+    }
+
+    // Split buckets into disjoint mutable slices for parallel per-column sort & quantiles.
+    let mut slices: Vec<(usize, bool, &mut [f64])> = Vec::with_capacity(n_surv);
+    let mut rem = buckets.as_mut_slice();
+    for s in 0..n_surv {
+        let len = bucket_offsets[s + 1] - bucket_offsets[s];
+        let (head, tail) = rem.split_at_mut(len);
+        rem = tail;
+        slices.push((surv_cand[s], surv_sparse_mmz[s], head));
+    }
+
+    let fit_one = |(c, sparse_mmz, vals): (usize, bool, &mut [f64])| -> Option<(i64, Vec<f64>, f64)> {
+        vals.sort_unstable_by(f64::total_cmp);
+        let n = vals.len();
+        if n < 2 {
+            return None;
+        }
+        let mut raw_edges: Vec<f64> = Vec::with_capacity(bins + 1);
+        let center: f64;
+        if sparse_mmz {
+            center = 0.0;
+            let min_v = vals[0];
+            let max_v = vals[n - 1];
+            if min_v > 0.0 {
+                raw_edges.push(0.0);
+                let denom = (bins - 1) as f64;
+                for i in 0..bins {
+                    let p = q_low + (q_high - q_low) * (i as f64) / denom;
+                    raw_edges.push(quantile_sorted(vals, p));
+                }
+            } else if max_v < 0.0 {
+                let denom = (bins - 1) as f64;
+                for i in 0..bins {
+                    let p = q_low + (q_high - q_low) * (i as f64) / denom;
+                    raw_edges.push(quantile_sorted(vals, p));
+                }
+                raw_edges.push(0.0);
+            } else {
+                let denom = bins as f64;
+                for i in 0..=bins {
+                    let p = q_low + (q_high - q_low) * (i as f64) / denom;
+                    raw_edges.push(quantile_sorted(vals, p));
+                }
+            }
+        } else {
+            center = quantile_sorted(vals, 0.5);
+            let denom = bins as f64;
+            for i in 0..=bins {
+                let p = q_low + (q_high - q_low) * (i as f64) / denom;
+                raw_edges.push(quantile_sorted(vals, p));
+            }
+        }
+        let mut uniq: Vec<f64> = Vec::with_capacity(raw_edges.len());
+        for &e in &raw_edges {
+            if let Some(&prev) = uniq.last() {
+                let scale = e.abs().max(prev.abs()).max(1e-30);
+                if e - prev > 1e-12 * scale {
+                    uniq.push(e);
+                }
+            } else {
+                uniq.push(e);
+            }
+        }
+        if uniq.len() < 3 {
+            return None;
+        }
+        Some((cand_cols[c] as i64, uniq, center))
+    };
+
+    let results: Vec<Option<(i64, Vec<f64>, f64)>> =
+        if total_vals >= PARALLEL_THRESHOLD && n_surv > 1 {
+            slices.into_par_iter().map(fit_one).collect()
+        } else {
+            slices.into_iter().map(fit_one).collect()
+        };
+
+    let mut fitted_cols: Vec<i64> = Vec::new();
+    let mut edge_offsets: Vec<i64> = vec![0];
+    let mut edges: Vec<f64> = Vec::new();
+    let mut centers: Vec<f64> = Vec::new();
+    for item in results.into_iter().flatten() {
+        let (col, uniq, center) = item;
+        fitted_cols.push(col);
+        edges.extend_from_slice(&uniq);
+        edge_offsets.push(edges.len() as i64);
+        centers.push(center);
+    }
+    (fitted_cols, edge_offsets, edges, centers)
+}
+
+/// Fit centred quantile piecewise-linear (PLE) knots and centres on selected CSR columns.
+///
+/// Gathers only surviving candidate columns (zero full-matrix transpose) and sorts them
+/// in parallel with Rayon. Returns `(fitted_cols, edge_offsets, edges, centers)`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_quantile_splines_csr<'py>(
+    py: Python<'py>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    n_rows: usize,
+    n_cols: usize,
+    candidate_cols: PyReadonlyArray1<'_, i64>,
+    missing_means_zero: PyReadonlyArray1<'_, bool>,
+    bins: usize,
+    min_observations: usize,
+    q_low: f64,
+    q_high: f64,
+) -> PyResult<SplineFitOut<'py>> {
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+    let cand_s = cow_slice(&candidate_cols);
+    let mmz_s = cow_slice(&missing_means_zero);
+
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err("indices and data lengths differ"));
+    }
+    let k = cand_s.len();
+    if mmz_s.len() != k {
+        return Err(PyValueError::new_err(
+            "candidate_cols and missing_means_zero lengths must match",
+        ));
+    }
+    if bins < 2 {
+        return Err(PyValueError::new_err("bins must be >= 2"));
+    }
+    if min_observations < 2 {
+        return Err(PyValueError::new_err("min_observations must be >= 2"));
+    }
+    if !q_low.is_finite() || !q_high.is_finite() || q_low < 0.0 || q_high > 1.0 || q_low >= q_high
+    {
+        return Err(PyValueError::new_err(
+            "quantile_range must satisfy 0.0 <= q_low < q_high <= 1.0",
+        ));
+    }
+    let mut col_to_cand = vec![-1_i32; n_cols];
+    let mut cand_usize = Vec::with_capacity(k);
+    for (pos, &c) in cand_s.iter().enumerate() {
+        if c < 0 || (c as usize) >= n_cols {
+            return Err(PyValueError::new_err("candidate_cols entry out of bounds"));
+        }
+        let cu = c as usize;
+        if col_to_cand[cu] >= 0 {
+            return Err(PyValueError::new_err(
+                "candidate_cols entries must be unique",
+            ));
+        }
+        col_to_cand[cu] = pos as i32;
+        cand_usize.push(cu);
+    }
+
+    let (fitted_cols, edge_offsets, edges, centers) = py.detach(|| match (&indices_v, &data_v) {
+        (IntSlice::I32(idx), ValSlice::F32(d)) => fit_splines_typed(
+            idx,
+            d,
+            n_rows,
+            &col_to_cand,
+            &cand_usize,
+            &mmz_s,
+            bins,
+            min_observations,
+            q_low,
+            q_high,
+        ),
+        (IntSlice::I32(idx), ValSlice::F64(d)) => fit_splines_typed(
+            idx,
+            d,
+            n_rows,
+            &col_to_cand,
+            &cand_usize,
+            &mmz_s,
+            bins,
+            min_observations,
+            q_low,
+            q_high,
+        ),
+        (IntSlice::I64(idx), ValSlice::F32(d)) => fit_splines_typed(
+            idx,
+            d,
+            n_rows,
+            &col_to_cand,
+            &cand_usize,
+            &mmz_s,
+            bins,
+            min_observations,
+            q_low,
+            q_high,
+        ),
+        (IntSlice::I64(idx), ValSlice::F64(d)) => fit_splines_typed(
+            idx,
+            d,
+            n_rows,
+            &col_to_cand,
+            &cand_usize,
+            &mmz_s,
+            bins,
+            min_observations,
+            q_low,
+            q_high,
+        ),
+    });
+
+    Ok((
+        PyArray1::from_vec(py, fitted_cols),
+        PyArray1::from_vec(py, edge_offsets),
+        PyArray1::from_vec(py, edges),
+        PyArray1::from_vec(py, centers),
+    ))
+}
+
+struct CompiledSplines {
+    col_to_spline: Vec<i32>,
+    edge_offsets: Vec<usize>,
+    edges: Vec<f64>,
+    bin_offsets: Vec<usize>,
+    inv_widths: Vec<f64>,
+    ple_med: Vec<f64>,
+    out_col_starts: Vec<usize>,
+    splines_monotone: bool,
+    // Rare dense mmz=True with center != 0: sorted by src_col
+    zero_src_cols: Vec<usize>,
+    zero_offsets: Vec<usize>,
+    zero_out_cols: Vec<usize>,
+    zero_vals: Vec<f64>,
+}
+
+impl CompiledSplines {
+    #[inline(always)]
+    fn count_value_bins(&self, s: usize, x: f64) -> usize {
+        if x.is_nan() {
+            return 0;
+        }
+        let e0 = self.edge_offsets[s];
+        let b0 = self.bin_offsets[s];
+        let n_bins = self.bin_offsets[s + 1] - b0;
+        let mut cnt = 0usize;
+        for b in 0..n_bins {
+            let z = eval_ple_bin(
+                x,
+                self.edges[e0 + b],
+                self.edges[e0 + b + 1],
+                self.inv_widths[b0 + b],
+                self.ple_med[b0 + b],
+            );
+            if z.abs() > PLE_EPS {
+                cnt += 1;
+            }
+        }
+        cnt
+    }
+
+    #[inline(always)]
+    fn count_absent_zeros<I: IdxVal>(&self, row_cols: &[I]) -> usize {
+        let k = self.zero_src_cols.len();
+        if k == 0 {
+            return 0;
+        }
+        let rlen = row_cols.len();
+        if rlen == 0 {
+            return self.zero_out_cols.len();
+        }
+        let mut added = 0usize;
+        let mut lo = 0usize;
+        for f in 0..k {
+            let fc = self.zero_src_cols[f];
+            let rem = &row_cols[lo..];
+            match rem.binary_search_by_key(&fc, |c| c.as_usize()) {
+                Ok(pos) => {
+                    lo += pos + 1;
+                }
+                Err(pos) => {
+                    added += self.zero_offsets[f + 1] - self.zero_offsets[f];
+                    lo += pos;
+                }
+            }
+            if lo >= rlen {
+                added += self.zero_offsets[k] - self.zero_offsets[f + 1];
+                break;
+            }
+        }
+        added
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_splines_typed<P: IdxVal, I: IdxVal, V: ScalarVal + OutVal, O: IdxVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    compiled: &CompiledSplines,
+    old_to_new: &[i32],
+    keep_all_orig: bool,
+    out_indptr: &[usize],
+    out_i: &mut [O],
+    out_d: &mut [V],
+) {
+    let n_rows = out_indptr.len() - 1;
+    let new_nnz = out_indptr[n_rows];
+    let fast_append = compiled.splines_monotone && compiled.zero_src_cols.is_empty();
+
+    let fill_range = |r0: usize, r1: usize, slice_i: &mut [O], slice_d: &mut [V]| {
+        let mut dst = 0usize;
+        let mut row_bins: Vec<(usize, f64)> = Vec::new();
+        for r in r0..r1 {
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            // 1. Emit kept original entries in strictly increasing column order.
+            if keep_all_orig {
+                for p in p0..p1 {
+                    slice_i[dst] = O::from_usize_checked(indices[p].as_usize());
+                    slice_d[dst] = data[p];
+                    dst += 1;
+                }
+            } else {
+                for p in p0..p1 {
+                    let nc = old_to_new[indices[p].as_usize()];
+                    if nc >= 0 {
+                        slice_i[dst] = O::from_usize_checked(nc as usize);
+                        slice_d[dst] = data[p];
+                        dst += 1;
+                    }
+                }
+            }
+            // 2. Emit spline bin entries (>= n_kept_orig).
+            if fast_append {
+                for p in p0..p1 {
+                    let s = compiled.col_to_spline[indices[p].as_usize()];
+                    if s >= 0 {
+                        let x = data[p].to_f64();
+                        if x.is_nan() {
+                            continue;
+                        }
+                        let su = s as usize;
+                        let e0 = compiled.edge_offsets[su];
+                        let b0 = compiled.bin_offsets[su];
+                        let n_bins = compiled.bin_offsets[su + 1] - b0;
+                        let col_start = compiled.out_col_starts[su];
+                        for b in 0..n_bins {
+                            let z = eval_ple_bin(
+                                x,
+                                compiled.edges[e0 + b],
+                                compiled.edges[e0 + b + 1],
+                                compiled.inv_widths[b0 + b],
+                                compiled.ple_med[b0 + b],
+                            );
+                            if z.abs() > PLE_EPS {
+                                slice_i[dst] = O::from_usize_checked(col_start + b);
+                                slice_d[dst] = V::from_f64(z);
+                                dst += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                row_bins.clear();
+                for p in p0..p1 {
+                    let s = compiled.col_to_spline[indices[p].as_usize()];
+                    if s >= 0 {
+                        let x = data[p].to_f64();
+                        if x.is_nan() {
+                            continue;
+                        }
+                        let su = s as usize;
+                        let e0 = compiled.edge_offsets[su];
+                        let b0 = compiled.bin_offsets[su];
+                        let n_bins = compiled.bin_offsets[su + 1] - b0;
+                        let col_start = compiled.out_col_starts[su];
+                        for b in 0..n_bins {
+                            let z = eval_ple_bin(
+                                x,
+                                compiled.edges[e0 + b],
+                                compiled.edges[e0 + b + 1],
+                                compiled.inv_widths[b0 + b],
+                                compiled.ple_med[b0 + b],
+                            );
+                            if z.abs() > PLE_EPS {
+                                row_bins.push((col_start + b, z));
+                            }
+                        }
+                    }
+                }
+                if !compiled.zero_src_cols.is_empty() {
+                    let row_cols = &indices[p0..p1];
+                    let mut lo = 0usize;
+                    let k = compiled.zero_src_cols.len();
+                    for f in 0..k {
+                        let fc = compiled.zero_src_cols[f];
+                        let rem = &row_cols[lo..];
+                        match rem.binary_search_by_key(&fc, |c| c.as_usize()) {
+                            Ok(pos) => {
+                                lo += pos + 1;
+                            }
+                            Err(pos) => {
+                                let z0 = compiled.zero_offsets[f];
+                                let z1 = compiled.zero_offsets[f + 1];
+                                for zi in z0..z1 {
+                                    row_bins
+                                        .push((compiled.zero_out_cols[zi], compiled.zero_vals[zi]));
+                                }
+                                lo += pos;
+                            }
+                        }
+                        if lo >= row_cols.len() {
+                            let z0 = compiled.zero_offsets[f + 1];
+                            let z1 = compiled.zero_offsets[k];
+                            for zi in z0..z1 {
+                                row_bins.push((compiled.zero_out_cols[zi], compiled.zero_vals[zi]));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !row_bins.is_empty() {
+                    row_bins.sort_unstable_by_key(|&(col, _)| col);
+                    for &(col, z) in &row_bins {
+                        slice_i[dst] = O::from_usize_checked(col);
+                        slice_d[dst] = V::from_f64(z);
+                        dst += 1;
+                    }
+                }
+            }
+        }
+    };
+
+    if new_nnz >= PARALLEL_THRESHOLD && n_rows > 64 {
+        let block_rows = (n_rows / 128).max(64);
+        let mut tasks = Vec::new();
+        let mut rem_i = out_i;
+        let mut rem_d = out_d;
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let r1 = (r0 + block_rows).min(n_rows);
+            let len = out_indptr[r1] - out_indptr[r0];
+            let (hi, ti) = rem_i.split_at_mut(len);
+            let (hd, td) = rem_d.split_at_mut(len);
+            rem_i = ti;
+            rem_d = td;
+            tasks.push((r0, r1, hi, hd));
+            r0 = r1;
+        }
+        tasks
+            .into_par_iter()
+            .for_each(|(r0, r1, si, sd)| fill_range(r0, r1, si, sd));
+    } else {
+        fill_range(0, n_rows, out_i, out_d);
+    }
+}
+
+/// Zero-transpose parallel CSR expansion into centred sparse piecewise-linear (PLE) bins.
+///
+/// Emits kept original columns mapped via `old_to_new_col` followed by centred spline bins
+/// (`|z_b| > 1e-7`) starting at `out_col_starts[s]`, preserving input float dtype (f32 / f64)
+/// and emitting a canonical sorted CSR directly in two parallel passes.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_quantile_splines_csr(
+    py: Python<'_>,
+    indptr: Bound<'_, PyAny>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    src_cols: PyReadonlyArray1<'_, i64>,
+    edge_offsets: PyReadonlyArray1<'_, i64>,
+    edges: PyReadonlyArray1<'_, f64>,
+    centers: PyReadonlyArray1<'_, f64>,
+    out_col_starts: PyReadonlyArray1<'_, i64>,
+    old_to_new_col: PyReadonlyArray1<'_, i64>,
+    missing_means_zero: PyReadonlyArray1<'_, bool>,
+    n_cols: usize,
+    n_out_cols: usize,
+) -> PyResult<CsrArraysOut> {
+    let indptr_h = IntArray::extract(&indptr, "indptr")?;
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indptr_v = indptr_h.view();
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+    let src_cols_s = cow_slice(&src_cols);
+    let edge_off_s = cow_slice(&edge_offsets);
+    let edges_s = cow_slice(&edges);
+    let centers_s = cow_slice(&centers);
+    let out_starts_s = cow_slice(&out_col_starts);
+    let old_to_new_s = cow_slice(&old_to_new_col);
+    let mmz_s = cow_slice(&missing_means_zero);
+
+    let n_rows = indptr_v.len().saturating_sub(1);
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err("indices and data lengths differ"));
+    }
+    let m = src_cols_s.len();
+    if edge_off_s.len() != m + 1
+        || centers_s.len() != m
+        || out_starts_s.len() != m
+        || mmz_s.len() != m
+    {
+        return Err(PyValueError::new_err(
+            "spline parameter array lengths are inconsistent",
+        ));
+    }
+    if old_to_new_s.len() != n_cols {
+        return Err(PyValueError::new_err(
+            "old_to_new_col length does not match n_cols",
+        ));
+    }
+
+    let mut old_to_new_i32 = Vec::with_capacity(n_cols);
+    let mut keep_all_orig = true;
+    let mut n_kept_orig = 0usize;
+    let mut prev_new: i64 = -1;
+    for (j, &nc) in old_to_new_s.iter().enumerate() {
+        if nc < -1 || (nc >= 0 && (nc as usize) >= n_out_cols) {
+            return Err(PyValueError::new_err("old_to_new_col entry out of bounds"));
+        }
+        if nc >= 0 {
+            if nc <= prev_new {
+                return Err(PyValueError::new_err(
+                    "kept entries in old_to_new_col must be strictly increasing",
+                ));
+            }
+            prev_new = nc;
+            n_kept_orig = (nc as usize) + 1;
+            if nc as usize != j {
+                keep_all_orig = false;
+            }
+        } else {
+            keep_all_orig = false;
+        }
+        old_to_new_i32.push(nc as i32);
+    }
+
+    let mut col_to_spline = vec![-1_i32; n_cols];
+    let mut edge_offsets_u = Vec::with_capacity(m + 1);
+    let mut bin_offsets_u = Vec::with_capacity(m + 1);
+    let mut out_starts_u = Vec::with_capacity(m);
+    let mut inv_widths: Vec<f64> = Vec::new();
+    let mut ple_med: Vec<f64> = Vec::new();
+    edge_offsets_u.push(0usize);
+    bin_offsets_u.push(0usize);
+
+    if edge_off_s[0] != 0 || (edge_off_s[m] as usize) != edges_s.len() {
+        return Err(PyValueError::new_err(
+            "edge_offsets must start at 0 and end at len(edges)",
+        ));
+    }
+    for s in 0..m {
+        let sc = src_cols_s[s];
+        if sc < 0 || (sc as usize) >= n_cols {
+            return Err(PyValueError::new_err("src_cols entry out of bounds"));
+        }
+        let scu = sc as usize;
+        if col_to_spline[scu] >= 0 {
+            return Err(PyValueError::new_err("src_cols entries must be unique"));
+        }
+        col_to_spline[scu] = s as i32;
+
+        let e0 = edge_off_s[s];
+        let e1 = edge_off_s[s + 1];
+        if e0 < 0 || e1 < e0 || (e1 as usize) > edges_s.len() || (e1 - e0) < 3 {
+            return Err(PyValueError::new_err(
+                "each spline must have at least 3 edges",
+            ));
+        }
+        let e0u = e0 as usize;
+        let e1u = e1 as usize;
+        let n_bins = e1u - e0u - 1;
+        let start = out_starts_s[s];
+        if start < 0 || (start as usize) < n_kept_orig || (start as usize) + n_bins > n_out_cols {
+            return Err(PyValueError::new_err(
+                "out_col_starts entry out of bounds or overlaps kept columns",
+            ));
+        }
+        out_starts_u.push(start as usize);
+        edge_offsets_u.push(e1u);
+        bin_offsets_u.push(*bin_offsets_u.last().unwrap() + n_bins);
+
+        let center = centers_s[s];
+        for b in 0..n_bins {
+            let lo = edges_s[e0u + b];
+            let hi = edges_s[e0u + b + 1];
+            let w = hi - lo;
+            if !w.is_finite() || w <= 0.0 {
+                return Err(PyValueError::new_err(
+                    "spline edges must be strictly increasing finite numbers",
+                ));
+            }
+            let inv_w = 1.0 / w;
+            let med_p = if center <= lo {
+                0.0
+            } else if center >= hi {
+                1.0
+            } else {
+                (center - lo) * inv_w
+            };
+            inv_widths.push(inv_w);
+            ple_med.push(med_p);
+        }
+    }
+
+    // Check monotonicity of out_col_starts when visited in ascending src_col order,
+    // and precompute rare absent-zero entries for mmz=True columns with center != 0.
+    let mut splines_monotone = true;
+    let mut prev_end: usize = 0;
+    let mut zero_src_cols: Vec<usize> = Vec::new();
+    let mut zero_offsets: Vec<usize> = vec![0];
+    let mut zero_out_cols: Vec<usize> = Vec::new();
+    let mut zero_vals: Vec<f64> = Vec::new();
+    for (col_j, &s) in col_to_spline.iter().enumerate() {
+        if s >= 0 {
+            let su = s as usize;
+            let start = out_starts_u[su];
+            let n_bins = bin_offsets_u[su + 1] - bin_offsets_u[su];
+            if start < prev_end {
+                splines_monotone = false;
+            }
+            prev_end = prev_end.max(start + n_bins);
+
+            if mmz_s[su] {
+                let e0 = edge_offsets_u[su];
+                let b0 = bin_offsets_u[su];
+                let before = zero_out_cols.len();
+                for b in 0..n_bins {
+                    let z0 = eval_ple_bin(
+                        0.0,
+                        edges_s[e0 + b],
+                        edges_s[e0 + b + 1],
+                        inv_widths[b0 + b],
+                        ple_med[b0 + b],
+                    );
+                    if z0.abs() > PLE_EPS {
+                        zero_out_cols.push(start + b);
+                        zero_vals.push(z0);
+                    }
+                }
+                if zero_out_cols.len() > before {
+                    zero_src_cols.push(col_j);
+                    zero_offsets.push(zero_out_cols.len());
+                }
+            }
+        }
+    }
+
+    let compiled = CompiledSplines {
+        col_to_spline,
+        edge_offsets: edge_offsets_u,
+        edges: edges_s.to_vec(),
+        bin_offsets: bin_offsets_u,
+        inv_widths,
+        ple_med,
+        out_col_starts: out_starts_u,
+        splines_monotone,
+        zero_src_cols,
+        zero_offsets,
+        zero_out_cols,
+        zero_vals,
+    };
+
+    let is_f32 = matches!(data_v, ValSlice::F32(_));
+    let (use_i32, out_indptr, out_i32, out_i64, out_f32, out_f64) = py.detach(|| {
+        let mut row_lens = vec![0usize; n_rows];
+
+        macro_rules! count_rows {
+            ($ip:expr, $idx:expr, $d:expr) => {{
+                let count_one = |r: usize| -> usize {
+                    let p0 = $ip[r].as_usize();
+                    let p1 = $ip[r + 1].as_usize();
+                    let mut len = if keep_all_orig { p1 - p0 } else { 0usize };
+                    for p in p0..p1 {
+                        let c = $idx[p].as_usize();
+                        if !keep_all_orig && old_to_new_i32[c] >= 0 {
+                            len += 1;
+                        }
+                        let s = compiled.col_to_spline[c];
+                        if s >= 0 {
+                            len += compiled.count_value_bins(s as usize, $d[p].to_f64());
+                        }
+                    }
+                    if !compiled.zero_src_cols.is_empty() {
+                        len += compiled.count_absent_zeros(&$idx[p0..p1]);
+                    }
+                    len
+                };
+                if data_v.len() >= PARALLEL_THRESHOLD && n_rows > 64 {
+                    row_lens
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(r, slot)| *slot = count_one(r));
+                } else {
+                    for (r, slot) in row_lens.iter_mut().enumerate() {
+                        *slot = count_one(r);
+                    }
+                }
+            }};
+        }
+
+        match (&indptr_v, &indices_v, &data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F32(d)) => count_rows!(ip, idx, d),
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F64(d)) => count_rows!(ip, idx, d),
+        }
+
+        let mut out_indptr = vec![0usize; n_rows + 1];
+        let mut acc = 0usize;
+        for (r, &len) in row_lens.iter().enumerate() {
+            acc += len;
+            out_indptr[r + 1] = acc;
+        }
+        let new_nnz = acc;
+        let use_i32 = new_nnz.max(n_out_cols) <= i32::MAX as usize;
+
+        macro_rules! dispatch_fill {
+            ($out_i:expr, $out_d:expr, $d:expr) => {
+                match (&indptr_v, &indices_v) {
+                    (IntSlice::I32(ip), IntSlice::I32(idx)) => apply_splines_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &compiled,
+                        &old_to_new_i32,
+                        keep_all_orig,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I64(ip), IntSlice::I32(idx)) => apply_splines_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &compiled,
+                        &old_to_new_i32,
+                        keep_all_orig,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I32(ip), IntSlice::I64(idx)) => apply_splines_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &compiled,
+                        &old_to_new_i32,
+                        keep_all_orig,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I64(ip), IntSlice::I64(idx)) => apply_splines_typed(
+                        ip,
+                        idx,
+                        $d,
+                        &compiled,
+                        &old_to_new_i32,
+                        keep_all_orig,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                }
+            };
+        }
+
+        match &data_v {
+            ValSlice::F32(d) => {
+                let mut out_f32 = vec![0.0_f32; new_nnz];
+                if use_i32 {
+                    let mut out_i32 = vec![0_i32; new_nnz];
+                    dispatch_fill!(&mut out_i32, &mut out_f32, d);
+                    (true, out_indptr, out_i32, Vec::new(), out_f32, Vec::new())
+                } else {
+                    let mut out_i64 = vec![0_i64; new_nnz];
+                    dispatch_fill!(&mut out_i64, &mut out_f32, d);
+                    (false, out_indptr, Vec::new(), out_i64, out_f32, Vec::new())
+                }
+            }
+            ValSlice::F64(d) => {
+                let mut out_f64 = vec![0.0_f64; new_nnz];
+                if use_i32 {
+                    let mut out_i32 = vec![0_i32; new_nnz];
+                    dispatch_fill!(&mut out_i32, &mut out_f64, d);
+                    (true, out_indptr, out_i32, Vec::new(), Vec::new(), out_f64)
+                } else {
+                    let mut out_i64 = vec![0_i64; new_nnz];
+                    dispatch_fill!(&mut out_i64, &mut out_f64, d);
+                    (false, out_indptr, Vec::new(), out_i64, Vec::new(), out_f64)
+                }
+            }
+        }
+    });
+
+    let (py_indptr, py_indices) = if use_i32 {
+        let ip: Vec<i32> = out_indptr.into_iter().map(|v| v as i32).collect();
+        (
+            PyArray1::from_vec(py, ip).into_any().unbind(),
+            PyArray1::from_vec(py, out_i32).into_any().unbind(),
+        )
+    } else {
+        let ip: Vec<i64> = out_indptr.into_iter().map(|v| v as i64).collect();
+        (
+            PyArray1::from_vec(py, ip).into_any().unbind(),
+            PyArray1::from_vec(py, out_i64).into_any().unbind(),
+        )
+    };
+    let py_data = if is_f32 {
+        PyArray1::from_vec(py, out_f32).into_any().unbind()
+    } else {
+        PyArray1::from_vec(py, out_f64).into_any().unbind()
+    };
+    Ok((py_indptr, py_indices, py_data))
+}
+

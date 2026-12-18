@@ -25,15 +25,21 @@ if TYPE_CHECKING:
 __all__ = [
     "FittedImputation",
     "FittedLogTransform",
+    "FittedPresenceIndicators",
+    "FittedQuantileSplines",
     "FittedRemoval",
     "FittedScaling",
     "fit_impute",
     "fit_log_transform",
     "fit_normalize_max",
+    "fit_presence_indicators",
+    "fit_quantile_splines",
     "fit_remove_rare",
     "fit_remove_redundant",
     "load_imputation",
     "load_log_transform",
+    "load_presence_indicators",
+    "load_quantile_splines",
     "load_removal",
     "load_scaling",
 ]
@@ -1073,3 +1079,712 @@ def load_scaling(state: Mapping[str, Any]) -> FittedScaling:
             )
         )
     return FittedScaling(ids, [float(f) for f in factors])
+
+
+def _is_binary_flags(features: Features) -> NDArray[np.bool_]:
+    """Return per-column binary flags from reference metadata or matrix values."""
+    reference = features.reference
+    n_cols = features.shape[1]
+    if "is_binary" in reference.column_names:
+        return np.array(
+            [bool(flag) for flag in reference.column("is_binary").to_pylist()],
+            dtype=np.bool_,
+        )
+    matrix = features.to_csr()
+    is_binary = np.ones(n_cols, dtype=np.bool_)
+    if matrix.nnz:
+        non_one = matrix.data != 1.0
+        if bool(np.any(non_one)):
+            is_binary[matrix.indices[non_one]] = False
+    return is_binary
+
+
+class FittedPresenceIndicators(FittedStep):
+    """A fitted step that appends sparse binary presence/recorded indicator columns.
+
+    For count covariates (``kind == "present"``), emits ``1`` wherever the source value
+    is non-zero (and not NaN). For unknown-absence covariates (``kind == "recorded"``),
+    emits ``1`` wherever a value is stored, including an explicit recorded ``0``.
+    """
+
+    __slots__ = ("_indicators",)
+
+    def __init__(self, indicators: Sequence[Mapping[str, Any]]) -> None:
+        self._indicators = tuple(dict(row) for row in indicators)
+
+    def transform(self, features: Features) -> Features:
+        """Return features with sparse binary presence/recorded indicators appended."""
+        if not self._indicators:
+            return features
+        import pyarrow as pa
+        from scipy.sparse import coo_matrix, csr_matrix, hstack
+
+        ids = _covariate_ids(features)
+        position = {int(i): j for j, i in enumerate(ids.tolist())}
+        added = [
+            row
+            for row in self._indicators
+            if int(row["source_covariate_id"]) in position
+            and int(row["covariate_id"]) not in position
+        ]
+        if not added:
+            return features
+
+        matrix = features.to_csr()
+        n_rows, n_cols = matrix.shape
+        n_out_cols = n_cols + len(added)
+        reference = features.reference
+        schema_cols = set(reference.column_names)
+        ref_rows = [{k: v for k, v in row.items() if k in schema_cols} for row in added]
+        new_reference = pa.concat_tables(
+            [reference, pa.Table.from_pylist(ref_rows, reference.schema)]
+        )
+        events = getattr(features, "_events", None)
+        if events is not None:
+            events = events.append_static_columns(len(added))
+
+        if n_rows == 0 or matrix.nnz == 0:
+            empty = csr_matrix(
+                (matrix.data.copy(), matrix.indices.copy(), matrix.indptr.copy()),
+                shape=(n_rows, n_out_cols),
+            )
+            empty.has_sorted_indices = True
+            empty.has_canonical_format = True
+            return Features._from_canonical_csr(
+                empty, new_reference, row_ids=features.row_ids, events=events
+            )
+
+        src_cols_list = [position[int(row["source_covariate_id"])] for row in added]
+        native = native_module()
+        if (
+            native is not None
+            and matrix.has_sorted_indices
+            and len(set(src_cols_list)) == len(src_cols_list)
+        ):
+            src_cols = np.asarray(src_cols_list, dtype=np.int64)
+            ind_cols = np.arange(n_cols, n_out_cols, dtype=np.int64)
+            emit_on_zero = np.asarray([row["kind"] == "recorded" for row in added], dtype=np.bool_)
+            out_indptr, out_indices, out_data = native.apply_presence_indicators_csr(
+                matrix.indptr,
+                matrix.indices,
+                matrix.data,
+                src_cols,
+                ind_cols,
+                emit_on_zero,
+                n_cols,
+                n_out_cols,
+            )
+            extended = canonical_csr(out_indptr, out_indices, out_data, (n_rows, n_out_cols))
+            return Features._from_canonical_csr(
+                extended, new_reference, row_ids=features.row_ids, events=events
+            )
+
+        by_column = matrix.tocsc()
+        dtype = matrix.data.dtype
+        blocks = []
+        for row, src_j in zip(added, src_cols_list, strict=True):
+            start = int(by_column.indptr[src_j])
+            end = int(by_column.indptr[src_j + 1])
+            col_rows = by_column.indices[start:end]
+            if row["kind"] != "recorded":
+                vals = by_column.data[start:end]
+                mask = (~np.isnan(vals)) & (vals != 0.0)
+                col_rows = col_rows[mask]
+            col_rows_i64 = col_rows.astype(np.int64, copy=False)
+            blocks.append(
+                coo_matrix(
+                    (
+                        np.ones(col_rows_i64.size, dtype=dtype),
+                        (col_rows_i64, np.zeros(col_rows_i64.size, dtype=np.int64)),
+                    ),
+                    shape=(n_rows, 1),
+                    dtype=dtype,
+                )
+            )
+        combined = csr_matrix(hstack([matrix, *blocks], format="csr", dtype=dtype))
+        combined.sort_indices()
+        combined = canonical_csr(combined.indptr, combined.indices, combined.data, combined.shape)
+        return Features._from_canonical_csr(
+            combined, new_reference, row_ids=features.row_ids, events=events
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return the JSON-compatible state of this fitted presence-indicators step."""
+        return {"indicators": [dict(row) for row in self._indicators]}
+
+
+def fit_presence_indicators(features: Features, columns: str = "all") -> FittedPresenceIndicators:
+    """Select covariates that warrant sparse binary presence or recorded indicators."""
+    from prognos._db.covariates import covariate_id as hashed_id
+
+    matrix = features.to_csr()
+    n_rows, n_cols = matrix.shape
+    if n_rows == 0 or n_cols == 0:
+        return FittedPresenceIndicators(())
+
+    reference = features.reference
+    is_binary = _is_binary_flags(features)
+    unknown = _absence_is_unknown(features)
+    if "analysis" in reference.column_names:
+        is_demo = np.array(
+            [a == "Demographics" for a in reference.column("analysis").to_pylist()],
+            dtype=np.bool_,
+        )
+    else:
+        is_demo = np.zeros(n_cols, dtype=np.bool_)
+
+    candidate_kind = np.zeros(n_cols, dtype=np.uint8)
+    if columns in ("all", "counts"):
+        candidate_kind[(~is_binary) & (~unknown) & (~is_demo)] = 1
+    if columns in ("all", "measurements"):
+        candidate_kind[unknown] = 2
+    if not bool(np.any(candidate_kind)):
+        return FittedPresenceIndicators(())
+
+    native = native_module()
+    if native is not None:
+        selected = native.fit_presence_indicators_csr(
+            matrix.indices, matrix.data, n_rows, n_cols, candidate_kind
+        )
+    else:
+        selected = np.zeros(n_cols, dtype=np.uint8)
+        cand_idx = np.flatnonzero(candidate_kind)
+        by_column = _filter_csr_columns(matrix, cand_idx).tocsc()
+        for pos, j in enumerate(cand_idx.tolist()):
+            start = int(by_column.indptr[pos])
+            end = int(by_column.indptr[pos + 1])
+            stored = end - start
+            if stored == 0:
+                continue
+            kind = int(candidate_kind[j])
+            if kind == 2:
+                if 0 < stored < n_rows:
+                    selected[j] = 2
+            else:
+                vals = by_column.data[start:end].astype(np.float64, copy=False)
+                nz = vals[np.isfinite(vals) & (vals != 0.0)]
+                if 0 < nz.size < n_rows and float(nz.min()) < float(nz.max()):
+                    selected[j] = 1
+
+    chosen_idx = np.flatnonzero(selected)
+    if chosen_idx.size == 0:
+        return FittedPresenceIndicators(())
+
+    rows = reference.to_pylist()
+    indicators: list[dict[str, Any]] = []
+    for j in chosen_idx.tolist():
+        row = rows[j]
+        source_id = int(row["covariate_id"])
+        if int(selected[j]) == 2:
+            kind_str = "recorded"
+            ind_id = hashed_id(["PresenceIndicators.recorded", source_id])
+            ind_name = f"recorded: {row['name']}"
+        else:
+            kind_str = "present"
+            ind_id = hashed_id(["PresenceIndicators.present", source_id])
+            ind_name = f"present: {row['name']}"
+        indicators.append(
+            {
+                **row,
+                "covariate_id": ind_id,
+                "name": ind_name,
+                "analysis": "PresenceIndicators",
+                "is_binary": True,
+                "missing_means_zero": True,
+                "source_covariate_id": source_id,
+                "kind": kind_str,
+            }
+        )
+    return FittedPresenceIndicators(indicators)
+
+
+def load_presence_indicators(state: Mapping[str, Any]) -> FittedPresenceIndicators:
+    """Rebuild a `FittedPresenceIndicators` from its state."""
+    indicators = state.get("indicators")
+    if not isinstance(indicators, list) or not all(
+        isinstance(row, Mapping)
+        and isinstance(row.get("covariate_id"), int)
+        and not isinstance(row.get("covariate_id"), bool)
+        and isinstance(row.get("source_covariate_id"), int)
+        and not isinstance(row.get("source_covariate_id"), bool)
+        and row.get("kind") in ("present", "recorded")
+        for row in indicators
+    ):
+        raise DataError(
+            message(
+                "The fitted presence-indicators state is not a valid list of indicator rows.",
+                "The state is written by FittedStep.state and read back unchanged.",
+                "Load a model file written by prognos, without editing it.",
+                type(indicators).__name__,
+            )
+        )
+    return FittedPresenceIndicators(indicators)
+
+
+_PLE_EPS = 1e-7
+
+
+def _quantile_sorted(sorted_vals: NDArray[np.float64], p: float) -> float:
+    """Linear-interpolated quantile on a sorted 1D float64 array (matches Rust kernel)."""
+    n = int(sorted_vals.size)
+    pos = p * (n - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return float(sorted_vals[lo])
+    return float(sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def _dedup_edges(raw_edges: Sequence[float]) -> list[float]:
+    """Deduplicate monotonically non-decreasing knot edges with relative tolerance."""
+    uniq: list[float] = []
+    for e in raw_edges:
+        if uniq:
+            prev = uniq[-1]
+            scale = max(abs(e), abs(prev), 1e-30)
+            if e - prev > 1e-12 * scale:
+                uniq.append(float(e))
+        else:
+            uniq.append(float(e))
+    return uniq
+
+
+def _eval_ple_bin(x: float, lo: float, hi: float, inv_w: float, med_b: float) -> float:
+    """Evaluate one centred piecewise-linear bin at scalar ``x``."""
+    if x <= lo:
+        p = 0.0
+    elif x >= hi:
+        p = 1.0
+    else:
+        p = (x - lo) * inv_w
+    return p - med_b
+
+
+class FittedQuantileSplines(FittedStep):
+    """A fitted step expanding selected continuous covariates into centred PLE spline bins."""
+
+    __slots__ = ("_bin_rows", "_keep_linear", "_splines")
+
+    def __init__(
+        self,
+        splines: Sequence[Mapping[str, Any]],
+        *,
+        keep_linear: bool = True,
+    ) -> None:
+        normalized: list[dict[str, Any]] = []
+        all_bins: list[dict[str, Any]] = []
+        for entry in splines:
+            bins_tuple = tuple(dict(b) for b in entry["bins"])
+            normalized.append(
+                {
+                    "covariate_id": int(entry["covariate_id"]),
+                    "edges": tuple(float(e) for e in entry["edges"]),
+                    "center": float(entry["center"]),
+                    "missing_means_zero": bool(entry.get("missing_means_zero", False)),
+                    "bins": bins_tuple,
+                }
+            )
+            all_bins.extend(bins_tuple)
+        self._keep_linear = bool(keep_linear)
+        self._splines = tuple(normalized)
+        self._bin_rows = tuple(all_bins)
+
+    def transform(self, features: Features) -> Features:
+        """Return features with centred piecewise-linear spline bins appended."""
+        if not self._splines:
+            return features
+        import pyarrow as pa
+        from scipy.sparse import coo_matrix, csr_matrix, hstack
+
+        ids = _covariate_ids(features)
+        position = {int(i): j for j, i in enumerate(ids.tolist())}
+        matched: list[tuple[int, dict[str, Any]]] = []
+        seen_src: set[int] = set()
+        for entry in self._splines:
+            src_id = int(entry["covariate_id"])
+            src_j = position.get(src_id)
+            if src_j is None or src_id in seen_src:
+                continue
+            if any(int(b["covariate_id"]) in position for b in entry["bins"]):
+                continue
+            seen_src.add(src_id)
+            matched.append((src_j, entry))
+        if not matched:
+            return features
+
+        matrix = features.to_csr()
+        n_rows, n_cols = matrix.shape
+        reference = features.reference
+        schema_cols = set(reference.column_names)
+
+        if self._keep_linear:
+            keep_orig = np.arange(n_cols, dtype=np.intp)
+            old_to_new = np.arange(n_cols, dtype=np.int64)
+            kept_ref = reference
+            n_kept_orig = n_cols
+        else:
+            dropped_cols = {src_j for src_j, _ in matched}
+            keep_orig = np.array([j for j in range(n_cols) if j not in dropped_cols], dtype=np.intp)
+            old_to_new = np.full(n_cols, -1, dtype=np.int64)
+            old_to_new[keep_orig] = np.arange(keep_orig.size, dtype=np.int64)
+            kept_ref = reference.take(keep_orig)
+            n_kept_orig = int(keep_orig.size)
+
+        added_rows: list[dict[str, Any]] = []
+        out_starts: list[int] = []
+        edge_offsets: list[int] = [0]
+        all_edges: list[float] = []
+        centers: list[float] = []
+        mmz_flags: list[bool] = []
+        src_cols_list: list[int] = []
+        cursor = n_kept_orig
+        for src_j, entry in matched:
+            edges = entry["edges"]
+            n_bins = len(edges) - 1
+            src_cols_list.append(src_j)
+            out_starts.append(cursor)
+            cursor += n_bins
+            all_edges.extend(edges)
+            edge_offsets.append(len(all_edges))
+            centers.append(float(entry["center"]))
+            mmz_flags.append(bool(entry["missing_means_zero"]))
+            for b_row in entry["bins"]:
+                added_rows.append({k: v for k, v in b_row.items() if k in schema_cols})
+
+        n_added = len(added_rows)
+        n_out_cols = n_kept_orig + n_added
+        new_reference = pa.concat_tables(
+            [kept_ref, pa.Table.from_pylist(added_rows, reference.schema)]
+        )
+        events = getattr(features, "_events", None)
+        if events is not None:
+            if not self._keep_linear:
+                events = events.filter_columns(keep_orig)
+            events = events.append_static_columns(n_added)
+
+        if n_rows == 0:
+            empty = csr_matrix((0, n_out_cols), dtype=matrix.data.dtype)
+            empty.has_sorted_indices = True
+            empty.has_canonical_format = True
+            return Features._from_canonical_csr(
+                empty, new_reference, row_ids=features.row_ids, events=events
+            )
+
+        native = native_module()
+        if native is not None and matrix.has_sorted_indices:
+            out_indptr, out_indices, out_data = native.apply_quantile_splines_csr(
+                matrix.indptr,
+                matrix.indices,
+                matrix.data,
+                np.asarray(src_cols_list, dtype=np.int64),
+                np.asarray(edge_offsets, dtype=np.int64),
+                np.asarray(all_edges, dtype=np.float64),
+                np.asarray(centers, dtype=np.float64),
+                np.asarray(out_starts, dtype=np.int64),
+                old_to_new,
+                np.asarray(mmz_flags, dtype=np.bool_),
+                n_cols,
+                n_out_cols,
+            )
+            expanded = canonical_csr(out_indptr, out_indices, out_data, (n_rows, n_out_cols))
+            return Features._from_canonical_csr(
+                expanded, new_reference, row_ids=features.row_ids, events=events
+            )
+
+        dtype = matrix.data.dtype
+        base = matrix if self._keep_linear else _filter_csr_columns(matrix, keep_orig)
+        by_column = _filter_csr_columns(matrix, np.asarray(src_cols_list, dtype=np.intp)).tocsc()
+        block_rows: list[NDArray[np.int64]] = []
+        block_cols: list[NDArray[np.int64]] = []
+        block_vals: list[NDArray[Any]] = []
+        bin_offset = 0
+        for pos, (_, entry) in enumerate(matched):
+            edges = entry["edges"]
+            center = float(entry["center"])
+            mmz = bool(entry["missing_means_zero"])
+            n_bins = len(edges) - 1
+            start = int(by_column.indptr[pos])
+            end = int(by_column.indptr[pos + 1])
+            stored_rows = by_column.indices[start:end].astype(np.int64, copy=False)
+            stored_vals = by_column.data[start:end].astype(np.float64, copy=False)
+            valid = ~np.isnan(stored_vals)
+            obs_rows = stored_rows[valid]
+            obs_vals = stored_vals[valid]
+            absent_rows: NDArray[np.int64] | None = None
+            for b in range(n_bins):
+                lo = edges[b]
+                hi = edges[b + 1]
+                inv_w = 1.0 / (hi - lo)
+                med_p = _eval_ple_bin(center, lo, hi, inv_w, 0.0)
+                if obs_vals.size:
+                    p_obs = np.where(
+                        obs_vals <= lo,
+                        0.0,
+                        np.where(obs_vals >= hi, 1.0, (obs_vals - lo) * inv_w),
+                    )
+                    z_obs = p_obs - med_p
+                    keep_z = np.abs(z_obs) > _PLE_EPS
+                    if bool(np.any(keep_z)):
+                        r_keep = obs_rows[keep_z]
+                        block_rows.append(r_keep)
+                        block_cols.append(np.full(r_keep.size, bin_offset + b, dtype=np.int64))
+                        block_vals.append(z_obs[keep_z].astype(dtype, copy=False))
+                if mmz and stored_rows.size < n_rows:
+                    z0 = _eval_ple_bin(0.0, lo, hi, inv_w, med_p)
+                    if abs(z0) > _PLE_EPS:
+                        if absent_rows is None:
+                            present_mask = np.zeros(n_rows, dtype=np.bool_)
+                            present_mask[stored_rows] = True
+                            absent_rows = np.flatnonzero(~present_mask).astype(np.int64, copy=False)
+                        if absent_rows.size:
+                            block_rows.append(absent_rows)
+                            block_cols.append(
+                                np.full(absent_rows.size, bin_offset + b, dtype=np.int64)
+                            )
+                            block_vals.append(np.full(absent_rows.size, z0, dtype=dtype))
+            bin_offset += n_bins
+
+        if block_rows:
+            spline_block = coo_matrix(
+                (
+                    np.concatenate(block_vals),
+                    (np.concatenate(block_rows), np.concatenate(block_cols)),
+                ),
+                shape=(n_rows, n_added),
+                dtype=dtype,
+            ).tocsr()
+        else:
+            spline_block = csr_matrix((n_rows, n_added), dtype=dtype)
+        combined = csr_matrix(hstack([base, spline_block], format="csr", dtype=dtype))
+        combined.sort_indices()
+        combined = canonical_csr(combined.indptr, combined.indices, combined.data, combined.shape)
+        return Features._from_canonical_csr(
+            combined, new_reference, row_ids=features.row_ids, events=events
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return the JSON-compatible state of this fitted quantile-splines step."""
+        return {
+            "keep_linear": self._keep_linear,
+            "splines": [
+                {
+                    "covariate_id": int(entry["covariate_id"]),
+                    "edges": [float(e) for e in entry["edges"]],
+                    "center": float(entry["center"]),
+                    "missing_means_zero": bool(entry["missing_means_zero"]),
+                    "bins": [dict(b) for b in entry["bins"]],
+                }
+                for entry in self._splines
+            ],
+        }
+
+
+def fit_quantile_splines(
+    features: Features,
+    *,
+    bins: int = 8,
+    columns: str = "continuous",
+    keep_linear: bool = True,
+    min_observations: int = 50,
+    quantile_range: tuple[float, float] = (0.01, 0.99),
+) -> FittedQuantileSplines:
+    """Learn centred piecewise-linear quantile knots on selected training covariates."""
+    from prognos._db.covariates import covariate_id as hashed_id
+
+    matrix = features.to_csr()
+    n_rows, n_cols = matrix.shape
+    if n_rows == 0 or n_cols == 0 or matrix.nnz == 0:
+        return FittedQuantileSplines((), keep_linear=keep_linear)
+
+    reference = features.reference
+    is_binary = _is_binary_flags(features)
+    unknown = _absence_is_unknown(features)
+    if columns == "continuous":
+        if "analysis" in reference.column_names:
+            is_demo = np.array(
+                [a == "Demographics" for a in reference.column("analysis").to_pylist()],
+                dtype=np.bool_,
+            )
+        else:
+            is_demo = np.zeros(n_cols, dtype=np.bool_)
+        cand_mask = (~is_binary) & (unknown | is_demo)
+    else:
+        cand_mask = ~is_binary
+
+    cand_idx = np.flatnonzero(cand_mask).astype(np.int64, copy=False)
+    if cand_idx.size == 0:
+        return FittedQuantileSplines((), keep_linear=keep_linear)
+    cand_mmz = (~unknown[cand_idx]).astype(np.bool_, copy=False)
+    q_low, q_high = float(quantile_range[0]), float(quantile_range[1])
+
+    native = native_module()
+    fitted_specs: list[tuple[int, list[float], float]] = []
+    if native is not None:
+        fitted_cols, edge_offsets, flat_edges, centers = native.fit_quantile_splines_csr(
+            matrix.indices,
+            matrix.data,
+            n_rows,
+            n_cols,
+            cand_idx,
+            cand_mmz,
+            int(bins),
+            int(min_observations),
+            q_low,
+            q_high,
+        )
+        for s in range(int(fitted_cols.size)):
+            e0 = int(edge_offsets[s])
+            e1 = int(edge_offsets[s + 1])
+            fitted_specs.append(
+                (
+                    int(fitted_cols[s]),
+                    [float(e) for e in flat_edges[e0:e1].tolist()],
+                    float(centers[s]),
+                )
+            )
+    else:
+        by_column = _filter_csr_columns(matrix, cand_idx.astype(np.intp, copy=False)).tocsc()
+        for pos, j in enumerate(cand_idx.tolist()):
+            start = int(by_column.indptr[pos])
+            end = int(by_column.indptr[pos + 1])
+            stored = end - start
+            if stored == 0:
+                continue
+            raw_vals = by_column.data[start:end].astype(np.float64, copy=False)
+            mmz = bool(cand_mmz[pos])
+            sparse_mmz = mmz and stored < n_rows
+            if sparse_mmz:
+                vals = raw_vals[np.isfinite(raw_vals) & (raw_vals != 0.0)]
+            else:
+                vals = raw_vals[np.isfinite(raw_vals)]
+            if vals.size < min_observations:
+                continue
+            vals_sorted = np.sort(vals)
+            raw_edges: list[float] = []
+            if sparse_mmz:
+                center = 0.0
+                min_v = float(vals_sorted[0])
+                max_v = float(vals_sorted[-1])
+                if min_v > 0.0:
+                    raw_edges.append(0.0)
+                    denom = float(bins - 1)
+                    for i in range(bins):
+                        p = q_low + (q_high - q_low) * i / denom
+                        raw_edges.append(_quantile_sorted(vals_sorted, p))
+                elif max_v < 0.0:
+                    denom = float(bins - 1)
+                    for i in range(bins):
+                        p = q_low + (q_high - q_low) * i / denom
+                        raw_edges.append(_quantile_sorted(vals_sorted, p))
+                    raw_edges.append(0.0)
+                else:
+                    denom = float(bins)
+                    for i in range(bins + 1):
+                        p = q_low + (q_high - q_low) * i / denom
+                        raw_edges.append(_quantile_sorted(vals_sorted, p))
+            else:
+                center = _quantile_sorted(vals_sorted, 0.5)
+                denom = float(bins)
+                for i in range(bins + 1):
+                    p = q_low + (q_high - q_low) * i / denom
+                    raw_edges.append(_quantile_sorted(vals_sorted, p))
+            uniq = _dedup_edges(raw_edges)
+            if len(uniq) >= 3:
+                fitted_specs.append((j, uniq, center))
+
+    if not fitted_specs:
+        return FittedQuantileSplines((), keep_linear=keep_linear)
+
+    rows = reference.to_pylist()
+    splines: list[dict[str, Any]] = []
+    for col_j, edges, center in fitted_specs:
+        row = rows[col_j]
+        source_id = int(row["covariate_id"])
+        n_bins = len(edges) - 1
+        bin_rows = [
+            {
+                **row,
+                "covariate_id": hashed_id(["QuantileSplines.bin", source_id, b]),
+                "name": f"{row['name']} [spline {b + 1}/{n_bins}]",
+                "analysis": "QuantileSplines",
+                "is_binary": False,
+                "missing_means_zero": True,
+                "source_covariate_id": source_id,
+            }
+            for b in range(n_bins)
+        ]
+        splines.append(
+            {
+                "covariate_id": source_id,
+                "edges": edges,
+                "center": center,
+                "missing_means_zero": not bool(unknown[col_j]),
+                "bins": bin_rows,
+            }
+        )
+    return FittedQuantileSplines(splines, keep_linear=keep_linear)
+
+
+def load_quantile_splines(state: Mapping[str, Any]) -> FittedQuantileSplines:
+    """Rebuild a `FittedQuantileSplines` from its state."""
+    keep_linear = state.get("keep_linear", True)
+    splines = state.get("splines")
+    if not isinstance(keep_linear, bool) or not isinstance(splines, list):
+        raise DataError(
+            message(
+                "The fitted quantile-splines state has invalid keep_linear or splines fields.",
+                "The state is written by FittedStep.state and read back unchanged.",
+                "Load a model file written by prognos, without editing it.",
+                (type(keep_linear).__name__, type(splines).__name__),
+            )
+        )
+    for entry in splines:
+        if not isinstance(entry, Mapping):
+            raise DataError(
+                message(
+                    "Each fitted spline entry must be a mapping.",
+                    "The state is written by FittedStep.state and read back unchanged.",
+                    "Load a model file written by prognos, without editing it.",
+                    type(entry).__name__,
+                )
+            )
+        cid = entry.get("covariate_id")
+        edges = entry.get("edges")
+        center = entry.get("center")
+        bins = entry.get("bins")
+        mmz = entry.get("missing_means_zero", False)
+        if (
+            not isinstance(cid, int)
+            or isinstance(cid, bool)
+            or not isinstance(mmz, bool)
+            or not isinstance(center, int | float)
+            or isinstance(center, bool)
+            or not math.isfinite(center)
+            or not isinstance(edges, list)
+            or len(edges) < 3
+            or not all(
+                isinstance(e, int | float) and not isinstance(e, bool) and math.isfinite(e)
+                for e in edges
+            )
+            or not all(float(edges[i + 1]) > float(edges[i]) for i in range(len(edges) - 1))
+            or not isinstance(bins, list)
+            or len(bins) != len(edges) - 1
+            or not all(
+                isinstance(b, Mapping)
+                and isinstance(b.get("covariate_id"), int)
+                and not isinstance(b.get("covariate_id"), bool)
+                and isinstance(b.get("source_covariate_id"), int)
+                and not isinstance(b.get("source_covariate_id"), bool)
+                for b in bins
+            )
+        ):
+            raise DataError(
+                message(
+                    "A fitted quantile-spline entry is malformed.",
+                    "Each entry needs strictly increasing finite edges (>= 3), a finite "
+                    "centre, and one bin row per interval.",
+                    "Load a model file written by prognos, without editing it.",
+                    cid,
+                )
+            )
+    return FittedQuantileSplines(splines, keep_linear=keep_linear)

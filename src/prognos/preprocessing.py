@@ -8,6 +8,7 @@ prediction. Steps run in the order given.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -23,6 +24,8 @@ __all__ = [
     "LogTransform",
     "Normalize",
     "PreprocessingStep",
+    "PresenceIndicators",
+    "QuantileSplines",
     "RemoveRareCovariates",
     "RemoveRedundantCovariates",
 ]
@@ -319,3 +322,184 @@ class LogTransform(PreprocessingStep):
         from prognos._backends.steps import load_log_transform
 
         return load_log_transform(state)
+
+
+@dataclass(frozen=True, slots=True)
+class PresenceIndicators(PreprocessingStep):
+    """Add sparse binary indicators for non-zero counts and recorded measurements.
+
+    Unlike `Impute` (whose missingness indicators are dense ``1`` for absent labs), these
+    indicators are ``1`` where a covariate is present/recorded and ``0`` (unstored) where
+    absent, preserving CSR sparsity. Pairing `PresenceIndicators` with `LogTransform`,
+    `Normalize(method="robust")`, and `QuantileSplines` lets linear models separate
+    "was the event or test present at all?" from its continuous magnitude without dense
+    imputation.
+
+    Args:
+        columns: Which covariates receive binary presence indicators:
+
+            - ``"all"`` (default): both multi-valued count covariates
+              (``missing_means_zero=True``, excluding demographics, taking at least two
+              distinct non-zero training values) and unknown-absence covariates
+              (``missing_means_zero=False``, such as lab measurements).
+            - ``"counts"``: only multi-valued count covariates (emits ``1`` when non-zero).
+            - ``"measurements"``: only unknown-absence covariates (emits ``1`` whenever a
+              value is stored, including an explicit recorded ``0``).
+    """
+
+    columns: Literal["all", "counts", "measurements"] = "all"
+
+    def __post_init__(self) -> None:
+        if self.columns not in ("all", "counts", "measurements"):
+            raise SpecError(
+                message(
+                    "PresenceIndicators columns must be 'all', 'counts', or 'measurements'.",
+                    "It selects which covariates receive sparse binary presence indicators.",
+                    "Pass 'all', 'counts', or 'measurements'.",
+                    self.columns,
+                )
+            )
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Select the training covariates that receive presence indicators. See the base class."""
+        from prognos._backends.steps import fit_presence_indicators
+
+        return fit_presence_indicators(training.features, self.columns)
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_presence_indicators
+
+        return load_presence_indicators(state)
+
+
+@dataclass(frozen=True, slots=True)
+class QuantileSplines(PreprocessingStep):
+    """Expand continuous covariates into centred sparse piecewise-linear (PLE) bins.
+
+    For each selected covariate with at least ``min_observations`` finite training values,
+    learns up to ``bins + 1`` deduplicated quantile knots ``e_0 < ... < e_B`` across
+    ``quantile_range`` and a centre ``c`` (the training median for measurements and dense
+    demographics, or ``0`` for sparse count covariates). Each observed value ``x`` maps to
+    ``B`` bounded basis functions:
+
+    ``z_b(x) = clip((x - e_b) / (e_{b+1} - e_b), 0, 1) - ple_b(c)``
+
+    Centring at ``c`` keeps absent values equal to the centre (``0`` across all bins),
+    bounds every entry to ``[-1, 1]``, emits at most half the bins for any observation,
+    and makes L1 regularisation penalise total variation of the learned univariate curve.
+
+    Args:
+        bins: Maximum number of piecewise-linear bins per expanded covariate (>= 2).
+            Default ``8``.
+        columns: Which non-binary covariates to expand:
+
+            - ``"continuous"`` (default): unknown-absence covariates (measurements and
+              numeric observations) plus continuous non-binary ``Demographics`` covariates
+              (such as age).
+            - ``"non_binary"``: every non-binary covariate, including count covariates.
+        keep_linear: Keep the original linear column alongside its spline bins so L1
+            regularisation can shrink toward a linear trend when non-linearity is not
+            needed. Set ``False`` to replace expanded columns with their spline bins.
+        min_observations: Minimum number of finite training observations required to
+            expand a covariate (>= 2). Default ``50``.
+        quantile_range: Lower and upper quantile bounds ``(low, high)`` with
+            ``0 <= low < high <= 1`` for the outer knots. Values beyond the outer knots
+            saturate at the boundary. Default ``(0.01, 0.99)``.
+    """
+
+    bins: int = 8
+    columns: Literal["continuous", "non_binary"] = "continuous"
+    keep_linear: bool = True
+    min_observations: int = 50
+    quantile_range: tuple[float, float] = (0.01, 0.99)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.bins, bool) or not isinstance(self.bins, int) or self.bins < 2:
+            raise SpecError(
+                message(
+                    "QuantileSplines bins must be a whole number >= 2.",
+                    "A piecewise-linear spline needs at least two intervals to model curvature.",
+                    "Pass an integer >= 2 (such as 8).",
+                    self.bins,
+                )
+            )
+        if self.columns not in ("continuous", "non_binary"):
+            raise SpecError(
+                message(
+                    "QuantileSplines columns must be 'continuous' or 'non_binary'.",
+                    "It selects which non-binary covariates are expanded into spline bins.",
+                    "Pass 'continuous' or 'non_binary'.",
+                    self.columns,
+                )
+            )
+        if not isinstance(self.keep_linear, bool):
+            raise SpecError(
+                message(
+                    "QuantileSplines keep_linear must be True or False.",
+                    "It says whether to retain the original linear column alongside its bins.",
+                    "Pass a bool.",
+                    self.keep_linear,
+                )
+            )
+        if (
+            isinstance(self.min_observations, bool)
+            or not isinstance(self.min_observations, int)
+            or self.min_observations < 2
+        ):
+            raise SpecError(
+                message(
+                    "QuantileSplines min_observations must be a whole number >= 2.",
+                    "At least two training observations are needed to estimate quantile knots.",
+                    "Pass an integer >= 2 (such as 50).",
+                    self.min_observations,
+                )
+            )
+        qr = self.quantile_range
+        if not isinstance(qr, tuple | list) or len(qr) != 2:
+            raise SpecError(
+                message(
+                    "QuantileSplines quantile_range must be a pair (low, high).",
+                    "The two bounds set the outermost quantile knots in [0, 1].",
+                    "Pass a tuple of two floats such as (0.01, 0.99).",
+                    qr,
+                )
+            )
+        lo, hi = qr
+        if (
+            isinstance(lo, bool)
+            or isinstance(hi, bool)
+            or not isinstance(lo, int | float)
+            or not isinstance(hi, int | float)
+            or not math.isfinite(lo)
+            or not math.isfinite(hi)
+            or not (0.0 <= float(lo) < float(hi) <= 1.0)
+        ):
+            raise SpecError(
+                message(
+                    "QuantileSplines quantile_range bounds must satisfy 0 <= low < high <= 1.",
+                    "Quantile knots must be finite probabilities in strictly ascending order.",
+                    "Pass a tuple such as (0.01, 0.99).",
+                    qr,
+                )
+            )
+        object.__setattr__(self, "quantile_range", (float(lo), float(hi)))
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Learn quantile knots and centres from training rows only. See the base class."""
+        from prognos._backends.steps import fit_quantile_splines
+
+        return fit_quantile_splines(
+            training.features,
+            bins=self.bins,
+            columns=self.columns,
+            keep_linear=self.keep_linear,
+            min_observations=self.min_observations,
+            quantile_range=self.quantile_range,
+        )
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_quantile_splines
+
+        return load_quantile_splines(state)

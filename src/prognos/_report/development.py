@@ -63,6 +63,8 @@ from prognos.preprocessing import (
     Impute,
     LogTransform,
     Normalize,
+    PresenceIndicators,
+    QuantileSplines,
     RemoveRareCovariates,
     RemoveRedundantCovariates,
 )
@@ -107,17 +109,26 @@ def _population(result: DevelopmentResult) -> pa.Table | None:
         return None
 
 
-def _recipes(model: Model) -> tuple[dict[int, list[tuple[Any, ...]]], dict[int, int], list[str]]:
+def _recipes(
+    model: Model,
+) -> tuple[
+    dict[int, list[tuple[Any, ...]]],
+    dict[int, tuple[int, str]],
+    dict[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]],
+    list[str],
+]:
     """What the fitted preprocessing does to each covariate, in order.
 
     Returns:
         The operations per covariate id (``("scale", factor)``, ``("robust", median,
-        iqr, missing_means_zero)`` or ``("fill", value)``), the source covariate of each
-        missing-value indicator, and the steps that are not built in (described only by
-        their specification).
+        iqr, missing_means_zero)``, ``("log1p",)`` or ``("fill", value)``), the
+        ``(source_id, kind)`` of each derived indicator (``"missing"``, ``"present"``, or
+        ``"recorded"``), the ``(source_id, lo, hi, center, prior_ops)`` of each spline
+        bin, and the steps that are not built in (described only by their specification).
     """
     operations: dict[int, list[tuple[Any, ...]]] = {}
-    indicators: dict[int, int] = {}
+    indicators: dict[int, tuple[int, str]] = {}
+    splines: dict[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]] = {}
     other: list[str] = []
     for spec, fitted in zip(model.preprocessing, model._fitted_steps, strict=True):
         state = fitted.state()
@@ -144,10 +155,33 @@ def _recipes(model: Model) -> tuple[dict[int, list[tuple[Any, ...]]], dict[int, 
             for covariate, value in zip(state["covariate_ids"], state["values"], strict=True):
                 operations.setdefault(int(covariate), []).append(("fill", float(value)))
             for row in state["indicators"]:
-                indicators[int(row["covariate_id"])] = int(row["source_covariate_id"])
+                indicators[int(row["covariate_id"])] = (
+                    int(row["source_covariate_id"]),
+                    "missing",
+                )
+        elif isinstance(spec, PresenceIndicators):
+            for row in state["indicators"]:
+                indicators[int(row["covariate_id"])] = (
+                    int(row["source_covariate_id"]),
+                    str(row["kind"]),
+                )
+        elif isinstance(spec, QuantileSplines):
+            for entry in state["splines"]:
+                source_id = int(entry["covariate_id"])
+                prior = tuple(operations.get(source_id, ()))
+                edges = entry["edges"]
+                center = float(entry["center"])
+                for idx, bin_row in enumerate(entry["bins"]):
+                    splines[int(bin_row["covariate_id"])] = (
+                        source_id,
+                        float(edges[idx]),
+                        float(edges[idx + 1]),
+                        center,
+                        prior,
+                    )
         elif not isinstance(spec, RemoveRareCovariates | RemoveRedundantCovariates):
             other.append(repr(spec))
-    return operations, indicators, other
+    return operations, indicators, splines, other
 
 
 def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
@@ -178,7 +212,7 @@ def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
 
 def _coefficient_table(model: Model, importance: pa.Table) -> str:
     """Build the linear-model coefficient and preprocessing recipe table."""
-    operations, indicators, other = _recipes(model)
+    operations, indicators, splines, other = _recipes(model)
     reference = model._input_reference
     names = dict(
         zip(
@@ -194,9 +228,30 @@ def _coefficient_table(model: Model, importance: pa.Table) -> str:
         steps = operations.get(covariate, [])
         coefficient = float(r["value"])
         if covariate in indicators:
-            source = names.get(indicators[covariate], str(indicators[covariate]))
-            recipe = f"1 when {_e(source)} has no recorded value, else 0"
+            source_id, ind_kind = indicators[covariate]
+            source = names.get(source_id, str(source_id))
+            if ind_kind == "present":
+                recipe = f"1 when {_e(source)} is non-zero, else 0"
+            elif ind_kind == "recorded":
+                recipe = f"1 when {_e(source)} has a recorded value, else 0"
+            else:
+                recipe = f"1 when {_e(source)} has no recorded value, else 0"
             per_unit = _plain_number(coefficient)
+        elif covariate in splines:
+            source_id, lo, hi, center, src_steps = splines[covariate]
+            source = names.get(source_id, str(source_id))
+            bin_text = (
+                f"piecewise-linear bin [{_plain_number(lo)}, {_plain_number(hi)}] "
+                f"of {source} centred at {_plain_number(center)}"
+            )
+            parts: list[str] = []
+            if src_steps:
+                parts.append(_recipe_text(src_steps))
+            parts.append(bin_text)
+            if steps:
+                parts.append(_recipe_text(steps))
+            recipe = _e("; then ".join(parts))
+            per_unit = '<span class="note">apply the preprocessing</span>'
         elif all(step[0] == "scale" for step in steps):
             recipe = _e(_recipe_text(steps)) if steps else "none"
             factor = math.prod(step[1] for step in steps)

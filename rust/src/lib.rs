@@ -63,6 +63,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preprocess::robust_scale_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::impute_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::log_transform_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::fit_presence_indicators_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::apply_presence_indicators_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::fit_quantile_splines_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::apply_quantile_splines_csr, m)?)?;
     m.add_function(wrap_pyfunction!(simd::simd_tier, m)?)?;
     m.add_function(wrap_pyfunction!(spmv::csr_matvec_f64, m)?)?;
     m.add_function(wrap_pyfunction!(spmv::csr_rmatvec_f64, m)?)?;

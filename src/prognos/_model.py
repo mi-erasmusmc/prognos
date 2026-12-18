@@ -886,6 +886,8 @@ class Model:
         from prognos._backends.steps import (
             FittedImputation,
             FittedLogTransform,
+            FittedPresenceIndicators,
+            FittedQuantileSplines,
             FittedRemoval,
             FittedRobustScaling,
             FittedScaling,
@@ -903,6 +905,8 @@ class Model:
                     FittedScaling,
                     FittedRobustScaling,
                     FittedImputation,
+                    FittedPresenceIndicators,
+                    FittedQuantileSplines,
                 )
                 for step in self._fitted_steps
             )
@@ -919,8 +923,34 @@ class Model:
                 empty = csr_matrix((len(rows), 0), dtype=np.float64)
                 empty_ref = self._input_reference.take(np.empty(0, dtype=np.int64))
                 return Features._from_canonical_csr(empty, empty_ref, row_ids=rows, events=None)
-            keep = np.flatnonzero(np.isin(ids, active_ids))
-            if keep.size == active_ids.size and keep.size < ids.size:
+            needed_ids: set[int] = {int(cid) for cid in active_ids.tolist()}
+            produced_ids: set[int] = set()
+            for step in reversed(self._fitted_steps):
+                if isinstance(step, FittedImputation):
+                    for row in step._indicators:
+                        cid = int(row["covariate_id"])
+                        if cid in needed_ids:
+                            needed_ids.add(int(row["source_covariate_id"]))
+                            produced_ids.add(cid)
+                elif isinstance(step, FittedPresenceIndicators):
+                    for row in step._indicators:
+                        cid = int(row["covariate_id"])
+                        if cid in needed_ids:
+                            needed_ids.add(int(row["source_covariate_id"]))
+                            produced_ids.add(cid)
+                elif isinstance(step, FittedQuantileSplines):
+                    for row in step._bin_rows:
+                        cid = int(row["covariate_id"])
+                        if cid in needed_ids:
+                            needed_ids.add(int(row["source_covariate_id"]))
+                            produced_ids.add(cid)
+            needed_arr = np.fromiter(needed_ids, dtype=np.int64, count=len(needed_ids))
+            keep = np.flatnonzero(np.isin(ids, needed_arr))
+            kept_set = {int(cid) for cid in ids[keep].tolist()}
+            if (
+                all(int(cid) in kept_set or int(cid) in produced_ids for cid in active_ids.tolist())
+                and keep.size < ids.size
+            ):
                 kept_ref = self._input_reference.take(keep)
                 kept_ids = ids[keep]
                 use_f32 = _can_use_float32_raw(self._estimator, self._preprocessing, covariate_data)
@@ -1534,7 +1564,7 @@ def _prepared_fit_options(
 
 def _check_prepared_preprocessing(estimator: Estimator, prepared: PreparedSplit) -> None:
     """Guard against unsafe or unexpected preprocessing mismatches on a `PreparedSplit`."""
-    from prognos.preprocessing import Impute
+    from prognos.preprocessing import Impute, Normalize
 
     est_default = tuple(estimator.default_preprocessing())
     prep_steps = tuple(prepared.preprocessing)
@@ -1546,8 +1576,11 @@ def _check_prepared_preprocessing(estimator: Estimator, prepared: PreparedSplit)
         mmz = np.asarray(ref.column("missing_means_zero").to_numpy(zero_copy_only=False))
         has_non_zero_missing = bool(np.any(~mmz.astype(np.bool_)))
     est_wants_impute = any(isinstance(s, Impute) for s in est_default)
-    prep_has_impute = any(isinstance(s, Impute) for s in prep_steps)
-    if has_non_zero_missing and est_wants_impute and not prep_has_impute:
+    prep_handles_missing = any(
+        isinstance(s, Impute) or (isinstance(s, Normalize) and s.method == "robust")
+        for s in prep_steps
+    )
+    if has_non_zero_missing and est_wants_impute and not prep_handles_missing:
         raise SpecError(
             message(
                 f"{type(estimator).__name__} requires Impute for covariates whose missing values "
