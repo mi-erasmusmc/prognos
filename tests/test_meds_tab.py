@@ -1240,8 +1240,10 @@ def test_measurement_trajectory_aggregates_ground_truth_and_guards(tmp_path: Pat
         cdm.close()
 
 
+@pytest.mark.cyclops
 def test_recency_and_trajectories_end_to_end_eunomia(eunomia_file: Path) -> None:
     """Concepts(value='recency') and trajectory aggregates integrate cleanly with LASSO+splines."""
+    pytest.importorskip("cyclops")
     from prognos.preprocessing import PresenceIndicators, QuantileSplines
 
     problem = pg.Problem(
