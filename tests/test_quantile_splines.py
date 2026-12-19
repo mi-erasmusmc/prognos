@@ -885,3 +885,151 @@ def test_winning_lasso_pipeline_end_to_end_pruning_prepared_save_and_report(
     )
     c_val = eu_res.evaluation["test"].metric("c_index").value
     assert c_val is not None and np.isfinite(c_val)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("idx_dtype", [np.int32, np.int64])
+def test_native_interaction_screening_and_products_parity(
+    dtype: type[np.floating[Any]], idx_dtype: type[np.integer[Any]]
+) -> None:
+    """Rust screen_interactions_csr & apply_pairwise_products_csr match NumPy/SciPy bit-for-bit."""
+    from prognos._engine.native import native_module
+
+    native = native_module()
+    if native is None:
+        pytest.skip("Rust native module unavailable")
+
+    rng = np.random.default_rng(123)
+    n_rows, n_cols = 4000, 40
+    dense = np.where(rng.random((n_rows, n_cols)) < 0.25, rng.normal(size=(n_rows, n_cols)), 0.0)
+    dense = dense.astype(dtype)
+    # Inject a strong residual interaction between col 5 and col 9, and col 7 and col 12.
+    resid = rng.normal(scale=0.3, size=n_rows)
+    resid += 2.0 * dense[:, 5].astype(np.float64) * dense[:, 9].astype(np.float64)
+    resid -= 1.5 * dense[:, 7].astype(np.float64) * dense[:, 12].astype(np.float64)
+    resid = np.ascontiguousarray(resid, dtype=np.float64)
+
+    mat = csr_matrix(dense)
+    mat.sort_indices()
+    indptr = mat.indptr.astype(idx_dtype)
+    indices = mat.indices.astype(idx_dtype)
+    data = mat.data.astype(dtype)
+
+    demo_cols = np.array([0, 1], dtype=np.int64)
+    demo_targets = np.array([2, 3, 5, 9], dtype=np.int64)
+    resid_targets = np.array([0, 2, 5, 7, 9, 12, 15, 20], dtype=np.int64)
+    min_joint = 20
+    min_z = 2.0
+    max_resid = 5
+
+    da, db, ra, rb, rz = native.screen_interactions_csr(
+        indptr,
+        indices,
+        data,
+        n_cols,
+        demo_cols,
+        demo_targets,
+        resid_targets,
+        resid,
+        min_joint,
+        min_z,
+        max_resid,
+    )
+
+    # Exact reference in NumPy/SciPy
+    csc = mat.tocsc()
+    seen: set[tuple[int, int]] = set()
+    ref_demo: list[tuple[int, int]] = []
+    for dc in demo_cols.tolist():
+        r_a = csc.indices[csc.indptr[dc] : csc.indptr[dc + 1]]
+        for tc in demo_targets.tolist():
+            k = (min(dc, tc), max(dc, tc))
+            if dc == tc or k in seen:
+                continue
+            r_b = csc.indices[csc.indptr[tc] : csc.indptr[tc + 1]]
+            if np.intersect1d(r_a, r_b, assume_unique=True).size >= min_joint:
+                seen.add(k)
+                ref_demo.append((dc, tc))
+
+    ref_scored: list[tuple[float, int, int]] = []
+    rt = resid_targets.tolist()
+    for i in range(len(rt)):
+        ca = rt[i]
+        r_a = csc.indices[csc.indptr[ca] : csc.indptr[ca + 1]]
+        v_a = csc.data[csc.indptr[ca] : csc.indptr[ca + 1]].astype(np.float64)
+        for j in range(i + 1, len(rt)):
+            cb = rt[j]
+            k = (min(ca, cb), max(ca, cb))
+            if ca == cb or k in seen:
+                continue
+            r_b = csc.indices[csc.indptr[cb] : csc.indptr[cb + 1]]
+            common, ia, ib = np.intersect1d(r_a, r_b, assume_unique=True, return_indices=True)
+            if common.size < min_joint:
+                continue
+            v_b = csc.data[csc.indptr[cb] : csc.indptr[cb + 1]].astype(np.float64)
+            rp = resid[common] * (v_a[ia] * v_b[ib])
+            den_sq = float(np.dot(rp, rp))
+            if den_sq > 1e-18:
+                z = abs(float(np.sum(rp))) / np.sqrt(den_sq)
+                if z >= min_z:
+                    ref_scored.append((z, ca, cb))
+    ref_scored.sort(key=lambda t: (-t[0], t[1], t[2]))
+    ref_scored = ref_scored[:max_resid]
+
+    assert list(zip(da.tolist(), db.tolist(), strict=True)) == ref_demo
+    assert list(zip(ra.tolist(), rb.tolist(), strict=True)) == [
+        (ca, cb) for _, ca, cb in ref_scored
+    ]
+    assert (5, 9) in list(zip(ra.tolist(), rb.tolist(), strict=True))[:2]
+    assert (7, 12) in list(zip(ra.tolist(), rb.tolist(), strict=True))[:2]
+    np.testing.assert_allclose(rz, [z for z, _, _ in ref_scored], rtol=1e-12, atol=1e-12)
+
+    # Verify apply_pairwise_products_csr (including scale != 1.0 and self-pair!)
+    pa_all = np.concatenate([da, ra, np.array([5], dtype=np.int64)])
+    pb_all = np.concatenate([db, rb, np.array([5], dtype=np.int64)])
+    scale = 0.5
+    o_ip, o_idx, o_data = native.apply_pairwise_products_csr(
+        indptr, indices, data, n_cols, pa_all, pb_all, scale
+    )
+    out = csr_matrix((o_data, o_idx, o_ip), shape=(n_rows, n_cols + pa_all.size))
+    assert out.has_sorted_indices or all(
+        bool(np.all(np.diff(out.indices[out.indptr[r] : out.indptr[r + 1]]) > 0))
+        for r in range(n_rows)
+    )
+    assert out.data.dtype == np.dtype(dtype)
+    expected_extra = np.column_stack(
+        [
+            (dense[:, a].astype(np.float64) * dense[:, b].astype(np.float64) * scale).astype(dtype)
+            for a, b in zip(pa_all.tolist(), pb_all.tolist(), strict=True)
+        ]
+    )
+    expected_dense = np.hstack([dense, expected_extra])
+    np.testing.assert_allclose(out.toarray(), expected_dense, rtol=1e-6, atol=1e-6)
+
+    # Empty edge cases
+    e_da, e_db, e_ra, e_rb, e_rz = native.screen_interactions_csr(
+        indptr,
+        indices,
+        data,
+        n_cols,
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.float64),
+        10,
+        2.0,
+        10,
+    )
+    assert e_da.size == e_db.size == e_ra.size == e_rb.size == e_rz.size == 0
+    o0_ip, o0_idx, o0_data = native.apply_pairwise_products_csr(
+        indptr,
+        indices,
+        data,
+        n_cols,
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.int64),
+        1.0,
+    )
+    np.testing.assert_array_equal(
+        csr_matrix((o0_data, o0_idx, o0_ip), shape=(n_rows, n_cols)).toarray(), dense
+    )

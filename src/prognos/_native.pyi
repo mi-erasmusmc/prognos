@@ -592,6 +592,34 @@ def apply_quantile_splines_csr(
     n_cols: int,
     n_out_cols: int,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def screen_interactions_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_cols: int,
+    demo_cols: NDArray[np.int64],
+    demo_targets: NDArray[np.int64],
+    resid_targets: NDArray[np.int64],
+    resid: NDArray[np.float64],
+    min_joint_nnz: int,
+    min_z: float,
+    max_resid_pairs: int,
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+]: ...
+def apply_pairwise_products_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_cols: int,
+    pair_a: NDArray[np.int64],
+    pair_b: NDArray[np.int64],
+    scale: float = 1.0,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def simd_tier() -> str: ...
 def csr_matvec_f64(
     indptr: NDArray[Any],

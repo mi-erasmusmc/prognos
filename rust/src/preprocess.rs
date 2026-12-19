@@ -2893,3 +2893,804 @@ pub(crate) fn apply_quantile_splines_csr(
     Ok((py_indptr, py_indices, py_data))
 }
 
+
+// ---------------------------------------------------------------------------
+// Pairwise interaction screening & zero-transpose CSR product append
+// ---------------------------------------------------------------------------
+
+type ScreenInteractionsOut<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f64>>,
+);
+
+type BlockPostings = (Vec<Vec<u32>>, Vec<Vec<f64>>);
+
+fn extract_candidate_postings_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    col_to_slot: &[i32],
+    n_slots: usize,
+) -> BlockPostings {
+    let n_rows = indptr.len() - 1;
+    let n_blocks = if data.len() >= PARALLEL_THRESHOLD && n_rows > 1024 {
+        64usize
+    } else {
+        1usize
+    };
+    let block_rows = n_rows.div_ceil(n_blocks).max(1);
+    let ranges: Vec<(usize, usize)> = (0..n_rows)
+        .step_by(block_rows)
+        .map(|r0| (r0, (r0 + block_rows).min(n_rows)))
+        .collect();
+
+    let blocks: Vec<BlockPostings> = if ranges.len() > 1 {
+        ranges
+            .into_par_iter()
+            .map(|(r0, r1)| {
+                let mut rows_b: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
+                let mut vals_b: Vec<Vec<f64>> = vec![Vec::new(); n_slots];
+                for r in r0..r1 {
+                    let p0 = indptr[r].as_usize();
+                    let p1 = indptr[r + 1].as_usize();
+                    let ru = r as u32;
+                    for p in p0..p1 {
+                        let s = col_to_slot[indices[p].as_usize()];
+                        if s >= 0 {
+                            let v = data[p].to_f64();
+                            if v != 0.0 && v.is_finite() {
+                                let su = s as usize;
+                                rows_b[su].push(ru);
+                                vals_b[su].push(v);
+                            }
+                        }
+                    }
+                }
+                (rows_b, vals_b)
+            })
+            .collect()
+    } else {
+        let mut rows_b: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
+        let mut vals_b: Vec<Vec<f64>> = vec![Vec::new(); n_slots];
+        for r in 0..n_rows {
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            let ru = r as u32;
+            for p in p0..p1 {
+                let s = col_to_slot[indices[p].as_usize()];
+                if s >= 0 {
+                    let v = data[p].to_f64();
+                    if v != 0.0 && v.is_finite() {
+                        let su = s as usize;
+                        rows_b[su].push(ru);
+                        vals_b[su].push(v);
+                    }
+                }
+            }
+        }
+        return (rows_b, vals_b);
+    };
+
+    let merged: Vec<(Vec<u32>, Vec<f64>)> = (0..n_slots)
+        .into_par_iter()
+        .map(|s| {
+            let total: usize = blocks.iter().map(|(rb, _)| rb[s].len()).sum();
+            let mut out_r = Vec::with_capacity(total);
+            let mut out_v = Vec::with_capacity(total);
+            for (rb, vb) in &blocks {
+                out_r.extend_from_slice(&rb[s]);
+                out_v.extend_from_slice(&vb[s]);
+            }
+            (out_r, out_v)
+        })
+        .collect();
+    let mut post_rows = Vec::with_capacity(n_slots);
+    let mut post_vals = Vec::with_capacity(n_slots);
+    for (r, v) in merged {
+        post_rows.push(r);
+        post_vals.push(v);
+    }
+    (post_rows, post_vals)
+}
+
+#[inline]
+fn has_at_least_joint(ra: &[u32], rb: &[u32], min_joint: usize) -> bool {
+    if ra.len() < min_joint || rb.len() < min_joint {
+        return false;
+    }
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let mut cnt = 0usize;
+    while ia < ra.len() && ib < rb.len() {
+        let a = ra[ia];
+        let b = rb[ib];
+        if a == b {
+            cnt += 1;
+            if cnt >= min_joint {
+                return true;
+            }
+            ia += 1;
+            ib += 1;
+        } else if a < b {
+            ia += 1;
+        } else {
+            ib += 1;
+        }
+    }
+    false
+}
+
+/// Screen demographic and residual-correlated pairwise interactions in parallel directly from CSR.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (indptr, indices, data, n_cols, demo_cols, demo_targets, resid_targets, resid, min_joint_nnz, min_z, max_resid_pairs))]
+pub(crate) fn screen_interactions_csr<'py>(
+    py: Python<'py>,
+    indptr: Bound<'_, PyAny>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    n_cols: usize,
+    demo_cols: PyReadonlyArray1<'_, i64>,
+    demo_targets: PyReadonlyArray1<'_, i64>,
+    resid_targets: PyReadonlyArray1<'_, i64>,
+    resid: PyReadonlyArray1<'_, f64>,
+    min_joint_nnz: usize,
+    min_z: f64,
+    max_resid_pairs: usize,
+) -> PyResult<ScreenInteractionsOut<'py>> {
+    let indptr_h = IntArray::extract(&indptr, "indptr")?;
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indptr_v = indptr_h.view();
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+
+    if indptr_v.len() == 0 {
+        return Err(PyValueError::new_err("indptr must have length at least 1"));
+    }
+    let n_rows = indptr_v.len() - 1;
+    if n_rows > u32::MAX as usize {
+        return Err(PyValueError::new_err(
+            "screen_interactions_csr supports at most 2^32 - 1 rows",
+        ));
+    }
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err(
+            "indices and data must have the same length",
+        ));
+    }
+    let demo_c_s = cow_slice(&demo_cols);
+    let demo_t_s = cow_slice(&demo_targets);
+    let resid_t_s = cow_slice(&resid_targets);
+    let resid_s = cow_slice(&resid);
+
+    if resid_t_s.len() >= 2 && max_resid_pairs > 0 && resid_s.len() != n_rows {
+        return Err(PyValueError::new_err(
+            "resid length must match number of CSR rows",
+        ));
+    }
+
+    for &c in demo_c_s
+        .iter()
+        .chain(demo_t_s.iter())
+        .chain(resid_t_s.iter())
+    {
+        if c < 0 || (c as usize) >= n_cols {
+            return Err(PyValueError::new_err("candidate column index out of bounds"));
+        }
+    }
+
+    if n_rows == 0
+        || n_cols == 0
+        || data_v.is_empty()
+        || ((demo_c_s.is_empty() || demo_t_s.is_empty())
+            && (resid_t_s.len() < 2 || max_resid_pairs == 0))
+    {
+        return Ok((
+            PyArray1::from_vec(py, Vec::new()),
+            PyArray1::from_vec(py, Vec::new()),
+            PyArray1::from_vec(py, Vec::new()),
+            PyArray1::from_vec(py, Vec::new()),
+            PyArray1::from_vec(py, Vec::new()),
+        ));
+    }
+
+    let (demo_a, demo_b, resid_a, resid_b, resid_z) = py.detach(|| {
+        let mut col_to_slot = vec![-1_i32; n_cols];
+        let mut n_slots = 0usize;
+        for &c in demo_c_s
+            .iter()
+            .chain(demo_t_s.iter())
+            .chain(resid_t_s.iter())
+        {
+            let cu = c as usize;
+            if col_to_slot[cu] < 0 {
+                col_to_slot[cu] = n_slots as i32;
+                n_slots += 1;
+            }
+        }
+
+        let (post_rows, post_vals) = match (&indptr_v, &indices_v, &data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
+            }
+        };
+
+        let mut seen_keys: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
+        let mut demo_a: Vec<i64> = Vec::new();
+        let mut demo_b: Vec<i64> = Vec::new();
+        let min_j = min_joint_nnz.max(1);
+
+        for &dc_raw in demo_c_s.iter() {
+            let dc = dc_raw as usize;
+            let sa = col_to_slot[dc] as usize;
+            if post_rows[sa].len() < min_j {
+                continue;
+            }
+            for &tc_raw in demo_t_s.iter() {
+                let tc = tc_raw as usize;
+                if dc == tc {
+                    continue;
+                }
+                let key = (dc.min(tc), dc.max(tc));
+                if seen_keys.contains(&key) {
+                    continue;
+                }
+                let sb = col_to_slot[tc] as usize;
+                if has_at_least_joint(&post_rows[sa], &post_rows[sb], min_j) {
+                    seen_keys.insert(key);
+                    demo_a.push(dc as i64);
+                    demo_b.push(tc as i64);
+                }
+            }
+        }
+
+        let mut resid_a: Vec<i64> = Vec::new();
+        let mut resid_b: Vec<i64> = Vec::new();
+        let mut resid_z: Vec<f64> = Vec::new();
+        if resid_t_s.len() >= 2 && max_resid_pairs > 0 {
+            let mut cand_pairs: Vec<(usize, usize)> = Vec::new();
+            let mut cand_seen = seen_keys;
+            let m = resid_t_s.len();
+            for ai in 0..m {
+                let ca = resid_t_s[ai] as usize;
+                let sa = col_to_slot[ca] as usize;
+                if post_rows[sa].len() < min_j {
+                    continue;
+                }
+                for bi in (ai + 1)..m {
+                    let cb = resid_t_s[bi] as usize;
+                    if ca == cb {
+                        continue;
+                    }
+                    let key = (ca.min(cb), ca.max(cb));
+                    if !cand_seen.insert(key) {
+                        continue;
+                    }
+                    let sb = col_to_slot[cb] as usize;
+                    if post_rows[sb].len() < min_j {
+                        continue;
+                    }
+                    cand_pairs.push((ca, cb));
+                }
+            }
+
+            let resid_ref: &[f64] = &resid_s;
+            let mut scored: Vec<(f64, usize, usize)> = cand_pairs
+                .par_iter()
+                .filter_map(|&(ca, cb)| {
+                    let sa = col_to_slot[ca] as usize;
+                    let sb = col_to_slot[cb] as usize;
+                    let ra = &post_rows[sa];
+                    let va = &post_vals[sa];
+                    let rb = &post_rows[sb];
+                    let vb = &post_vals[sb];
+                    let (mut ia, mut ib) = (0usize, 0usize);
+                    let mut joint = 0usize;
+                    let mut num = 0.0_f64;
+                    let mut den_sq = 0.0_f64;
+                    while ia < ra.len() && ib < rb.len() {
+                        let row_a = ra[ia];
+                        let row_b = rb[ib];
+                        if row_a == row_b {
+                            let rp = resid_ref[row_a as usize] * (va[ia] * vb[ib]);
+                            num += rp;
+                            den_sq += rp * rp;
+                            joint += 1;
+                            ia += 1;
+                            ib += 1;
+                        } else if row_a < row_b {
+                            ia += 1;
+                        } else {
+                            ib += 1;
+                        }
+                    }
+                    if joint >= min_j && den_sq > 1e-18 {
+                        let z = num.abs() / den_sq.sqrt();
+                        if z.is_finite() && z >= min_z {
+                            return Some((z, ca, cb));
+                        }
+                    }
+                    None
+                })
+                .collect();
+
+            scored.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            if scored.len() > max_resid_pairs {
+                scored.truncate(max_resid_pairs);
+            }
+            resid_a.reserve(scored.len());
+            resid_b.reserve(scored.len());
+            resid_z.reserve(scored.len());
+            for (z, ca, cb) in scored {
+                resid_a.push(ca as i64);
+                resid_b.push(cb as i64);
+                resid_z.push(z);
+            }
+        }
+        (demo_a, demo_b, resid_a, resid_b, resid_z)
+    });
+
+    Ok((
+        PyArray1::from_vec(py, demo_a),
+        PyArray1::from_vec(py, demo_b),
+        PyArray1::from_vec(py, resid_a),
+        PyArray1::from_vec(py, resid_b),
+        PyArray1::from_vec(py, resid_z),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    col_to_slot: &[i32],
+    n_slots: usize,
+    pair_slots: &[(usize, usize)],
+    scale: f64,
+    row_lens: &mut [usize],
+) {
+    let n_rows = row_lens.len();
+    let count_chunk = |r0: usize, out_slice: &mut [usize]| {
+        let mut seen = vec![0_u32; n_slots];
+        let mut vals = vec![0.0_f64; n_slots];
+        let mut stamp = 0_u32;
+        for (offset, slot_len) in out_slice.iter_mut().enumerate() {
+            let r = r0 + offset;
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            let mut len = p1 - p0;
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen.fill(0);
+                stamp = 1;
+            }
+            let mut hits = 0usize;
+            for p in p0..p1 {
+                let s = col_to_slot[indices[p].as_usize()];
+                if s >= 0 {
+                    let su = s as usize;
+                    seen[su] = stamp;
+                    vals[su] = data[p].to_f64();
+                    hits += 1;
+                }
+            }
+            if hits >= 1 {
+                for &(sa, sb) in pair_slots {
+                    if seen[sa] == stamp && seen[sb] == stamp {
+                        let prod = vals[sa] * vals[sb] * scale;
+                        if prod != 0.0 && prod.is_finite() {
+                            len += 1;
+                        }
+                    }
+                }
+            }
+            *slot_len = len;
+        }
+    };
+
+    if data.len() >= PARALLEL_THRESHOLD && n_rows > 128 {
+        let block_rows = (n_rows / 128).max(64);
+        row_lens
+            .par_chunks_mut(block_rows)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| count_chunk(chunk_idx * block_rows, chunk));
+    } else {
+        count_chunk(0, row_lens);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal + OutVal, O: IdxVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    n_cols: usize,
+    col_to_slot: &[i32],
+    n_slots: usize,
+    pair_slots: &[(usize, usize)],
+    scale: f64,
+    out_indptr: &[usize],
+    out_i: &mut [O],
+    out_d: &mut [V],
+) {
+    let n_rows = out_indptr.len() - 1;
+    let new_nnz = out_indptr[n_rows];
+
+    let fill_range = |r0: usize, r1: usize, slice_i: &mut [O], slice_d: &mut [V]| {
+        let mut seen = vec![0_u32; n_slots];
+        let mut vals = vec![0.0_f64; n_slots];
+        let mut stamp = 0_u32;
+        let mut dst = 0usize;
+        for r in r0..r1 {
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen.fill(0);
+                stamp = 1;
+            }
+            let mut hits = 0usize;
+            for p in p0..p1 {
+                let col = indices[p].as_usize();
+                let v = data[p];
+                slice_i[dst] = O::from_usize_checked(col);
+                slice_d[dst] = v;
+                dst += 1;
+                let s = col_to_slot[col];
+                if s >= 0 {
+                    let su = s as usize;
+                    seen[su] = stamp;
+                    vals[su] = v.to_f64();
+                    hits += 1;
+                }
+            }
+            if hits >= 1 {
+                for (pair_idx, &(sa, sb)) in pair_slots.iter().enumerate() {
+                    if seen[sa] == stamp && seen[sb] == stamp {
+                        let prod = vals[sa] * vals[sb] * scale;
+                        if prod != 0.0 && prod.is_finite() {
+                            slice_i[dst] = O::from_usize_checked(n_cols + pair_idx);
+                            slice_d[dst] = V::from_f64(prod);
+                            dst += 1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if new_nnz >= PARALLEL_THRESHOLD && n_rows > 64 {
+        let block_rows = (n_rows / 128).max(64);
+        let mut tasks = Vec::new();
+        let mut rem_i = out_i;
+        let mut rem_d = out_d;
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let r1 = (r0 + block_rows).min(n_rows);
+            let len = out_indptr[r1] - out_indptr[r0];
+            let (hi, ti) = rem_i.split_at_mut(len);
+            let (hd, td) = rem_d.split_at_mut(len);
+            rem_i = ti;
+            rem_d = td;
+            tasks.push((r0, r1, hi, hd));
+            r0 = r1;
+        }
+        tasks
+            .into_par_iter()
+            .for_each(|(r0, r1, si, sd)| fill_range(r0, r1, si, sd));
+    } else {
+        fill_range(0, n_rows, out_i, out_d);
+    }
+}
+
+/// Append sparse elementwise product columns `scale * x_a * x_b` directly to CSR in parallel.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (indptr, indices, data, n_cols, pair_a, pair_b, scale = 1.0))]
+pub(crate) fn apply_pairwise_products_csr(
+    py: Python<'_>,
+    indptr: Bound<'_, PyAny>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    n_cols: usize,
+    pair_a: PyReadonlyArray1<'_, i64>,
+    pair_b: PyReadonlyArray1<'_, i64>,
+    scale: f64,
+) -> PyResult<CsrArraysOut> {
+    let indptr_h = IntArray::extract(&indptr, "indptr")?;
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indptr_v = indptr_h.view();
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+
+    if indptr_v.len() == 0 {
+        return Err(PyValueError::new_err("indptr must have length at least 1"));
+    }
+    let n_rows = indptr_v.len() - 1;
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err(
+            "indices and data must have the same length",
+        ));
+    }
+    let pa_s = cow_slice(&pair_a);
+    let pb_s = cow_slice(&pair_b);
+    if pa_s.len() != pb_s.len() {
+        return Err(PyValueError::new_err(
+            "pair_a and pair_b must have the same length",
+        ));
+    }
+    let n_pairs = pa_s.len();
+    for &c in pa_s.iter().chain(pb_s.iter()) {
+        if c < 0 || (c as usize) >= n_cols {
+            return Err(PyValueError::new_err("pair column index out of bounds"));
+        }
+    }
+
+    let n_out_cols = n_cols + n_pairs;
+    let is_f32 = matches!(data_v, ValSlice::F32(_));
+
+    let (use_i32, out_indptr, out_i32, out_i64, out_f32, out_f64) = py.detach(|| {
+        let mut col_to_slot = vec![-1_i32; n_cols];
+        let mut n_slots = 0usize;
+        let mut pair_slots = Vec::with_capacity(n_pairs);
+        for (&ca_raw, &cb_raw) in pa_s.iter().zip(pb_s.iter()) {
+            let ca = ca_raw as usize;
+            let cb = cb_raw as usize;
+            if col_to_slot[ca] < 0 {
+                col_to_slot[ca] = n_slots as i32;
+                n_slots += 1;
+            }
+            if col_to_slot[cb] < 0 {
+                col_to_slot[cb] = n_slots as i32;
+                n_slots += 1;
+            }
+            pair_slots.push((col_to_slot[ca] as usize, col_to_slot[cb] as usize));
+        }
+
+        let mut row_lens = vec![0usize; n_rows];
+        match (&indptr_v, &indices_v, &data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                count_pairwise_products_typed(
+                    ip,
+                    idx,
+                    d,
+                    &col_to_slot,
+                    n_slots,
+                    &pair_slots,
+                    scale,
+                    &mut row_lens,
+                );
+            }
+        }
+
+        let mut out_indptr = vec![0usize; n_rows + 1];
+        let mut acc = 0usize;
+        for (r, &len) in row_lens.iter().enumerate() {
+            acc += len;
+            out_indptr[r + 1] = acc;
+        }
+        let new_nnz = acc;
+        let use_i32 = new_nnz.max(n_out_cols) <= i32::MAX as usize;
+
+        macro_rules! dispatch_prod {
+            ($out_i:expr, $out_d:expr, $d:expr) => {
+                match (&indptr_v, &indices_v) {
+                    (IntSlice::I32(ip), IntSlice::I32(idx)) => apply_pairwise_products_typed(
+                        ip,
+                        idx,
+                        $d,
+                        n_cols,
+                        &col_to_slot,
+                        n_slots,
+                        &pair_slots,
+                        scale,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I64(ip), IntSlice::I32(idx)) => apply_pairwise_products_typed(
+                        ip,
+                        idx,
+                        $d,
+                        n_cols,
+                        &col_to_slot,
+                        n_slots,
+                        &pair_slots,
+                        scale,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I32(ip), IntSlice::I64(idx)) => apply_pairwise_products_typed(
+                        ip,
+                        idx,
+                        $d,
+                        n_cols,
+                        &col_to_slot,
+                        n_slots,
+                        &pair_slots,
+                        scale,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                    (IntSlice::I64(ip), IntSlice::I64(idx)) => apply_pairwise_products_typed(
+                        ip,
+                        idx,
+                        $d,
+                        n_cols,
+                        &col_to_slot,
+                        n_slots,
+                        &pair_slots,
+                        scale,
+                        &out_indptr,
+                        $out_i,
+                        $out_d,
+                    ),
+                }
+            };
+        }
+
+        match &data_v {
+            ValSlice::F32(d) => {
+                let mut out_f32 = vec![0.0_f32; new_nnz];
+                if use_i32 {
+                    let mut out_i32 = vec![0_i32; new_nnz];
+                    dispatch_prod!(&mut out_i32, &mut out_f32, d);
+                    (true, out_indptr, out_i32, Vec::new(), out_f32, Vec::new())
+                } else {
+                    let mut out_i64 = vec![0_i64; new_nnz];
+                    dispatch_prod!(&mut out_i64, &mut out_f32, d);
+                    (false, out_indptr, Vec::new(), out_i64, out_f32, Vec::new())
+                }
+            }
+            ValSlice::F64(d) => {
+                let mut out_f64 = vec![0.0_f64; new_nnz];
+                if use_i32 {
+                    let mut out_i32 = vec![0_i32; new_nnz];
+                    dispatch_prod!(&mut out_i32, &mut out_f64, d);
+                    (true, out_indptr, out_i32, Vec::new(), Vec::new(), out_f64)
+                } else {
+                    let mut out_i64 = vec![0_i64; new_nnz];
+                    dispatch_prod!(&mut out_i64, &mut out_f64, d);
+                    (false, out_indptr, Vec::new(), out_i64, Vec::new(), out_f64)
+                }
+            }
+        }
+    });
+
+    let (py_indptr, py_indices) = if use_i32 {
+        let ip: Vec<i32> = out_indptr.into_iter().map(|v| v as i32).collect();
+        (
+            PyArray1::from_vec(py, ip).into_any().unbind(),
+            PyArray1::from_vec(py, out_i32).into_any().unbind(),
+        )
+    } else {
+        let ip: Vec<i64> = out_indptr.into_iter().map(|v| v as i64).collect();
+        (
+            PyArray1::from_vec(py, ip).into_any().unbind(),
+            PyArray1::from_vec(py, out_i64).into_any().unbind(),
+        )
+    };
+    let py_data = if is_f32 {
+        PyArray1::from_vec(py, out_f32).into_any().unbind()
+    } else {
+        PyArray1::from_vec(py, out_f64).into_any().unbind()
+    };
+    Ok((py_indptr, py_indices, py_data))
+}
