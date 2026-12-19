@@ -6718,14 +6718,16 @@ impl ConceptExpander {
         Ok((py_pairs, py_uniqs))
     }
 
-    /// Expand and additively roll up per-concept counts across ancestor groups in parallel.
+    /// Expand and roll up per-concept numeric values (sum for counts, max for recency) across ancestor groups in parallel.
     #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (rows, concepts, counts, mode = "sum"))]
     fn expand_count_bucket<'py>(
         &self,
         py: Python<'py>,
         rows: &Bound<'_, PyAny>,
         concepts: &Bound<'_, PyAny>,
         counts: Vec<PyReadonlyArray1<'_, f32>>,
+        mode: &str,
     ) -> PyResult<(
         Vec<(
             Bound<'py, PyArray1<i32>>,
@@ -6734,6 +6736,15 @@ impl ConceptExpander {
         )>,
         Vec<Bound<'py, PyArray1<i64>>>,
     )> {
+        let use_max = match mode {
+            "sum" => false,
+            "max" => true,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "mode must be 'sum' or 'max'",
+                ));
+            }
+        };
         let row_h = IntArray::extract(rows, "rows")?;
         let conc_h = IntArray::extract(concepts, "concepts")?;
         let row_v = row_h.view();
@@ -6820,8 +6831,17 @@ impl ConceptExpander {
                                     }
                                 };
                                 let base = slot * n_windows;
-                                for w in 0..n_windows {
-                                    acc[base + w] += raw_slices[w][idx];
+                                if use_max {
+                                    for w in 0..n_windows {
+                                        let v = raw_slices[w][idx];
+                                        if v > acc[base + w] {
+                                            acc[base + w] = v;
+                                        }
+                                    }
+                                } else {
+                                    for w in 0..n_windows {
+                                        acc[base + w] += raw_slices[w][idx];
+                                    }
                                 }
                             };
                             if let Some(&d) = index.cid_to_dense.get(&cid) {

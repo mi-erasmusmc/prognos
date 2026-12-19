@@ -18,6 +18,9 @@ from prognos._codec import from_json, to_json
 from prognos._data import PredictionData
 from prognos._db.covariates import (
     analysis_identity,
+    concepts_multi_window_sql,
+    concepts_sql,
+    measurement_values_multi_sql,
     measurement_values_sql,
     reference_schema,
 )
@@ -128,6 +131,19 @@ def _mini_omop_db(tmp_path: Path) -> pg.CdmDatabase:
             (100, 10, 1, 1),
             (100, 11, 1, 1);
 
+        CREATE TABLE condition_era (
+            condition_era_id BIGINT,
+            person_id BIGINT,
+            condition_concept_id BIGINT,
+            condition_era_start_date DATE,
+            condition_era_end_date DATE
+        );
+        -- Person 1: era ongoing past index date (2020-06-01) -> capped at window.end!
+        -- Person 2: era ended 2020-05-10 (22 days before index date).
+        INSERT INTO condition_era VALUES
+            (1, 1, 10, DATE '2020-05-01', DATE '2020-07-01'),
+            (2, 2, 10, DATE '2020-04-01', DATE '2020-05-10');
+
         CREATE TABLE condition_occurrence (
             condition_occurrence_id BIGINT,
             person_id BIGINT,
@@ -177,7 +193,10 @@ def _mini_omop_db(tmp_path: Path) -> pg.CdmDatabase:
             (4, 1, 200, DATE '2020-01-10', 80.0,  NULL, 8840, 70.0, 110.0),
             (5, 2, 200, DATE '2020-05-15', 90.0,  NULL, 8840, 70.0, 110.0),
             (6, 3, 200, DATE '2020-05-10', 110.0, NULL, 8840, 70.0, 110.0),
-            (7, 3, 200, DATE '2020-05-12', 110.0, NULL, 8840, 70.0, 110.0);
+            (7, 3, 200, DATE '2020-05-12', 110.0, NULL, 8840, 70.0, 110.0),
+            -- Same-date-only pair for Person 2 on concept 201 (no unit):
+            (8, 2, 201, DATE '2020-05-15', 90.0,  NULL, NULL, NULL, NULL),
+            (9, 2, 201, DATE '2020-05-15', 130.0, NULL, NULL, NULL, NULL);
 
         CREATE TABLE observation (
             observation_id BIGINT,
@@ -291,7 +310,20 @@ def test_measurement_and_observation_all_aggregates_fused_vs_standalone(tmp_path
         time_at_risk=pg.TimeAtRisk(1, 365),
         min_prior_observation=365,
     )
-    aggs = ("last", "first", "min", "max", "mean", "count", "sum", "std")
+    aggs = (
+        "last",
+        "first",
+        "min",
+        "max",
+        "mean",
+        "count",
+        "sum",
+        "std",
+        "delta",
+        "trend",
+        "range",
+        "slope",
+    )
     try:
         analyses: list[Any] = []
         for dom in ("measurement", "observation"):
@@ -915,3 +947,339 @@ def test_lightgbm_streamed_validation_with_constant_and_empty_cols(
         valid_names=["val"],
     )
     assert booster.num_trees() == 5
+
+
+def test_concepts_recency_exact_ancestors_eras_and_dialects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concepts(value='recency') computes 1/(1+ln(1+days)), max-rolls ancestors, and caps eras."""
+    import math
+
+    def _rec(days: int) -> float:
+        return 1.0 / (1.0 + math.log1p(days))
+
+    cdm = _mini_omop_db(tmp_path)
+    problem = pg.Problem(
+        target=pg.Cohort(1),
+        outcome=pg.Cohort(2),
+        time_at_risk=pg.TimeAtRisk(1, 365),
+        min_prior_observation=365,
+    )
+    try:
+        # 1. Multi-window recency without ancestors + index-day recency == 1.0.
+        cov_rec = Covariates(
+            analyses=[
+                Concepts("condition", window=Window(-30, -1), value="recency"),
+                Concepts("condition", window=Window(-365, -1), value="recency"),
+            ]
+        )
+        assert from_json(to_json(cov_rec, kind="covariates"), Covariates, kind="covariates") == (
+            cov_rec
+        )
+        d_rec = pg.extract(problem, cdm, covariates=cov_rec)
+        refs = d_rec.covariate_data.reference.to_pylist()
+        assert all(not r["is_binary"] and r["missing_means_zero"] for r in refs)
+        assert all("recency" in str(r["name"]) for r in refs)
+
+        def _as_map(data: PredictionData) -> dict[tuple[int, int, int | None], float]:
+            p = {int(r["row_id"]): int(r["person_id"]) for r in data.population.to_pylist()}
+            cm = {
+                int(r["covariate_id"]): (int(r["concept_id"]), r["window_start"])
+                for r in data.covariate_data.reference.to_pylist()
+            }
+            out: dict[tuple[int, int, int | None], float] = {}
+            for r in data.covariate_data.to_arrow().to_pylist():
+                out[(p[int(r["row_id"])], *cm[int(r["covariate_id"])])] = float(r["value"])
+            return out
+
+        vals = _as_map(d_rec)
+        # Index date 2020-06-01:
+        # Person 1: concept 10 most recent 2020-05-25 -> 7 days; concept 11 on 2020-05-28 -> 4 days;
+        #           concept 100 on 2020-05-15 -> 17 days.
+        # Person 2: concept 10 on 2020-05-22 -> 10 days (2020-06-01 excluded by end=-1).
+        assert vals[(1, 10, -30)] == pytest.approx(_rec(7), rel=1e-5)
+        assert vals[(1, 10, -365)] == pytest.approx(_rec(7), rel=1e-5)
+        assert vals[(1, 11, -30)] == pytest.approx(_rec(4), rel=1e-5)
+        assert vals[(1, 100, -30)] == pytest.approx(_rec(17), rel=1e-5)
+        assert vals[(2, 10, -30)] == pytest.approx(_rec(10), rel=1e-5)
+
+        # Index-day event (window end=0): Person 2 has concept 10 on 2020-06-01 -> days=0 -> 1.0!
+        d_idx0 = pg.extract(
+            problem,
+            cdm,
+            covariates=Covariates(
+                analyses=[Concepts("condition", window=Window(-30, 0), value="recency")]
+            ),
+        )
+        m_idx0 = _as_map(d_idx0)
+        assert m_idx0[(2, 10, -30)] == pytest.approx(1.0, rel=1e-6)
+
+        # 2. Ancestor MAX rollup: Rust vs SQL parity (single-window AND multi-window).
+        cov_anc = Covariates(
+            analyses=[
+                Concepts("condition", window=Window(-30, -1), ancestors=True, value="recency"),
+                Concepts("condition", window=Window(-365, -1), ancestors=True, value="recency"),
+            ]
+        )
+        d_rust = pg.extract(problem, cdm, covariates=cov_anc)
+        monkeypatch.setenv("PROGNOS_DISABLE_NATIVE", "1")
+        d_sql = pg.extract(problem, cdm, covariates=cov_anc)
+        # Single-window SQL vs Rust parity too.
+        cov_anc_1 = Covariates(
+            analyses=[
+                Concepts("condition", window=Window(-30, -1), ancestors=True, value="recency")
+            ]
+        )
+        d_sql_1 = pg.extract(problem, cdm, covariates=cov_anc_1)
+        monkeypatch.delenv("PROGNOS_DISABLE_NATIVE", raising=False)
+        d_rust_1 = pg.extract(problem, cdm, covariates=cov_anc_1)
+
+        m_rust = _as_map(d_rust)
+        m_sql = _as_map(d_sql)
+        assert m_rust.keys() == m_sql.keys()
+        for k in m_rust:
+            assert m_rust[k] == pytest.approx(m_sql[k], rel=1e-6, abs=1e-6)
+        assert _as_map(d_rust_1).keys() == _as_map(d_sql_1).keys()
+        for k in _as_map(d_rust_1):
+            assert _as_map(d_rust_1)[k] == pytest.approx(_as_map(d_sql_1)[k], rel=1e-6, abs=1e-6)
+
+        # Person 1 ancestor 100: direct 05-15 (17d), child 10 05-25 (7d), child 11 05-28 (4d)
+        # -> MAX recency = _rec(4)!
+        assert m_rust[(1, 100, -30)] == pytest.approx(_rec(4), rel=1e-5)
+        assert m_rust[(1, 100, -365)] == pytest.approx(_rec(4), rel=1e-5)
+        # Person 2 ancestor 100: only child 10 on 05-22 (10d) -> _rec(10)!
+        assert m_rust[(2, 100, -30)] == pytest.approx(_rec(10), rel=1e-5)
+
+        # 3. Era recency caps ongoing eras at window.end (zero future leakage!).
+        d_era = pg.extract(
+            problem,
+            cdm,
+            covariates=Covariates(
+                analyses=[
+                    Concepts("condition", window=Window(-365, -31), eras=True, value="recency"),
+                    Concepts("condition", window=Window(-30, -1), eras=True, value="recency"),
+                ]
+            ),
+        )
+        m_era = _as_map(d_era)
+        # Person 1 era [2020-05-01, 2020-07-01] overlaps [-365, -31] (capped to -31 -> 31d)
+        # and [-30, -1] (capped to -1 -> 1d)!
+        assert m_era[(1, 10, -365)] == pytest.approx(_rec(31), rel=1e-5)
+        assert m_era[(1, 10, -30)] == pytest.approx(_rec(1), rel=1e-5)
+        # Person 2 era [2020-04-01, 2020-05-10] ended 22d before index:
+        # capped to 31d in [-365, -31], actual 22d in [-30, -1]!
+        assert m_era[(2, 10, -365)] == pytest.approx(_rec(31), rel=1e-5)
+        assert m_era[(2, 10, -30)] == pytest.approx(_rec(22), rel=1e-5)
+
+        # 4. select_covariates distinguishes presence / count / recency cleanly.
+        d_all3 = pg.extract(
+            problem,
+            cdm,
+            covariates=Covariates(
+                analyses=[
+                    Concepts("condition", window=Window(-30, -1), value="presence"),
+                    Concepts("condition", window=Window(-30, -1), value="count"),
+                    Concepts("condition", window=Window(-30, -1), value="recency"),
+                ]
+            ),
+        )
+        only_rec = d_all3.select_covariates(
+            Covariates(analyses=[Concepts("condition", window=Window(-30, -1), value="recency")])
+        )
+        assert only_rec.covariate_data.reference.num_rows > 0
+        assert all(
+            "recency" in str(r["analysis"]) for r in only_rec.covariate_data.reference.to_pylist()
+        )
+        with pytest.raises(SpecError):
+            only_rec.select_covariates(
+                Covariates(analyses=[Concepts("condition", window=Window(-30, -1), value="count")])
+            )
+
+        # 5. R PLP bridge rejects value='recency'.
+        with pytest.raises(DataError, match="recency"):
+            prognos_to_fe_settings(
+                Covariates(
+                    analyses=[Concepts("condition", window=Window(-30, -1), value="recency")]
+                )
+            )
+
+        # 6. Multi-dialect SQL uses LOG() on sqlserver and LN() on postgresql/databricks.
+        for dial, expected_fn in (
+            ("postgresql", "LN("),
+            ("databricks", "LN("),
+            ("sqlserver", "LOG("),
+        ):
+            ctx = ExtractionContext(
+                dialect=dial, cdm_schema="cdm", cohort_table="pop", generated_cohorts="cohort.c"
+            )
+            sql_1 = concepts_sql(
+                Concepts("condition", window=Window(-30, -1), value="recency", ancestors=True),
+                ctx,
+                names=True,
+            )
+            sql_m, _ = concepts_multi_window_sql(
+                [
+                    Concepts("condition", window=Window(-30, -1), value="recency", ancestors=True),
+                    Concepts("condition", window=Window(-365, -1), value="recency", ancestors=True),
+                ],
+                ctx,
+            )
+            for s in (sql_1, sql_m):
+                assert expected_fn in s
+                if dial == "sqlserver":
+                    assert "LN(" not in s
+    finally:
+        cdm.close()
+
+
+def test_measurement_trajectory_aggregates_ground_truth_and_guards(tmp_path: Path) -> None:
+    """delta/trend/range/slope produce exact values, omit n<2 / var(t)=0, and guard range groups."""
+    cdm = _mini_omop_db(tmp_path)
+    problem = pg.Problem(
+        target=pg.Cohort(1),
+        outcome=pg.Cohort(2),
+        time_at_risk=pg.TimeAtRisk(1, 365),
+        min_prior_observation=365,
+    )
+    traj_aggs = ("delta", "trend", "range", "slope")
+    for agg in traj_aggs:
+        with pytest.raises(SpecError, match="as_range_groups=True"):
+            MeasurementValues(window=Window(-30, -1), aggregate=agg, as_range_groups=True)
+        with pytest.raises(DataError, match=agg):
+            prognos_to_fe_settings(
+                Covariates(analyses=[MeasurementValues(window=Window(-30, -1), aggregate=agg)])
+            )
+
+    cov_preset = Covariates.meds_tab(
+        windows=(-30, -365),
+        measurement_aggregates=("last", "mean", "delta", "trend", "range", "slope"),
+    )
+    assert from_json(to_json(cov_preset, kind="covariates"), Covariates, kind="covariates") == (
+        cov_preset
+    )
+
+    try:
+        analyses = [
+            MeasurementValues(window=Window(ws, -1), aggregate=agg)
+            for ws in (-30, -365)
+            for agg in traj_aggs
+        ]
+        data = pg.extract(problem, cdm, covariates=Covariates(analyses=analyses))
+        p_by_row = {int(r["row_id"]): int(r["person_id"]) for r in data.population.to_pylist()}
+        refs = data.covariate_data.reference.to_pylist()
+        assert all(not r["is_binary"] and not r["missing_means_zero"] for r in refs)
+        cid_map: dict[tuple[int, int, str], int] = {}
+        for r in refs:
+            for agg in traj_aggs:
+                if f'"{agg}"' in str(r["analysis"]):
+                    cid_map[(int(r["concept_id"]), int(r["window_start"]), agg)] = int(
+                        r["covariate_id"]
+                    )
+        vals = {
+            (p_by_row[int(r["row_id"])], int(r["covariate_id"])): float(r["value"])
+            for r in data.covariate_data.to_arrow().to_pylist()
+        }
+
+        # Person 1 Glucose(200) in [-30, -1]:
+        # 05-10 (t=-22): 100; 05-20 (t=-12): 120 & 140 (last=120 tie-break, first=100, mean=120)
+        assert vals[(1, cid_map[(200, -30, "delta")])] == pytest.approx(0.0, abs=1e-6)
+        assert vals[(1, cid_map[(200, -30, "trend")])] == pytest.approx(20.0, abs=1e-5)
+        assert vals[(1, cid_map[(200, -30, "range")])] == pytest.approx(40.0, abs=1e-5)
+        assert vals[(1, cid_map[(200, -30, "slope")])] == pytest.approx(3.0, abs=1e-5)
+
+        # Person 1 Glucose(200) in [-365, -1]: adds 01-10 (80.0) -> mean=110, last=120, first=80
+        assert vals[(1, cid_map[(200, -365, "delta")])] == pytest.approx(10.0, abs=1e-5)
+        assert vals[(1, cid_map[(200, -365, "trend")])] == pytest.approx(40.0, abs=1e-5)
+        assert vals[(1, cid_map[(200, -365, "range")])] == pytest.approx(60.0, abs=1e-5)
+        # Person 2 Glucose(200): single observation -> all 4 omitted!
+        for agg in traj_aggs:
+            assert (2, cid_map[(200, -30, agg)]) not in vals
+            assert (2, cid_map[(200, -365, agg)]) not in vals
+
+        # Person 3 Glucose(200): two equal values (110, 110) on distinct dates -> all 4 == 0.0!
+        for agg in traj_aggs:
+            assert vals[(3, cid_map[(200, -30, agg)])] == pytest.approx(0.0, abs=1e-6)
+
+        # Person 2 concept 201: two observations on SAME date (90, 130):
+        #   last=90, first=90, mean=110 -> delta=-20, trend=0, range=40, slope omitted!
+        assert vals[(2, cid_map[(201, -30, "delta")])] == pytest.approx(-20.0, abs=1e-5)
+        assert vals[(2, cid_map[(201, -30, "trend")])] == pytest.approx(0.0, abs=1e-6)
+        assert vals[(2, cid_map[(201, -30, "range")])] == pytest.approx(40.0, abs=1e-5)
+        assert (201, -30, "slope") not in cid_map
+
+        # Multi-dialect SQL generation & non-DuckDB fusion guards.
+        for dial in ("postgresql", "databricks", "sqlserver"):
+            ctx = ExtractionContext(
+                dialect=dial, cdm_schema="cdm", cohort_table="pop", generated_cohorts="cohort.c"
+            )
+            for agg in traj_aggs:
+                sql = measurement_values_sql(
+                    MeasurementValues(window=Window(-30, -1), aggregate=agg), ctx
+                )
+                if dial == "sqlserver":
+                    assert "REGR_SLOPE(" not in sql
+                elif agg == "slope":
+                    assert "REGR_SLOPE(" in sql
+            # Non-DuckDB multi-sql accepts range & slope, rejects delta & trend.
+            sql_multi = measurement_values_multi_sql(
+                [
+                    MeasurementValues(window=Window(-30, -1), aggregate="range"),
+                    MeasurementValues(window=Window(-365, -1), aggregate="slope"),
+                ],
+                ctx,
+            )
+            if dial == "sqlserver":
+                assert "REGR_SLOPE(" not in sql_multi
+            else:
+                assert "REGR_SLOPE(" in sql_multi
+            with pytest.raises(ValueError, match="duckdb"):
+                measurement_values_multi_sql(
+                    [MeasurementValues(window=Window(-30, -1), aggregate="delta")], ctx
+                )
+    finally:
+        cdm.close()
+
+
+def test_recency_and_trajectories_end_to_end_eunomia(eunomia_file: Path) -> None:
+    """Concepts(value='recency') and trajectory aggregates integrate cleanly with LASSO+splines."""
+    from prognos.preprocessing import PresenceIndicators, QuantileSplines
+
+    problem = pg.Problem(
+        target=pg.Cohort(1),
+        outcome=pg.Cohort(3),
+        time_at_risk=pg.TimeAtRisk(1, 365),
+    )
+    cov = pg.Covariates.meds_tab(
+        windows=(-30, -365, None),
+        domains=("condition", "drug"),
+        measurement_aggregates=("last", "mean", "delta", "trend", "range", "slope"),
+        ancestors=True,
+    ).add(
+        Concepts("condition", window=Window(None, -1), ancestors=True, value="recency"),
+        Concepts("drug", window=Window(None, -1), ancestors=True, value="recency"),
+    )
+    with pg.connect(eunomia_file) as cdm:
+        data = pg.extract(problem, cdm, covariates=cov, max_persons=400, seed=42)
+    ref_analyses = [str(r["analysis"]) for r in data.covariate_data.reference.to_pylist()]
+    assert any('"value":"recency"' in a for a in ref_analyses)
+    res = pg.develop(
+        problem,
+        data,
+        estimator=pg.LogisticRegression(),
+        preprocessing=[
+            RemoveRareCovariates(),
+            PresenceIndicators(columns="all"),
+            LogTransform(columns="non_binary"),
+            Normalize(method="robust"),
+            QuantileSplines(bins=6, columns="non_binary"),
+        ],
+        split=pg.Split(test_fraction=0.25, folds=3),
+        ci=None,
+        seed=42,
+    )
+    auroc = next(
+        float(r["value"])
+        for r in res.evaluation["test"].metrics.to_pylist()
+        if r["metric"] == "auroc" and r["subgroup"] is None
+    )
+    assert 0.5 <= auroc <= 1.0

@@ -224,6 +224,19 @@ def demographics_sql(analysis: Demographics, context: ExtractionContext) -> str:
     return "UNION ALL\n".join(parts)
 
 
+def _recency_days_expr(d: Dialect, date_expr: str, window: Window) -> str:
+    """Return non-negative days before ``c.index_date``, capped at ``window.end``."""
+    raw_days = d.date_diff(date_expr, "c.index_date")
+    min_days = max(0, -int(window.end))
+    return f"CASE WHEN {raw_days} < {min_days} THEN {min_days} ELSE {raw_days} END"
+
+
+def _recency_score_expr(d: Dialect, min_days_agg: str) -> str:
+    """Return bounded smooth recency ``1 / (1 + ln(1 + days))`` in ``(0, 1]``."""
+    days_dbl = d.cast(min_days_agg, "double")
+    return d.cast(f"(1.0 / (1.0 + {d.ln(f'1.0 + {days_dbl}')}))", "real")
+
+
 def concepts_sql(
     analysis: Concepts,
     context: ExtractionContext,
@@ -278,7 +291,7 @@ def concepts_sql(
     )
     included = _included_condition(f"x.{concept_column}", analysis.include_concepts)
     where = f"WHERE {condition} AND x.{concept_column} <> 0{excluded}{included}\n"
-    is_count = analysis.value == "count"
+    is_value = analysis.value != "presence"
     one = d.cast("1", "real")
     hint = cohort_select_hint(context)
     if analysis.ancestors:
@@ -287,13 +300,26 @@ def concepts_sql(
             + concept_groups_sql(d, context.cdm_schema, analysis.domain, eras=analysis.eras)
             + "\n)"
         )
-    if is_count:
-        cnt_val = d.cast("COUNT(*)", "real")
+    if is_value:
+        if analysis.value == "count":
+            base_val = "COUNT(*)"
+            single_val = d.cast("COUNT(*)", "real")
+            rollup_val = d.cast("SUM(e.val)", "real")
+        else:
+            rec_date = (
+                f"COALESCE(x.{table}_end_date, x.{table}_start_date)"
+                if analysis.eras
+                else f"x.{date_column}"
+            )
+            days_expr = _recency_days_expr(d, rec_date, window)
+            single_val = _recency_score_expr(d, f"MIN({days_expr})")
+            base_val = single_val
+            rollup_val = d.cast("MAX(e.val)", "real")
         if not names and not analysis.ancestors:
             return (
                 f"SELECT {hint}c.row_id AS row_id,\n"
                 f"  {d.cast(f'x.{concept_column}', 'bigint')} AS covariate_key,\n"
-                f"  {cnt_val} AS value\n"
+                f"  {single_val} AS value\n"
                 f"{source}{where}"
                 f"GROUP BY c.row_id, x.{concept_column}"
             )
@@ -301,17 +327,17 @@ def concepts_sql(
             return (
                 f"WITH base AS (\n"
                 f"  SELECT {hint}c.row_id AS row_id, x.{concept_column} AS concept_id,\n"
-                f"    COUNT(*) AS cnt\n"
+                f"    {base_val} AS val\n"
                 f"  {source.rstrip()}\n"
                 f"  {where.rstrip()}\n"
                 f"  GROUP BY c.row_id, x.{concept_column}\n"
                 f")\n"
                 f"SELECT e.row_id AS row_id, {d.cast('e.concept_id', 'bigint')} AS covariate_key,\n"
-                f"  {d.cast('SUM(e.cnt)', 'real')} AS value\n"
+                f"  {rollup_val} AS value\n"
                 f"FROM (\n"
-                f"  SELECT row_id, concept_id, cnt FROM base\n"
+                f"  SELECT row_id, concept_id, val FROM base\n"
                 f"  UNION ALL\n"
-                f"  SELECT b.row_id AS row_id, g.ancestor_concept_id AS concept_id, b.cnt AS cnt\n"
+                f"  SELECT b.row_id AS row_id, g.ancestor_concept_id AS concept_id, b.val AS val\n"
                 f"  FROM base b\n"
                 f"  INNER JOIN {groups} g\n"
                 f"    ON g.descendant_concept_id = b.concept_id\n"
@@ -326,7 +352,7 @@ def concepts_sql(
             return (
                 f"SELECT {hint}c.row_id AS row_id, {d.cast(key, 'bigint')} AS covariate_key,\n"
                 f"  {name} AS covariate_name,\n"
-                f"  {cnt_val} AS value\n"
+                f"  {single_val} AS value\n"
                 f"{source}"
                 f"LEFT JOIN {concept} k ON k.concept_id = {key}\n"
                 f"{where}"
@@ -337,18 +363,18 @@ def concepts_sql(
         return (
             f"WITH base AS (\n"
             f"  SELECT {hint}c.row_id AS row_id, x.{concept_column} AS concept_id,\n"
-            f"    COUNT(*) AS cnt\n"
+            f"    {base_val} AS val\n"
             f"  {source.rstrip()}\n"
             f"  {where.rstrip()}\n"
             f"  GROUP BY c.row_id, x.{concept_column}\n"
             f")\n"
             f"SELECT e.row_id AS row_id, {d.cast('e.concept_id', 'bigint')} AS covariate_key,\n"
             f"  {name} AS covariate_name,\n"
-            f"  {d.cast('SUM(e.cnt)', 'real')} AS value\n"
+            f"  {rollup_val} AS value\n"
             f"FROM (\n"
-            f"  SELECT row_id, concept_id, cnt FROM base\n"
+            f"  SELECT row_id, concept_id, val FROM base\n"
             f"  UNION ALL\n"
-            f"  SELECT b.row_id AS row_id, g.ancestor_concept_id AS concept_id, b.cnt AS cnt\n"
+            f"  SELECT b.row_id AS row_id, g.ancestor_concept_id AS concept_id, b.val AS val\n"
             f"  FROM base b\n"
             f"  INNER JOIN {groups} g\n"
             f"    ON g.descendant_concept_id = b.concept_id\n"
@@ -507,6 +533,24 @@ def _concepts_window_preamble(
         ]
         flag_exprs = ",\n  ".join(exprs)
         enclosing_out: int | None = None
+    elif first.value == "recency":
+        flag_indices = list(range(len(analyses)))
+        rec_date = (
+            f"COALESCE(x.{table}_end_date, x.{table}_start_date)"
+            if first.eras
+            else f"x.{date_column}"
+        )
+        exprs = []
+        for j in flag_indices:
+            days_j = _recency_days_expr(d, rec_date, analyses[j].window)
+            agg_days = (
+                f"MIN({days_j})"
+                if j == enclosing_idx
+                else f"MIN(CASE WHEN {conds[j]} THEN {days_j} ELSE NULL END)"
+            )
+            exprs.append(f"{_recency_score_expr(d, agg_days)} AS _w{j}")
+        flag_exprs = ",\n  ".join(exprs)
+        enclosing_out = None
     else:
         flag_indices = [j for j in range(len(analyses)) if j != enclosing_idx]
         flag_exprs = ",\n  ".join(
@@ -559,7 +603,7 @@ def concepts_base_sql(
     )
     cid_expr = d.cast(f"x.{concept_column}", "bigint")
     hint = cohort_select_hint(context)
-    if len(analyses) == 1 and first.value != "count":
+    if len(analyses) == 1 and first.value == "presence":
         sql = (
             f"SELECT {hint}DISTINCT c.row_id AS row_id,\n"
             f"  {cid_expr} AS concept_id\n"
@@ -630,11 +674,18 @@ def concepts_multi_window_sql(
     b_flags = ", ".join(f"_w{j}" for j in flag_indices)
     b_prefixed = ", ".join(f"b._w{j}" for j in flag_indices)
     is_count = first.value == "count"
+    is_recency = first.value == "recency"
     agg_flags = ", ".join(
-        (f"{d.cast(f'SUM(_w{j})', 'real')} AS _w{j}" if is_count else f"MAX(_w{j}) AS _w{j}")
+        (
+            f"{d.cast(f'SUM(_w{j})', 'real')} AS _w{j}"
+            if is_count
+            else f"{d.cast(f'MAX(_w{j})', 'real')} AS _w{j}"
+            if is_recency
+            else f"MAX(_w{j}) AS _w{j}"
+        )
         for j in flag_indices
     )
-    self_guard = " AND g.ancestor_concept_id <> b.concept_id" if is_count else ""
+    self_guard = " AND g.ancestor_concept_id <> b.concept_id" if (is_count or is_recency) else ""
     sql = (
         f"WITH base AS (\n"
         f"  SELECT {hint}c.row_id AS row_id, x.{concept_column} AS concept_id,\n"
@@ -915,7 +966,11 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
     ``aggregate`` picks the summary when an entry has several values in the window:
     ``"last"`` takes the latest date (lowest value tie-break), ``"first"`` takes the
     earliest date (lowest value tie-break), ``"min"``, ``"max"``, ``"mean"``, ``"sum"``,
-    ``"count"``, and ``"std"`` (sample standard deviation, omitted when count < 2).
+    ``"count"``, ``"std"`` (sample standard deviation, omitted when count < 2),
+    ``"delta"`` (``last - mean``, omitted when count < 2), ``"trend"`` (``last - first``,
+    omitted when count < 2), ``"range"`` (``max - min``, omitted when count < 2), and
+    ``"slope"`` (OLS change per day vs date offset, omitted when fewer than two distinct
+    dates are recorded).
     """
     d = dialect_for(context.dialect)
     table_name, concept_col, date_col = _MEASUREMENT_SOURCES[analysis.domain]
@@ -929,6 +984,11 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
         if ranges
         else ""
     )
+    offset_column = (
+        f",\n    {d.cast(d.date_diff('c.index_date', f'x.{date_col}'), 'double')} AS day_offset"
+        if analysis.aggregate == "slope"
+        else ""
+    )
     range_filter = (
         "\n    AND x.range_low IS NOT NULL AND x.range_high IS NOT NULL" if ranges else ""
     )
@@ -939,7 +999,7 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
         f"  SELECT {hint}c.row_id AS row_id, x.{concept_col} AS concept_id,\n"
         f"    {d.cast('COALESCE(x.unit_concept_id, 0)', 'bigint')} AS unit_concept_id,\n"
         f"    x.{date_col} AS event_date,\n"
-        f"    {d.cast('x.value_as_number', 'double')} AS value{range_columns}\n"
+        f"    {d.cast('x.value_as_number', 'double')} AS value{range_columns}{offset_column}\n"
         f"  FROM {context.cohort_table} c\n"
         f"  INNER JOIN {table_ref} x ON x.person_id = c.person_id\n"
         f"  WHERE {condition} AND x.{concept_col} <> 0\n"
@@ -978,11 +1038,54 @@ def measurement_values_sql(analysis: MeasurementValues, context: ExtractionConte
         aggregated = (
             f",\na AS (\n  SELECT {keys}, {group} AS range_group\n  FROM m\n  GROUP BY {keys}\n)\n"
         )
+    elif analysis.aggregate == "delta":
+        aggregated = (
+            ",\nranked AS (\n"
+            f"  SELECT {keys}, value,\n"
+            f"    ROW_NUMBER() OVER (PARTITION BY {keys}\n"
+            "      ORDER BY event_date DESC, value ASC) AS rn,\n"
+            f"    AVG(value) OVER (PARTITION BY {keys}) AS mean_val,\n"
+            f"    COUNT(*) OVER (PARTITION BY {keys}) AS cnt\n"
+            "  FROM m\n"
+            "),\n"
+            "a AS (\n"
+            f"  SELECT {keys}, (value - mean_val) AS value, 0 AS range_group\n"
+            "  FROM ranked\n"
+            "  WHERE rn = 1 AND cnt >= 2\n"
+            ")\n"
+        )
+    elif analysis.aggregate == "trend":
+        aggregated = (
+            ",\nranked AS (\n"
+            f"  SELECT {keys}, value,\n"
+            f"    ROW_NUMBER() OVER (PARTITION BY {keys}\n"
+            "      ORDER BY event_date DESC, value ASC) AS rn_last,\n"
+            f"    ROW_NUMBER() OVER (PARTITION BY {keys}\n"
+            "      ORDER BY event_date ASC, value ASC) AS rn_first,\n"
+            f"    COUNT(*) OVER (PARTITION BY {keys}) AS cnt\n"
+            "  FROM m\n"
+            "),\n"
+            "a AS (\n"
+            f"  SELECT {keys},\n"
+            "    (MAX(CASE WHEN rn_last = 1 THEN value ELSE NULL END)\n"
+            "     - MAX(CASE WHEN rn_first = 1 THEN value ELSE NULL END)) AS value,\n"
+            "    0 AS range_group\n"
+            "  FROM ranked\n"
+            "  WHERE cnt >= 2 AND (rn_last = 1 OR rn_first = 1)\n"
+            f"  GROUP BY {keys}\n"
+            ")\n"
+        )
     else:
         if analysis.aggregate == "count":
             agg_expr = d.cast("COUNT(*)", "double")
         elif analysis.aggregate == "std":
             agg_expr = d.stddev_samp("value")
+            having_non_null = "\nWHERE a.value IS NOT NULL"
+        elif analysis.aggregate == "range":
+            agg_expr = "CASE WHEN COUNT(*) >= 2 THEN MAX(value) - MIN(value) ELSE NULL END"
+            having_non_null = "\nWHERE a.value IS NOT NULL"
+        elif analysis.aggregate == "slope":
+            agg_expr = d.regr_slope("value", "day_offset")
             having_non_null = "\nWHERE a.value IS NOT NULL"
         else:
             function = {"min": "MIN", "max": "MAX", "mean": "AVG", "sum": "SUM"}[analysis.aggregate]
@@ -1035,9 +1138,10 @@ def measurement_values_multi_sql(
     """Return one single-pass SQL query across multiple ``MeasurementValues`` analyses.
 
     All analyses must have ``as_range_groups=False`` and share ``(domain, include_concepts)``.
-    On DuckDB, all aggregates (including ``"last"`` and ``"first"`` via ``arg_min``) are fused
-    into a single ``GROUP BY`` hash aggregate; on other dialects, pure aggregates
-    (``count``, ``min``, ``max``, ``mean``, ``sum``, ``std``) are fused.
+    On DuckDB, all aggregates (including ``"last"``, ``"first"``, ``"delta"``, and ``"trend"``
+    via ``arg_min``) are fused into a single ``GROUP BY`` hash aggregate; on other dialects,
+    pure aggregates (``count``, ``min``, ``max``, ``mean``, ``sum``, ``std``, ``range``,
+    ``slope``) are fused.
     """
     if not analyses:
         raise ValueError("At least one MeasurementValues analysis is required")
@@ -1053,8 +1157,10 @@ def measurement_values_multi_sql(
 
     d = dialect_for(context.dialect)
     is_duckdb = context.dialect == "duckdb"
-    if not is_duckdb and any(a.aggregate in ("last", "first") for a in analyses):
-        raise ValueError("last/first multi-aggregate fusion requires the duckdb dialect")
+    if not is_duckdb and any(a.aggregate in ("last", "first", "delta", "trend") for a in analyses):
+        raise ValueError(
+            "last/first/delta/trend multi-aggregate fusion requires the duckdb dialect"
+        )
 
     table_name, concept_col, date_col = _MEASUREMENT_SOURCES[first.domain]
     table_ref = d.qualify(context.cdm_schema, table_name)
@@ -1078,6 +1184,7 @@ def measurement_values_multi_sql(
     included = _included_condition(f"x.{concept_col}", first.include_concepts)
     val_expr = d.cast("x.value_as_number", "double")
     day_num = f"date_diff('day', DATE '1970-01-01', CAST(x.{date_col} AS DATE))"
+    t_expr = d.cast(d.date_diff("c.index_date", f"x.{date_col}"), "double")
 
     agg_cols: list[str] = []
     for j, a in enumerate(analyses):
@@ -1085,6 +1192,7 @@ def measurement_values_multi_sql(
             enclosing_idx is not None and a.window == analyses[enclosing_idx].window
         )
         v_j = val_expr if is_enclosing else f"CASE WHEN {conds[j]} THEN {val_expr} ELSE NULL END"
+        cnt_j = "COUNT(*)" if is_enclosing else f"COUNT({v_j})"
         if a.aggregate == "count":
             if is_enclosing:
                 expr = d.cast("COUNT(*)", "real")
@@ -1100,6 +1208,42 @@ def measurement_values_multi_sql(
                     f"arg_min({val_expr}, CASE WHEN {conds[j]} THEN {key_struct} ELSE NULL END)",
                     "real",
                 )
+        elif a.aggregate == "delta":
+            key_last = f"struct_pack(d := -({day_num}), v := {val_expr})"
+            last_j = (
+                f"arg_min({val_expr}, {key_last})"
+                if is_enclosing
+                else f"arg_min({val_expr}, CASE WHEN {conds[j]} THEN {key_last} ELSE NULL END)"
+            )
+            expr = d.cast(
+                f"CASE WHEN {cnt_j} >= 2 THEN ({last_j} - AVG({v_j})) ELSE NULL END",
+                "real",
+            )
+        elif a.aggregate == "trend":
+            key_last = f"struct_pack(d := -({day_num}), v := {val_expr})"
+            key_first = f"struct_pack(d := {day_num}, v := {val_expr})"
+            last_j = (
+                f"arg_min({val_expr}, {key_last})"
+                if is_enclosing
+                else f"arg_min({val_expr}, CASE WHEN {conds[j]} THEN {key_last} ELSE NULL END)"
+            )
+            first_j = (
+                f"arg_min({val_expr}, {key_first})"
+                if is_enclosing
+                else f"arg_min({val_expr}, CASE WHEN {conds[j]} THEN {key_first} ELSE NULL END)"
+            )
+            expr = d.cast(
+                f"CASE WHEN {cnt_j} >= 2 THEN ({last_j} - {first_j}) ELSE NULL END",
+                "real",
+            )
+        elif a.aggregate == "range":
+            expr = d.cast(
+                f"CASE WHEN {cnt_j} >= 2 THEN (MAX({v_j}) - MIN({v_j})) ELSE NULL END",
+                "real",
+            )
+        elif a.aggregate == "slope":
+            t_j = t_expr if is_enclosing else f"CASE WHEN {conds[j]} THEN {t_expr} ELSE NULL END"
+            expr = d.cast(d.regr_slope(v_j, t_j), "real")
         elif a.aggregate == "std":
             expr = d.cast(d.stddev_samp(v_j), "real")
         else:
@@ -1339,8 +1483,8 @@ def analysis_label(analysis: CovariateAnalysis) -> str:
         span = f" (days {window.start} to {window.end})"
     if isinstance(analysis, Concepts):
         kind = "era" if analysis.eras else "occurrence"
-        if analysis.value == "count":
-            kind += " count"
+        if analysis.value != "presence":
+            kind += f" {analysis.value}"
         if analysis.ancestors:
             kind += " or group"
         return f"{analysis.domain} {kind}{span}"
@@ -1436,7 +1580,7 @@ def _covariate_kind(analysis: CovariateAnalysis, key: int) -> tuple[bool, bool]:
     """Return ``is_binary`` and ``missing_means_zero`` of one covariate of an analysis."""
     from prognos.covariates import Concepts, Demographics, MeasurementValues
 
-    if isinstance(analysis, Concepts) and analysis.value == "count":
+    if isinstance(analysis, Concepts) and analysis.value != "presence":
         return False, True
     if isinstance(analysis, MeasurementValues):
         if analysis.as_range_groups:
@@ -1980,8 +2124,8 @@ def _group_progress_label(group_analyses: Sequence[Concepts]) -> str:
     """Return a concise human-readable label for a fused ``Concepts`` group."""
     first = group_analyses[0]
     kind = "era" if first.eras else "occurrence"
-    if first.value == "count":
-        kind += " count"
+    if first.value != "presence":
+        kind += f" {first.value}"
     base = f"{first.domain} {kind}"
     if first.ancestors:
         base += " + ancestors"
@@ -2513,12 +2657,16 @@ def _expand_concepts_count_group_client_side(
         win_maps: list[dict[int, int]] = [{} for _ in flag_indices]
         expander = native.ConceptExpander(desc_keys, edge_off, edge_anc, excluded_np)
 
+        rollup_mode = "max" if concepts.value == "recency" else "sum"
+
         def _expand_count_bucket(
             b_rows: NDArray[np.int32],
             b_concs: NDArray[np.int64],
             b_counts: list[NDArray[np.float32]],
         ) -> None:
-            win_triples, win_uniqs = expander.expand_count_bucket(b_rows, b_concs, b_counts)
+            win_triples, win_uniqs = expander.expand_count_bucket(
+                b_rows, b_concs, b_counts, mode=rollup_mode
+            )
             for w_pos, a_pos in enumerate(flag_indices):
                 c_analysis = group_analyses[a_pos]
                 out_r, out_k, out_v = win_triples[w_pos]
@@ -2688,7 +2836,8 @@ def _run_analyses(
         elif type(analysis).build_sql is MeasurementValues.build_sql:
             mv = cast("MeasurementValues", analysis)
             can_fuse = not mv.as_range_groups and (
-                context.dialect == "duckdb" or mv.aggregate not in ("last", "first")
+                context.dialect == "duckdb"
+                or mv.aggregate not in ("last", "first", "delta", "trend")
             )
             if can_fuse:
                 measurement_groups.setdefault(
@@ -2740,7 +2889,7 @@ def _run_analyses(
                             exclude_concepts=sql_exclude_concepts,
                             exclude_descendants=sql_exclude_descendants,
                         )
-                        if concepts.value == "count":
+                        if concepts.value != "presence":
                             handled.update(group_indices)
                             group_rows = _expand_concepts_count_group_client_side(
                                 adapter,
@@ -2811,7 +2960,7 @@ def _run_analyses(
                             exclude_concepts=sql_exclude_concepts,
                             exclude_descendants=sql_exclude_descendants,
                         )
-                        is_count_group = concepts.value == "count"
+                        is_value_group = concepts.value != "presence"
                         seen_win_keys: list[dict[int, int]] = [{} for _ in group_analyses]
                         streamed_group_rows = 0
                         for result in _stream_query_tables(adapter, sql):
@@ -2824,7 +2973,7 @@ def _run_analyses(
                             row_col = result.column("row_id").cast(pa.int32())
                             batches = [b for b in result.to_batches() if b.num_rows > 0]
                             use_native = (
-                                not is_count_group
+                                not is_value_group
                                 and native is not None
                                 and key_col.null_count == 0
                                 and row_col.null_count == 0
@@ -2931,7 +3080,7 @@ def _run_analyses(
                                 else:
                                     flag_name = f"_w{j}"
                                     flag_col = result.column(flag_name)
-                                    if is_count_group:
+                                    if is_value_group:
                                         assert keys_arr is not None and rows_arr is not None
                                         if flag_col.null_count:
                                             flag_col = flag_col.fill_null(0.0)

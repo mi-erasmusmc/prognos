@@ -93,6 +93,17 @@ class Dialect:
         """Return the sample standard deviation aggregate of a numeric expression."""
         return f"STDDEV_SAMP({expression})"
 
+    def ln(self, expression: str) -> str:
+        """Return the natural logarithm of a positive numeric expression."""
+        return f"LN({expression})"
+
+    def regr_slope(self, y: str, x: str) -> str:
+        """Return the OLS slope of ``y`` on ``x``, or ``NULL`` when undefined."""
+        return (
+            f"CASE WHEN COUNT({x}) >= 2 AND MIN({x}) <> MAX({x}) "
+            f"THEN REGR_SLOPE({y}, {x}) ELSE NULL END"
+        )
+
     def select_limit(self, projection: str, rest: str, n: int) -> str:
         """Return a ``SELECT`` statement capped at at most ``n`` rows."""
         return f"SELECT {projection} {rest} LIMIT {int(n)}"
@@ -317,6 +328,18 @@ class SqlServerDialect(Dialect):
 
     def stddev_samp(self, expression: str) -> str:
         return f"STDEV({expression})"
+
+    def ln(self, expression: str) -> str:
+        return f"LOG({expression})"
+
+    def regr_slope(self, y: str, x: str) -> str:
+        n = self.cast(f"COUNT({x})", "double")
+        num = f"({n} * SUM(({x}) * ({y})) - SUM({x}) * SUM({y}))"
+        den = f"({n} * SUM(({x}) * ({x})) - SUM({x}) * SUM({x}))"
+        return (
+            f"CASE WHEN COUNT({x}) >= 2 AND MIN({x}) <> MAX({x}) "
+            f"THEN ({num} / NULLIF({den}, 0.0)) ELSE NULL END"
+        )
 
     def select_limit(self, projection: str, rest: str, n: int) -> str:
         return f"SELECT TOP ({int(n)}) {projection} {rest}"

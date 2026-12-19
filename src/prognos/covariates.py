@@ -48,14 +48,40 @@ Domain = Literal["condition", "drug", "procedure", "measurement", "observation",
 """An OMOP clinical domain."""
 
 AgeEncoding = Literal["five_year_groups", "years", "none"]
-ConceptValue = Literal["presence", "count"]
-MeasurementAggregate = Literal["last", "first", "min", "max", "mean", "count", "sum", "std"]
+ConceptValue = Literal["presence", "count", "recency"]
+MeasurementAggregate = Literal[
+    "last",
+    "first",
+    "min",
+    "max",
+    "mean",
+    "count",
+    "sum",
+    "std",
+    "delta",
+    "trend",
+    "range",
+    "slope",
+]
 MeasurementDomain = Literal["measurement", "observation"]
 
 _DOMAINS = ("condition", "drug", "procedure", "measurement", "observation", "device", "visit")
 _AGE_ENCODINGS = ("five_year_groups", "years", "none")
-_CONCEPT_VALUES = ("presence", "count")
-_MEASUREMENT_AGGREGATES = ("last", "first", "min", "max", "mean", "count", "sum", "std")
+_CONCEPT_VALUES = ("presence", "count", "recency")
+_MEASUREMENT_AGGREGATES = (
+    "last",
+    "first",
+    "min",
+    "max",
+    "mean",
+    "count",
+    "sum",
+    "std",
+    "delta",
+    "trend",
+    "range",
+    "slope",
+)
 _RANGE_GROUP_AGGREGATES = ("last", "first", "min", "max", "mean")
 _MEASUREMENT_DOMAINS = ("measurement", "observation")
 
@@ -252,7 +278,7 @@ class Demographics(CovariateAnalysis):
 
 @dataclass(frozen=True, slots=True)
 class Concepts(CovariateAnalysis):
-    """One binary covariate per concept recorded in the window.
+    """One covariate per concept recorded in the window (binary, count, or recency).
 
     Args:
         domain: Which clinical domain to read.
@@ -268,6 +294,14 @@ class Concepts(CovariateAnalysis):
             drugs have groups.
         include_concepts: Optional concept ids to restrict extraction to. When empty
             (the default), all concepts in the domain are extracted.
+        value: What value to emit for each recorded concept in the window:
+
+            - ``"presence"`` (default): binary ``1`` if present, ``0`` when absent.
+            - ``"count"``: number of records in the window (additive across ancestor
+              groups when ``ancestors=True``), ``0`` when absent.
+            - ``"recency"``: bounded smooth proximity ``1 / (1 + ln(1 + days_since_last))``
+              in ``(0, 1]`` from the most recent record in the window (max across
+              descendants when ``ancestors=True``), ``0`` when absent.
 
     Raises:
         SpecError: If the domain is unknown, ``include_concepts`` holds invalid ids, or
@@ -377,8 +411,14 @@ class MeasurementValues(CovariateAnalysis):
 
     Args:
         window: The period to look in.
-        aggregate: Which value to keep when a person has several in the window.
-            ``"last"`` takes the latest date, and the lower value when two share it.
+        aggregate: Summary statistic when a person has several values in the window:
+            ``"last"`` (latest date, lowest value tie-break), ``"first"`` (earliest date,
+            lowest value tie-break), ``"min"``, ``"max"``, ``"mean"``, ``"count"``,
+            ``"sum"``, ``"std"`` (sample standard deviation, omitted when count < 2),
+            ``"delta"`` (``last - mean``, omitted when count < 2), ``"trend"``
+            (``last - first``, omitted when count < 2), ``"range"`` (``max - min``,
+            omitted when count < 2), or ``"slope"`` (OLS change per day vs date offset,
+            omitted when fewer than two distinct dates are recorded).
         as_range_groups: Instead of the value, create binary covariates for below,
             within and above the normal range recorded with the measurement. The
             aggregate picks the group: the group of the last value, the lowest or the
@@ -388,8 +428,8 @@ class MeasurementValues(CovariateAnalysis):
             When empty (the default), all measurements are extracted.
 
     Raises:
-        SpecError: If ``aggregate`` is not one of the four choices or
-            ``include_concepts`` holds invalid ids.
+        SpecError: If ``aggregate`` is invalid, combined incompatibly with
+            ``as_range_groups=True``, or ``include_concepts`` holds invalid ids.
 
     Example:
         >>> from prognos.covariates import MeasurementValues, Window
@@ -425,7 +465,7 @@ class MeasurementValues(CovariateAnalysis):
                 "aggregate",
                 f"{self.aggregate!r} cannot be combined with as_range_groups=True",
                 "Range groups classify measured values against normal bounds; counts, sums, "
-                "and standard deviations are not comparable to normal ranges.",
+                "spreads, and trajectories are not comparable to normal ranges.",
                 "Set as_range_groups=False, or use one of 'last', 'first', 'min', 'max', 'mean'.",
                 self,
             )

@@ -149,9 +149,17 @@ def test_all_sql_templates_render_cleanly_for_sqlserver_and_databricks(dialect_n
         ),
         Demographics(age="years"),
         Concepts(domain="condition", window=Window(-365, -1), ancestors=True),
+        Concepts(domain="condition", window=Window(-365, -1), ancestors=True, value="recency"),
         Concepts(domain="drug", window=Window(None, -1), eras=True, ancestors=True),
+        Concepts(
+            domain="drug", window=Window(None, -1), eras=True, ancestors=True, value="recency"
+        ),
         ConceptCounts(domain="drug", window=Window(-365, 0)),
         MeasurementValues(aggregate="last"),
+        MeasurementValues(aggregate="delta"),
+        MeasurementValues(aggregate="trend"),
+        MeasurementValues(aggregate="range"),
+        MeasurementValues(aggregate="slope"),
         MeasurementValues(aggregate="mean", as_range_groups=True),
         CohortPresence(cohorts=[pg.Cohort(4, name="nsaid")], window=Window(-30, 0)),
         Events(domains=["condition", "visit"], window=Window(-90, -1)),
@@ -192,6 +200,8 @@ def test_all_sql_templates_render_cleanly_for_sqlserver_and_databricks(dialect_n
             assert " || " not in sql, sql
             assert "LENGTH(" not in sql, sql
             assert " LIMIT " not in sql, sql
+            assert "LN(" not in sql, sql
+            assert "REGR_SLOPE(" not in sql, sql
             assert "[" in sql
         else:
             assert "`prod`." in sql, sql

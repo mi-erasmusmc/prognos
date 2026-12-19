@@ -308,6 +308,16 @@ class ConceptExpander:
         list[tuple[NDArray[np.int32], NDArray[np.int64]]],
         list[NDArray[np.int64]],
     ]: ...
+    def expand_count_bucket(
+        self,
+        rows: NDArray[Any],
+        concepts: NDArray[Any],
+        counts: Sequence[NDArray[np.float32]],
+        mode: str = "sum",
+    ) -> tuple[
+        list[tuple[NDArray[np.int32], NDArray[np.int64], NDArray[np.float32]]],
+        list[NDArray[np.int64]],
+    ]: ...
 
 def expand_concept_bucket(
     rows: NDArray[Any],
