@@ -1156,8 +1156,9 @@ def test_parquet_to_cyclops_streaming_single_and_multi_band_parity(
             pg.CoxRegression(penalty="lasso"),
         ):
             stream_hits = 0
-            m_mem = pg.fit(est, in_mem, part, seed=11, threads=1)
-            m_disk = pg.fit(est, disk, part, seed=11, threads=1)
+            plp_prep = pg.preprocessing.plp()
+            m_mem = pg.fit(est, in_mem, part, preprocessing=plp_prep, seed=11, threads=1)
+            m_disk = pg.fit(est, disk, part, preprocessing=plp_prep, seed=11, threads=1)
             assert stream_hits >= 4, (est, target_band_nnz, stream_hits)
             t_mem = pg.predict(m_mem, in_mem, rows=part.test).to_arrow()
             t_disk = pg.predict(m_disk, disk, rows=part.test).to_arrow()

@@ -79,7 +79,7 @@ problems = [
 ]
 
 # R FeatureExtraction defaults include day 0 when TAR starts at day 1:
-covariates = pg.Covariates.default(end_day=0)
+covariates = pg.Covariates.plp(end_day=0)
 
 # Match the paper's "present in at least 10 patients" rare-feature filter
 # (min_count=10 defaults min_fraction=0.0) plus R PLP redundancy removal and normalization:
@@ -480,7 +480,7 @@ def problem_with(rule: FollowUpRule) -> pg.Problem:
     )
 
 
-covariates = pg.Covariates.default(end_day=0)  # matches R PLP endDays=0; default is -1
+covariates = pg.Covariates.plp(end_day=0)  # matches R PLP endDays=0; default is -1
 split = pg.Split(test_fraction=0.25, folds=3)
 binary_rules: tuple[FollowUpRule, ...] = ("keep", "drop", "drop_non_outcomes")
 

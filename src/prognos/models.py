@@ -25,7 +25,13 @@ from prognos._errors import is_int as _is_int
 from prognos._errors import is_number as _is_number
 from prognos._tuning import Choice, LogUniform, Search, Uniform
 from prognos.extend import Estimator, FittedEstimator, OutcomeType, TrainingData, register
-from prognos.preprocessing import Impute, Normalize, PreprocessingStep, RemoveRareCovariates
+from prognos.preprocessing import (
+    Impute,
+    Normalize,
+    PreprocessingStep,
+    RemoveRareCovariates,
+)
+from prognos.preprocessing import linear as _linear_preprocessing
 
 if TYPE_CHECKING:
     from typing import Self
@@ -187,7 +193,7 @@ def _check_regression(estimator: LogisticRegression | CoxRegression) -> None:
     )
 
 
-_STANDARD_PREPROCESSING: tuple[PreprocessingStep, ...] = (
+_NEURAL_PREPROCESSING: tuple[PreprocessingStep, ...] = (
     RemoveRareCovariates(),
     Normalize(),
     Impute(),
@@ -219,7 +225,11 @@ class LogisticRegression(Estimator):
     """Regularised logistic regression, fitted by Cyclops.
 
     Needs the ``prognos[cyclops]`` extra. Default preprocessing:
-    ``RemoveRareCovariates()``, ``Normalize()``, ``Impute()``.
+    ``prognos.preprocessing.linear(interactions=self.interactions)`` (rare-feature
+    removal, sparse presence indicators, log1p count transform, robust normalisation,
+    and continuous quantile splines, plus ``ScreenedInteractions()`` when
+    ``interactions=True``). Use ``prognos.preprocessing.plp()`` for classic R
+    PatientLevelPrediction preprocessing.
 
     Args:
         penalty: ``"lasso"`` (a Laplace prior, which sets most coefficients to zero) or
@@ -228,6 +238,9 @@ class LogisticRegression(Estimator):
             between 0.001 and 10 on a logarithmic scale by cross-validation.
         tolerance: Convergence tolerance on the duality gap.
         max_iterations: Upper limit on iterations.
+        interactions: When ``True``, append `ScreenedInteractions` to the default
+            preprocessing pipeline to model pairwise demographic and clinical
+            interactions. Default ``False``.
     """
 
     parallel_folds: ClassVar[bool] = True
@@ -237,6 +250,7 @@ class LogisticRegression(Estimator):
     variance: float | Search[float] = LogUniform(0.001, 10.0)
     tolerance: float = 1e-6
     max_iterations: int = 5000
+    interactions: bool = field(default=False, metadata={"omit_if_default": True})
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit the regression on the given rows with Cyclops; see `Estimator.fit`."""
@@ -252,10 +266,19 @@ class LogisticRegression(Estimator):
 
     def __post_init__(self) -> None:
         _check_regression(self)
+        if not isinstance(self.interactions, bool):
+            raise SpecError(
+                message(
+                    "LogisticRegression interactions must be True or False.",
+                    "It controls whether ScreenedInteractions is added to default preprocessing.",
+                    "Pass a bool.",
+                    self.interactions,
+                )
+            )
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``RemoveRareCovariates()``, ``Normalize()``, ``Impute()``."""
-        return _STANDARD_PREPROCESSING
+        """Return ``prognos.preprocessing.linear(interactions=self.interactions)``."""
+        return _linear_preprocessing(interactions=self.interactions)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -264,7 +287,7 @@ class CoxRegression(Estimator):
 
     Treats the outcome as time-to-event. Predicts the risk by any horizon inside the
     time-at-risk, using a Breslow baseline hazard. Needs the ``prognos[cyclops]`` extra.
-    Default preprocessing: ``RemoveRareCovariates()``, ``Normalize()``, ``Impute()``.
+    Default preprocessing: ``prognos.preprocessing.linear()``.
 
     Death ends follow-up and is treated as censoring, like any other end of follow-up.
     The predicted risk is therefore the risk in the absence of death, which is higher
@@ -304,8 +327,8 @@ class CoxRegression(Estimator):
         return load_cox(directory)
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``RemoveRareCovariates()``, ``Normalize()``, ``Impute()``."""
-        return _STANDARD_PREPROCESSING
+        """Return ``prognos.preprocessing.linear()``."""
+        return _linear_preprocessing()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -725,7 +748,7 @@ class _TorchEstimator(Estimator):
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
         """Return ``RemoveRareCovariates()``, ``Normalize()``, ``Impute()``."""
-        return _STANDARD_PREPROCESSING
+        return _NEURAL_PREPROCESSING
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit the neural network with PyTorch; see `Estimator.fit`."""

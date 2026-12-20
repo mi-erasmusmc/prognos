@@ -3025,7 +3025,7 @@ fn has_at_least_joint(ra: &[u32], rb: &[u32], min_joint: usize) -> bool {
 /// Screen demographic and residual-correlated pairwise interactions in parallel directly from CSR.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (indptr, indices, data, n_cols, demo_cols, demo_targets, resid_targets, resid, min_joint_nnz, min_z, max_resid_pairs))]
+#[pyo3(signature = (indptr, indices, data, n_cols, demo_cols, demo_targets, resid_targets, resid, min_joint_nnz, min_z, max_resid_pairs, var_weights = None))]
 pub(crate) fn screen_interactions_csr<'py>(
     py: Python<'py>,
     indptr: Bound<'_, PyAny>,
@@ -3039,6 +3039,7 @@ pub(crate) fn screen_interactions_csr<'py>(
     min_joint_nnz: usize,
     min_z: f64,
     max_resid_pairs: usize,
+    var_weights: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<ScreenInteractionsOut<'py>> {
     let indptr_h = IntArray::extract(&indptr, "indptr")?;
     let indices_h = IntArray::extract(&indices, "indices")?;
@@ -3065,11 +3066,21 @@ pub(crate) fn screen_interactions_csr<'py>(
     let demo_t_s = cow_slice(&demo_targets);
     let resid_t_s = cow_slice(&resid_targets);
     let resid_s = cow_slice(&resid);
+    let var_w_s = var_weights.as_ref().map(cow_slice);
 
-    if resid_t_s.len() >= 2 && max_resid_pairs > 0 && resid_s.len() != n_rows {
-        return Err(PyValueError::new_err(
-            "resid length must match number of CSR rows",
-        ));
+    if resid_t_s.len() >= 2 && max_resid_pairs > 0 {
+        if resid_s.len() != n_rows {
+            return Err(PyValueError::new_err(
+                "resid length must match number of CSR rows",
+            ));
+        }
+        if let Some(ref vw) = var_w_s {
+            if vw.len() != n_rows {
+                return Err(PyValueError::new_err(
+                    "var_weights length must match number of CSR rows",
+                ));
+            }
+        }
     }
 
     for &c in demo_c_s
@@ -3200,6 +3211,7 @@ pub(crate) fn screen_interactions_csr<'py>(
             }
 
             let resid_ref: &[f64] = &resid_s;
+            let var_w_ref: Option<&[f64]> = var_w_s.as_deref();
             let mut scored: Vec<(f64, usize, usize)> = cand_pairs
                 .par_iter()
                 .filter_map(|&(ca, cb)| {
@@ -3217,9 +3229,13 @@ pub(crate) fn screen_interactions_csr<'py>(
                         let row_a = ra[ia];
                         let row_b = rb[ib];
                         if row_a == row_b {
-                            let rp = resid_ref[row_a as usize] * (va[ia] * vb[ib]);
+                            let w = va[ia] * vb[ib];
+                            let rp = resid_ref[row_a as usize] * w;
                             num += rp;
-                            den_sq += rp * rp;
+                            den_sq += match var_w_ref {
+                                Some(vw) => vw[row_a as usize] * (w * w),
+                                None => rp * rp,
+                            };
                             joint += 1;
                             ia += 1;
                             ib += 1;
@@ -3269,7 +3285,7 @@ pub(crate) fn screen_interactions_csr<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn count_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
+fn count_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal + OutVal>(
     indptr: &[P],
     indices: &[I],
     data: &[V],
@@ -3296,19 +3312,20 @@ fn count_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
             }
             let mut hits = 0usize;
             for p in p0..p1 {
+                let v = data[p];
                 let s = col_to_slot[indices[p].as_usize()];
-                if s >= 0 {
+                if s >= 0 && v.is_nonzero() {
                     let su = s as usize;
                     seen[su] = stamp;
-                    vals[su] = data[p].to_f64();
+                    vals[su] = v.to_f64();
                     hits += 1;
                 }
             }
             if hits >= 1 {
                 for &(sa, sb) in pair_slots {
                     if seen[sa] == stamp && seen[sb] == stamp {
-                        let prod = vals[sa] * vals[sb] * scale;
-                        if prod != 0.0 && prod.is_finite() {
+                        let out_v = V::from_f64(vals[sa] * vals[sb] * scale);
+                        if out_v.is_nonzero() && out_v.to_f64().is_finite() {
                             len += 1;
                         }
                     }
@@ -3367,7 +3384,7 @@ fn apply_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal + OutVal, O:
                 slice_d[dst] = v;
                 dst += 1;
                 let s = col_to_slot[col];
-                if s >= 0 {
+                if s >= 0 && v.is_nonzero() {
                     let su = s as usize;
                     seen[su] = stamp;
                     vals[su] = v.to_f64();
@@ -3377,10 +3394,10 @@ fn apply_pairwise_products_typed<P: IdxVal, I: IdxVal, V: ScalarVal + OutVal, O:
             if hits >= 1 {
                 for (pair_idx, &(sa, sb)) in pair_slots.iter().enumerate() {
                     if seen[sa] == stamp && seen[sb] == stamp {
-                        let prod = vals[sa] * vals[sb] * scale;
-                        if prod != 0.0 && prod.is_finite() {
+                        let out_v = V::from_f64(vals[sa] * vals[sb] * scale);
+                        if out_v.is_nonzero() && out_v.to_f64().is_finite() {
                             slice_i[dst] = O::from_usize_checked(n_cols + pair_idx);
-                            slice_d[dst] = V::from_f64(prod);
+                            slice_d[dst] = out_v;
                             dst += 1;
                         }
                     }
@@ -3442,6 +3459,9 @@ pub(crate) fn apply_pairwise_products_csr(
         return Err(PyValueError::new_err(
             "indices and data must have the same length",
         ));
+    }
+    if !scale.is_finite() {
+        return Err(PyValueError::new_err("scale must be finite"));
     }
     let pa_s = cow_slice(&pair_a);
     let pb_s = cow_slice(&pair_b);

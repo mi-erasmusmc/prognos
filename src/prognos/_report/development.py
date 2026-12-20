@@ -67,6 +67,7 @@ from prognos.preprocessing import (
     QuantileSplines,
     RemoveRareCovariates,
     RemoveRedundantCovariates,
+    ScreenedInteractions,
 )
 
 if TYPE_CHECKING:
@@ -115,6 +116,7 @@ def _recipes(
     dict[int, list[tuple[Any, ...]]],
     dict[int, tuple[int, str]],
     dict[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]],
+    dict[int, tuple[int, int, float]],
     list[str],
 ]:
     """What the fitted preprocessing does to each covariate, in order.
@@ -124,11 +126,13 @@ def _recipes(
         iqr, missing_means_zero)``, ``("log1p",)`` or ``("fill", value)``), the
         ``(source_id, kind)`` of each derived indicator (``"missing"``, ``"present"``, or
         ``"recorded"``), the ``(source_id, lo, hi, center, prior_ops)`` of each spline
-        bin, and the steps that are not built in (described only by their specification).
+        bin, the ``(source_a_id, source_b_id, scale)`` of each screened interaction, and
+        the steps that are not built in (described only by their specification).
     """
     operations: dict[int, list[tuple[Any, ...]]] = {}
     indicators: dict[int, tuple[int, str]] = {}
     splines: dict[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]] = {}
+    interactions: dict[int, tuple[int, int, float]] = {}
     other: list[str] = []
     for spec, fitted in zip(model.preprocessing, model._fitted_steps, strict=True):
         state = fitted.state()
@@ -179,9 +183,17 @@ def _recipes(
                         center,
                         prior,
                     )
+        elif isinstance(spec, ScreenedInteractions):
+            scale = float(state.get("scale", 1.0))
+            for row in state["pairs"]:
+                interactions[int(row["covariate_id"])] = (
+                    int(row["source_a_covariate_id"]),
+                    int(row["source_b_covariate_id"]),
+                    scale,
+                )
         elif not isinstance(spec, RemoveRareCovariates | RemoveRedundantCovariates):
             other.append(repr(spec))
-    return operations, indicators, splines, other
+    return operations, indicators, splines, interactions, other
 
 
 def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
@@ -212,7 +224,7 @@ def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
 
 def _coefficient_table(model: Model, importance: pa.Table) -> str:
     """Build the linear-model coefficient and preprocessing recipe table."""
-    operations, indicators, splines, other = _recipes(model)
+    operations, indicators, splines, interactions, other = _recipes(model)
     reference = model._input_reference
     names = dict(
         zip(
@@ -221,6 +233,14 @@ def _coefficient_table(model: Model, importance: pa.Table) -> str:
             strict=True,
         )
     )
+    feat_ref = model._feature_reference
+    for cid, cname in zip(
+        feat_ref.column("covariate_id").to_pylist(),
+        feat_ref.column("name").to_pylist(),
+        strict=True,
+    ):
+        if cid is not None:
+            names.setdefault(int(cid), str(cname))
     rows: list[tuple[str, ...]] = []
     label = _analysis_labels(model)
     for r in importance.to_pylist():
@@ -248,6 +268,18 @@ def _coefficient_table(model: Model, importance: pa.Table) -> str:
             if src_steps:
                 parts.append(_recipe_text(src_steps))
             parts.append(bin_text)
+            if steps:
+                parts.append(_recipe_text(steps))
+            recipe = _e("; then ".join(parts))
+            per_unit = '<span class="note">apply the preprocessing</span>'
+        elif covariate in interactions:
+            src_a, src_b, inter_scale = interactions[covariate]
+            name_a = names.get(src_a, str(src_a))
+            name_b = names.get(src_b, str(src_b))
+            prod_text = f"product of {name_a} and {name_b}"
+            if inter_scale != 1.0:
+                prod_text = f"{_plain_number(inter_scale)} * ({prod_text})"
+            parts = [prod_text]
             if steps:
                 parts.append(_recipe_text(steps))
             recipe = _e("; then ".join(parts))
@@ -638,14 +670,31 @@ class _Report:
         return "partly", body
 
     def item_11(self) -> tuple[Status, str]:
-        imputes = [s for s in self.model.preprocessing if type(s).__name__ == "Impute"]
-        impute = (
-            "Measurement values that are missing are filled in by "
-            + ", ".join(_code(repr(s)) for s in imputes)
-            + ", fitted on the training rows."
-            if imputes
-            else "No imputation step was used."
-        )
+        imputes = [s for s in self.model.preprocessing if isinstance(s, Impute)]
+        robust_norms = [
+            s for s in self.model.preprocessing if isinstance(s, Normalize) and s.method == "robust"
+        ]
+        presence = [s for s in self.model.preprocessing if isinstance(s, PresenceIndicators)]
+        if imputes:
+            impute = (
+                "Measurement values that are missing are filled in by "
+                + ", ".join(_code(repr(s)) for s in imputes)
+                + ", fitted on the training rows."
+            )
+        elif robust_norms:
+            extra = (
+                " with sparse recorded-value indicators from "
+                + ", ".join(_code(repr(s)) for s in presence)
+                if presence
+                else ""
+            )
+            impute = (
+                "Measurement values that are missing stay at 0 (the training median after "
+                + ", ".join(_code(repr(s)) for s in robust_norms)
+                + f"{extra}), fitted on the training rows without dense imputation."
+            )
+        else:
+            impute = "No imputation step was used."
         return "filled", _p(
             f"Covariates are read from coded records. {_covariate_kinds(self.model)} "
             f"{impute} The outcome is unobserved after the observation period ends; the "

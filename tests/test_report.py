@@ -379,7 +379,13 @@ def _check_no_small_count(text: str, minimum: int) -> None:
             for (a, b), (c, d) in itertools.pairwise(cuts):
                 assert _allowed(a - c, minimum) and _allowed(b - d, minimum)
 
-    (demographics,) = [t for t in _tables_in(parser, "item-20b") if t[0][0] == "covariate"]
+    binary_demos = [
+        t
+        for t in _tables_in(parser, "item-20b")
+        if t[0][:3] == ["covariate", "entries", "% of entries"]
+    ]
+    assert len(binary_demos) == 1
+    demographics = binary_demos[0]
     sex = [["", "", r[1], r[3]] for r in demographics[1:] if r[0].startswith("sex")]
     if final_events is not None:
         _check_remainders(sex, final_entries, final_events, minimum)
@@ -694,17 +700,28 @@ def _check_same_numbers(text: str, directory: Path) -> None:
             ):
                 _same_metric(cell, metrics[("test", metric, name)])
 
-    (demographics,) = [t for t in _tables_in(parser, "item-20b") if t[0][0] == "covariate"]
+    demo_tables = [t for t in _tables_in(parser, "item-20b") if t[0][0] == "covariate"]
     summary = [r for r in _csv(directory, "covariate_summary") if r["analysis"] == "Demographics"]
-    assert len(demographics) - 1 == len(summary)
     by_name = {r["name"]: r for r in summary}
-    for row in demographics[1:]:
-        other = by_name[row[0]]
-        assert [_int(row[1]), _int(row[3]), _int(row[4])] == [
-            _csv_int(other[c]) for c in ("count", "count_outcome", "count_no_outcome")
-        ]
-        expected = "missing" if other["mean"] == "" else f"{100 * float(other['mean']):.1f}"
-        assert row[2] == expected
+    seen_demo_rows = 0
+    for demo_table in demo_tables:
+        header = demo_table[0]
+        seen_demo_rows += len(demo_table) - 1
+        if header[2] == "% of entries":
+            for row in demo_table[1:]:
+                other = by_name[row[0]]
+                assert [_int(row[1]), _int(row[3]), _int(row[4])] == [
+                    _csv_int(other[c]) for c in ("count", "count_outcome", "count_no_outcome")
+                ]
+                expected = "missing" if other["mean"] == "" else f"{100 * float(other['mean']):.1f}"
+                assert row[2] == expected
+        else:
+            for row in demo_table[1:]:
+                other = by_name[row[0]]
+                assert _int(row[1]) == _csv_int(other["count"])
+                expected = "missing" if other["mean"] == "" else f"{float(other['mean']):.1f}"
+                assert row[2] == expected
+    assert seen_demo_rows == len(summary)
 
     # The appendix is the last table of checks; item 10 shows the sample-size ones too.
     checks = [t for t in parser.tables if t and t[0] == ["status", "check", "value", "message"]][-1]
@@ -946,8 +963,29 @@ def _cell_number(pattern: str, text: str) -> float | None:
 _NUMBER = r"(-?[0-9.]+(?:e[-+]?[0-9]+)?)"
 
 
+@pytest.fixture(scope="module")
+def plp_dev(
+    _session_cdm: pg.CdmDatabase,
+    eunomia_cache: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> DevelopmentResult:
+    """Classic PLP development (five-year age groups + max scaling)."""
+    from .conftest import _cached_development, _shared_root, no_bootstrap_context
+
+    def _build() -> DevelopmentResult:
+        with no_bootstrap_context():
+            return _develop(
+                _session_cdm,
+                eunomia_cache,
+                covariates=pg.Covariates.plp(),
+                preprocessing=pg.preprocessing.plp(),
+            )
+
+    return _cached_development(_shared_root(tmp_path_factory), "report_plp_dev", _build)
+
+
 @pytest.mark.cyclops
-@pytest.mark.parametrize("which", ["journey", "robust"])
+@pytest.mark.parametrize("which", ["journey", "plp_dev", "robust"])
 def test_a_reader_can_recompute_a_risk_from_item_22(
     which: str, request: pytest.FixtureRequest, journey_html: str, tmp_path: Path
 ) -> None:
@@ -974,46 +1012,88 @@ def test_a_reader_can_recompute_a_risk_from_item_22(
             strict=True,
         )
     )
+    input_ref = result.data.covariate_data.reference
+    raw_id_of = dict(
+        zip(
+            input_ref.column("name").to_pylist(),
+            input_ref.column("covariate_id").to_pylist(),
+            strict=True,
+        )
+    )
 
     predictions = result.predictions["test"].to_arrow()
     long = result.data.covariate_data.to_arrow()
-    used = {id_of[row[0]] for row in rows}
-    present = [r for r in long.to_pylist() if r["covariate_id"] in used]
     per_row: dict[int, dict[int, float]] = {}
-    for r in present:
+    for r in long.to_pylist():
         per_row.setdefault(r["row_id"], {})[r["covariate_id"]] = r["value"]
     test_rows = set(predictions.column("row_id").to_pylist())
-    person = max((r for r in per_row if r in test_rows), key=lambda r: len(per_row[r]))
+    used = {id_of[row[0]] for row in rows}
+    person = max(
+        (r for r in per_row if r in test_rows),
+        key=lambda r: sum(cid in used for cid in per_row[r]),
+    )
     values = per_row[person]
     assert len(values) >= 2
+
+    def _apply_step(val: float, present: bool, text_step: str) -> tuple[float, bool]:
+        if text_step == "sign(x) * log(1 + |x|)":
+            return (math.copysign(math.log1p(abs(val)), val) if present else 0.0), present
+        fill = _cell_number(rf"when not recorded, use {_NUMBER}", text_step)
+        if fill is not None:
+            return (val if present else fill), True
+        centre = re.search(rf"z = \(x - {_NUMBER}\) / {_NUMBER}", text_step)
+        if centre is not None:
+            applies = present or ("when not recorded, x = 0" in text_step)
+            if applies:
+                z = (val - float(centre.group(1))) / float(centre.group(2))
+                return z / math.sqrt(1 + (z / 3) ** 2), True
+            return 0.0, False
+        factor = _cell_number(rf"divide by {_NUMBER}", text_step)
+        if factor is not None:
+            return val / factor, present
+        spline_m = re.search(
+            rf"piecewise-linear bin \[{_NUMBER}, {_NUMBER}\] of .* centred at {_NUMBER}",
+            text_step,
+        )
+        if spline_m is not None:
+            lo, hi, c = float(spline_m.group(1)), float(spline_m.group(2)), float(spline_m.group(3))
+            if not present:
+                return 0.0, True
+            ple_x = min(max((val - lo) / (hi - lo), 0.0), 1.0)
+            ple_c = min(max((c - lo) / (hi - lo), 0.0), 1.0)
+            return ple_x - ple_c, True
+        return val, present
 
     linear = intercept
     recipes = set()
     for name, _, _, coefficient, recipe, per_unit in rows:
-        x = values.get(id_of[name], 0.0)
         recipes.add(recipe.split(":")[0])
+        ind_m = re.match(r"^1 when (.+) is non-zero, else 0$", recipe)
+        rec_m = re.match(r"^1 when (.+) has a recorded value, else 0$", recipe)
+        if ind_m is not None:
+            src_id = raw_id_of[ind_m.group(1)]
+            linear += float(coefficient) * (1.0 if values.get(src_id, 0.0) != 0.0 else 0.0)
+            continue
+        if rec_m is not None:
+            src_id = raw_id_of[rec_m.group(1)]
+            linear += float(coefficient) * (1.0 if src_id in values else 0.0)
+            continue
+        spline_src = re.search(r"piecewise-linear bin \[.*?\] of (.+?) centred at ", recipe)
+        src_cid = raw_id_of[spline_src.group(1)] if spline_src is not None else id_of[name]
+        present = src_cid in values
+        x = values.get(src_cid, 0.0)
         if per_unit != "apply the preprocessing":
             linear += float(per_unit) * x
             continue
-        fill = _cell_number(rf"when not recorded, use {_NUMBER}", recipe)
-        if id_of[name] not in values and fill is not None:
-            x = fill
-        stored = id_of[name] in values or fill is not None
-        applies = stored or ("when not recorded, x = 0" in recipe)
-        centre = re.search(rf"z = \(x - {_NUMBER}\) / {_NUMBER}", recipe)
-        if centre is not None and applies:
-            z = (x - float(centre.group(1))) / float(centre.group(2))
-            x = z / math.sqrt(1 + (z / 3) ** 2)
-        factor = _cell_number(rf"divide by {_NUMBER}", recipe)
-        if factor is not None:
-            x /= factor
+        for step_text in recipe.split("; then "):
+            x, present = _apply_step(x, present, step_text)
         linear += float(coefficient) * x
     risk = 1 / (1 + math.exp(-linear))
     expected = predictions.column("risk").to_pylist()[
         predictions.column("row_id").to_pylist().index(person)
     ]
     assert risk == pytest.approx(expected, rel=1e-4)
-    if which == "journey":
+    if which == "plp_dev":
         assert any(recipe.startswith("divide by") for recipe in recipes)
     else:
         assert any("z = (x -" in row[4] for row in rows)
@@ -1056,8 +1136,8 @@ def test_index_dates_and_days_at_risk_are_given_for_enough_people(
 
 
 @pytest.mark.cyclops
-def test_demographic_levels_are_in_order(journey_html: str) -> None:
-    text = journey_html
+def test_demographic_levels_are_in_order(plp_dev: DevelopmentResult, tmp_path: Path) -> None:
+    text = _write(plp_dev, tmp_path)
     (table,) = [t for t in _tables_in(_parse(text), "item-20b") if t[0][0] == "covariate"]
     ages = [row[0] for row in table[1:] if row[0].startswith("age group")]
     assert ages == sorted(ages, key=lambda name: int(name.split(": ")[1].split("-")[0]))

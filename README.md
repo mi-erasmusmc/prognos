@@ -121,8 +121,8 @@ small-cell-suppressed export (`export/`).
 | R `PatientLevelPrediction` | `prognos` |
 |---|---|
 | `createStudyPopulationSettings(...)` | `pg.Problem(target=..., outcome=..., time_at_risk=...)` |
-| `FeatureExtraction::createCovariateSettings(...)` | `pg.Covariates.default()` or `pg.Covariates([...])` |
-| `setLassoLogisticRegression(...)` | `pg.LogisticRegression(penalty="lasso")` |
+| `FeatureExtraction::createCovariateSettings(...)` | `pg.Covariates.plp()` (classic PLP), `pg.Covariates.default()` (rich multi-window), or `pg.Covariates([...])` |
+| `setLassoLogisticRegression(...)` | `pg.LogisticRegression(penalty="lasso")` (or `interactions=True` for screened pairwise interactions) |
 | `setGradientBoostingMachine(...)` | `pg.XGBoost(...)` |
 | `setLightGBM(...)` | `pg.LightGBM(...)` |
 | `setCoxModel(...)` | `pg.CoxRegression(...)` |

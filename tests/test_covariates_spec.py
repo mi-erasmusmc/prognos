@@ -142,26 +142,30 @@ def test_sequences_become_tuples() -> None:
 
 
 def test_default_has_demographics_two_windows_per_domain_and_charlson() -> None:
-    covariates = Covariates.default(exclude_concepts=[1118084])
-    kinds = [type(analysis).__name__ for analysis in covariates.analyses]
+    plp_covs = Covariates.plp(exclude_concepts=[1118084])
+    kinds = [type(analysis).__name__ for analysis in plp_covs.analyses]
     assert kinds.count("Demographics") == 1
     assert kinds.count("Concepts") == 10
     assert kinds.count("RiskScore") == 1
-    windows = {
-        analysis.window for analysis in covariates.analyses if isinstance(analysis, Concepts)
-    }
+    windows = {analysis.window for analysis in plp_covs.analyses if isinstance(analysis, Concepts)}
     assert windows == {Window(-365, -1), Window(-30, -1)}
     ancestors = {
         analysis.domain
-        for analysis in covariates.analyses
+        for analysis in plp_covs.analyses
         if isinstance(analysis, Concepts) and analysis.ancestors
     }
     assert ancestors == {"condition", "drug"}
-    assert covariates.exclude_concepts == (1118084,)
+    assert plp_covs.exclude_concepts == (1118084,)
     assert not any(
-        isinstance(analysis, Demographics) and analysis.index_year
-        for analysis in covariates.analyses
+        isinstance(analysis, Demographics) and analysis.index_year for analysis in plp_covs.analyses
     )
+
+    rich = Covariates.default(exclude_concepts=[1118084])
+    assert rich == Covariates.meds_tab(ancestors=True, recency=True, exclude_concepts=[1118084])
+    recency = [a for a in rich.analyses if isinstance(a, Concepts) and a.value == "recency"]
+    assert len(recency) == 7
+    assert {a.domain for a in recency if a.ancestors} == {"condition", "drug"}
+    assert {a.window for a in recency} == {Window(None, -1)}
 
 
 def test_default_end_day_sets_every_window_end() -> None:
@@ -284,5 +288,11 @@ def test_analyses_that_would_collide_are_refused_at_construction() -> None:
 
 def test_default_covariates_need_room_for_the_thirty_day_window() -> None:
     with pytest.raises(SpecError, match="before day -30"):
-        Covariates.default(end_day=-31)
-    Covariates.default(end_day=-30)
+        Covariates.plp(end_day=-31)
+    Covariates.plp(end_day=-30)
+    rich_shifted = Covariates.default(end_day=-30)
+    assert all(
+        a.window.start is None or a.window.start <= -30
+        for a in rich_shifted.analyses
+        if isinstance(a, Concepts)
+    )

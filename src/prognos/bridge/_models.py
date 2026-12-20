@@ -23,9 +23,13 @@ from prognos._backends.coefficients import CoefficientsFitted
 from prognos._backends.cyclops import LogisticFitted
 from prognos._backends.steps import (
     FittedImputation,
+    FittedLogTransform,
+    FittedPresenceIndicators,
+    FittedQuantileSplines,
     FittedRemoval,
     FittedRobustScaling,
     FittedScaling,
+    FittedScreenedInteractions,
 )
 from prognos._backends.survival import BaselineHazard, CoxFitted
 from prognos._coefficients import no_development
@@ -1154,17 +1158,65 @@ def export_plp_model(
                     message(
                         "Cannot export a model with active robust normalization to R PLP.",
                         "R's savePlpModel tidyCovariates normFactors only stores max-value scales.",
-                        "Use Normalize(method='max') to export to R.",
+                        "Fit with Covariates.plp() and prognos.preprocessing.plp() to export to R.",
                         step_spec,
                     )
                 )
             dropped.append("No-op Normalize(method='robust') omitted from R preprocessing")
+        elif isinstance(fitted_step, FittedLogTransform):
+            if fitted_step.state()["covariate_ids"]:
+                raise DataError(
+                    message(
+                        "Cannot export a model with active LogTransform to R PLP.",
+                        "R tidyCovariates only supports rare/redundant removal and max "
+                        "normalization.",
+                        "Fit with Covariates.plp() and prognos.preprocessing.plp() to export to R.",
+                        step_spec,
+                    )
+                )
+            dropped.append("No-op LogTransform() omitted from R preprocessing")
+        elif isinstance(fitted_step, FittedPresenceIndicators):
+            if fitted_step.state()["indicators"]:
+                raise DataError(
+                    message(
+                        "Cannot export a model with active PresenceIndicators to R PLP.",
+                        "R tidyCovariates only supports rare/redundant removal and max "
+                        "normalization.",
+                        "Fit with Covariates.plp() and prognos.preprocessing.plp() to export to R.",
+                        step_spec,
+                    )
+                )
+            dropped.append("No-op PresenceIndicators() omitted from R preprocessing")
+        elif isinstance(fitted_step, FittedQuantileSplines):
+            if fitted_step.state()["splines"]:
+                raise DataError(
+                    message(
+                        "Cannot export a model with active QuantileSplines to R PLP.",
+                        "R tidyCovariates only supports rare/redundant removal and max "
+                        "normalization.",
+                        "Fit with Covariates.plp() and prognos.preprocessing.plp() to export to R.",
+                        step_spec,
+                    )
+                )
+            dropped.append("No-op QuantileSplines() omitted from R preprocessing")
+        elif isinstance(fitted_step, FittedScreenedInteractions):
+            if fitted_step.state()["pairs"]:
+                raise DataError(
+                    message(
+                        "Cannot export a model with active ScreenedInteractions to R PLP.",
+                        "R tidyCovariates only supports rare/redundant removal and max "
+                        "normalization.",
+                        "Fit with Covariates.plp() and prognos.preprocessing.plp() to export to R.",
+                        step_spec,
+                    )
+                )
+            dropped.append("No-op ScreenedInteractions() omitted from R preprocessing")
         else:
             raise DataError(
                 message(
                     f"Cannot export preprocessing step {type(step_spec).__name__} to R PLP.",
                     "R tidyCovariates only supports rare/redundant removal and max normalization.",
-                    "Use only RemoveRareCovariates, RemoveRedundantCovariates and Normalize.",
+                    "Fit with Covariates.plp() and prognos.preprocessing.plp() to export to R.",
                     type(step_spec).__name__,
                 )
             )

@@ -704,17 +704,34 @@ def test_the_default_covariates_extract_on_eunomia(cdm: pg.CdmDatabase, end_day:
     reference = data.covariate_data.reference
     windowed = [r for r in reference.to_pylist() if r["analysis"] != "Demographics"]
     assert {r["window_end"] for r in windowed} == {end_day}
-    assert {r["window_start"] for r in windowed} == {-365, -30, None}
+    assert {r["window_start"] for r in windowed} <= {-365, -60, -30, -7, -1, None}
+    assert {-365, -30, None} <= {r["window_start"] for r in windowed}
     analyses = set(reference.column("analysis").to_pylist())
-    for domain in ("condition", "drug", "procedure", "measurement", "observation"):
-        ancestors = "true" if domain in ("condition", "drug") else "false"
-        assert f'Concepts{{"ancestors":{ancestors},"domain":"{domain}","eras":false}}' in analyses
-    assert 'RiskScore{"score":"charlson"}' in analyses
+    assert (
+        'Concepts{"ancestors":true,"domain":"condition","eras":false,"value":"count"}' in analyses
+    )
+    assert (
+        'Concepts{"ancestors":true,"domain":"condition","eras":false,"value":"recency"}' in analyses
+    )
     assert "Demographics" in analyses
     long = data.covariate_data.to_arrow()
     keys = list(zip(long["row_id"].to_pylist(), long["covariate_id"].to_pylist(), strict=True))
     assert keys == sorted(keys) and len(set(keys)) == len(keys)
     assert data.covariate_data.shape[0] == data.population.num_rows
+
+    plp_data = pg.extract(eunomia_problem(), cdm, covariates=pg.Covariates.plp(end_day=end_day))
+    plp_ref = plp_data.covariate_data.reference
+    plp_windowed = [r for r in plp_ref.to_pylist() if r["analysis"] != "Demographics"]
+    assert {r["window_end"] for r in plp_windowed} == {end_day}
+    assert {r["window_start"] for r in plp_windowed} == {-365, -30, None}
+    plp_analyses = set(plp_ref.column("analysis").to_pylist())
+    for domain in ("condition", "drug", "procedure", "measurement", "observation"):
+        ancestors = "true" if domain in ("condition", "drug") else "false"
+        assert (
+            f'Concepts{{"ancestors":{ancestors},"domain":"{domain}","eras":false}}' in plp_analyses
+        )
+    assert 'RiskScore{"score":"charlson"}' in plp_analyses
+    assert "Demographics" in plp_analyses
 
 
 def test_default_covariates_ending_on_day_0_contain_those_ending_on_day_minus_1(

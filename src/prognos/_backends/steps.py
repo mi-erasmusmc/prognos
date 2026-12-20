@@ -8,6 +8,7 @@ be replayed on features whose columns differ from the training columns.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -16,7 +17,7 @@ import numpy as np
 
 from prognos._engine.native import canonical_csr, native_module
 from prognos._errors import DataError, message
-from prognos.extend import Features, FittedStep
+from prognos.extend import Features, FittedStep, TrainingData
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -29,6 +30,7 @@ __all__ = [
     "FittedQuantileSplines",
     "FittedRemoval",
     "FittedScaling",
+    "FittedScreenedInteractions",
     "fit_impute",
     "fit_log_transform",
     "fit_normalize_max",
@@ -36,12 +38,14 @@ __all__ = [
     "fit_quantile_splines",
     "fit_remove_rare",
     "fit_remove_redundant",
+    "fit_screened_interactions",
     "load_imputation",
     "load_log_transform",
     "load_presence_indicators",
     "load_quantile_splines",
     "load_removal",
     "load_scaling",
+    "load_screened_interactions",
 ]
 
 
@@ -372,6 +376,81 @@ class FittedLogTransform(FittedStep):
         return {"covariate_ids": [int(i) for i in self._ids]}
 
 
+def _is_recency_flags(features: Features) -> NDArray[np.bool_]:
+    """Return per-column flags for ``Concepts(value='recency')`` covariates."""
+    reference = features.reference
+    n_cols = features.shape[1]
+    if "analysis" not in reference.column_names:
+        return np.zeros(n_cols, dtype=np.bool_)
+    analyses = reference.column("analysis").to_pylist()
+    return np.array(
+        [
+            isinstance(a, str) and a.startswith("Concepts{") and '"value":"recency"' in a
+            for a in analyses
+        ],
+        dtype=np.bool_,
+    )
+
+
+def _redundant_recency_flags(features: Features) -> NDArray[np.bool_]:
+    """Return per-column flags for recency columns shadowed by a same-window count/presence."""
+    reference = features.reference
+    n_cols = features.shape[1]
+    if "analysis" not in reference.column_names or n_cols == 0:
+        return np.zeros(n_cols, dtype=np.bool_)
+    analyses = reference.column("analysis").to_pylist()
+    has_recency = any(
+        isinstance(a, str) and a.startswith("Concepts{") and '"value":"recency"' in a
+        for a in analyses
+    )
+    if not has_recency:
+        return np.zeros(n_cols, dtype=np.bool_)
+
+    rows = reference.to_pylist()
+    covered: set[tuple[Any, ...]] = set()
+    recency_keys: list[tuple[int, tuple[Any, ...]]] = []
+    parsed_cache: dict[str, tuple[str, bool, bool, str] | None] = {}
+
+    for j, row in enumerate(rows):
+        ident = row.get("analysis")
+        if not isinstance(ident, str) or not ident.startswith("Concepts{"):
+            continue
+        parsed = parsed_cache.get(ident)
+        if ident not in parsed_cache:
+            try:
+                spec = json.loads(ident[len("Concepts") :])
+                parsed = (
+                    str(spec.get("domain", "")),
+                    bool(spec.get("eras", False)),
+                    bool(spec.get("ancestors", False)),
+                    str(spec.get("value", "presence")),
+                )
+            except (ValueError, TypeError, AttributeError):
+                parsed = None
+            parsed_cache[ident] = parsed
+        if parsed is None:
+            continue
+        domain, eras, ancestors, val_kind = parsed
+        key = (
+            domain,
+            eras,
+            ancestors,
+            row.get("concept_id"),
+            row.get("window_start"),
+            row.get("window_end"),
+        )
+        if val_kind in ("presence", "count"):
+            covered.add(key)
+        elif val_kind == "recency":
+            recency_keys.append((j, key))
+
+    out = np.zeros(n_cols, dtype=np.bool_)
+    for j, key in recency_keys:
+        if key in covered:
+            out[j] = True
+    return out
+
+
 def fit_log_transform(features: Features, columns: str = "counts") -> FittedLogTransform:
     """Select non-binary covariates to log1p-transform from training metadata."""
     ids = _covariate_ids(features)
@@ -392,7 +471,8 @@ def fit_log_transform(features: Features, columns: str = "counts") -> FittedLogT
             if bool(np.any(non_one)):
                 is_binary[matrix.indices[non_one]] = False
     unknown = _absence_is_unknown(features)
-    selected = (~is_binary) & (~unknown) if columns == "counts" else ~is_binary
+    is_recency = _is_recency_flags(features)
+    selected = (~is_binary) & (~unknown) & (~is_recency) if columns == "counts" else ~is_binary
     return FittedLogTransform(ids[selected].tolist())
 
 
@@ -1235,7 +1315,8 @@ def fit_presence_indicators(features: Features, columns: str = "all") -> FittedP
 
     candidate_kind = np.zeros(n_cols, dtype=np.uint8)
     if columns in ("all", "counts"):
-        candidate_kind[(~is_binary) & (~unknown) & (~is_demo)] = 1
+        redundant_recency = _redundant_recency_flags(features)
+        candidate_kind[(~is_binary) & (~unknown) & (~is_demo) & (~redundant_recency)] = 1
     if columns in ("all", "measurements"):
         candidate_kind[unknown] = 2
     if not bool(np.any(candidate_kind)):
@@ -1788,3 +1869,422 @@ def load_quantile_splines(state: Mapping[str, Any]) -> FittedQuantileSplines:
                 )
             )
     return FittedQuantileSplines(splines, keep_linear=keep_linear)
+
+
+class FittedScreenedInteractions(FittedStep):
+    """A fitted step that appends sparse elementwise product columns ``scale * x_a * x_b``."""
+
+    __slots__ = ("_pairs", "_scale")
+
+    def __init__(self, pairs: Sequence[Mapping[str, Any]], *, scale: float = 1.0) -> None:
+        self._pairs = tuple(dict(p) for p in pairs)
+        self._scale = float(scale)
+
+    def transform(self, features: Features) -> Features:
+        """Return features with the learned pairwise interaction columns appended."""
+        if not self._pairs:
+            return features
+        import pyarrow as pa
+        from scipy.sparse import coo_matrix, csr_matrix, hstack
+
+        ids = _covariate_ids(features)
+        pos = {int(c): j for j, c in enumerate(ids.tolist())}
+        matched = [
+            p
+            for p in self._pairs
+            if int(p["source_a_covariate_id"]) in pos
+            and int(p["source_b_covariate_id"]) in pos
+            and int(p["covariate_id"]) not in pos
+        ]
+        if not matched:
+            return features
+
+        matrix = features.to_csr()
+        n_rows, n_cols = matrix.shape
+        n_add = len(matched)
+        n_out_cols = n_cols + n_add
+        reference = features.reference
+        schema_cols = reference.column_names
+        ref_rows = [{k: p.get(k) for k in schema_cols} for p in matched]
+        new_reference = pa.concat_tables(
+            [reference, pa.Table.from_pylist(ref_rows, reference.schema)]
+        )
+        events = getattr(features, "_events", None)
+        if events is not None:
+            events = events.append_static_columns(n_add)
+
+        if n_rows == 0 or matrix.nnz == 0:
+            empty = csr_matrix(
+                (matrix.data.copy(), matrix.indices.copy(), matrix.indptr.copy()),
+                shape=(n_rows, n_out_cols),
+            )
+            empty.has_sorted_indices = True
+            empty.has_canonical_format = True
+            return Features._from_canonical_csr(
+                empty, new_reference, row_ids=features.row_ids, events=events
+            )
+
+        native = native_module()
+        if (
+            native is not None
+            and matrix.has_sorted_indices
+            and hasattr(native, "apply_pairwise_products_csr")
+        ):
+            pa_arr = np.asarray(
+                [pos[int(p["source_a_covariate_id"])] for p in matched], dtype=np.int64
+            )
+            pb_arr = np.asarray(
+                [pos[int(p["source_b_covariate_id"])] for p in matched], dtype=np.int64
+            )
+            out_ip, out_idx, out_data = native.apply_pairwise_products_csr(
+                matrix.indptr, matrix.indices, matrix.data, n_cols, pa_arr, pb_arr, self._scale
+            )
+            combined = canonical_csr(out_ip, out_idx, out_data, (n_rows, n_out_cols))
+            return Features._from_canonical_csr(
+                combined, new_reference, row_ids=features.row_ids, events=events
+            )
+
+        needed_cols = sorted(
+            {pos[int(p["source_a_covariate_id"])] for p in matched}
+            | {pos[int(p["source_b_covariate_id"])] for p in matched}
+        )
+        col_remap = {orig_j: k for k, orig_j in enumerate(needed_cols)}
+        sub_csc = _filter_csr_columns(matrix, np.asarray(needed_cols, dtype=np.intp)).tocsc()
+        dtype = matrix.data.dtype
+        rows_l: list[NDArray[np.int64]] = []
+        cols_l: list[NDArray[np.int64]] = []
+        vals_l: list[NDArray[Any]] = []
+        for out_k, p in enumerate(matched):
+            ja = col_remap[pos[int(p["source_a_covariate_id"])]]
+            jb = col_remap[pos[int(p["source_b_covariate_id"])]]
+            ra = sub_csc.indices[sub_csc.indptr[ja] : sub_csc.indptr[ja + 1]]
+            va = sub_csc.data[sub_csc.indptr[ja] : sub_csc.indptr[ja + 1]]
+            rb = sub_csc.indices[sub_csc.indptr[jb] : sub_csc.indptr[jb + 1]]
+            vb = sub_csc.data[sub_csc.indptr[jb] : sub_csc.indptr[jb + 1]]
+            if ra.size == 0 or rb.size == 0:
+                continue
+            common, ia, ib = np.intersect1d(ra, rb, assume_unique=True, return_indices=True)
+            if common.size == 0:
+                continue
+            prod_f64 = va[ia].astype(np.float64) * vb[ib].astype(np.float64) * self._scale
+            prod = prod_f64.astype(dtype, copy=False)
+            nz = (prod != 0.0) & np.isfinite(prod)
+            if bool(np.any(nz)):
+                rows_l.append(common[nz].astype(np.int64, copy=False))
+                cols_l.append(np.full(int(np.count_nonzero(nz)), out_k, dtype=np.int64))
+                vals_l.append(prod[nz])
+        if rows_l:
+            inter_block = coo_matrix(
+                (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+                shape=(n_rows, n_add),
+                dtype=dtype,
+            ).tocsr()
+        else:
+            inter_block = csr_matrix((n_rows, n_add), dtype=dtype)
+        combined = csr_matrix(hstack([matrix, inter_block], format="csr", dtype=dtype))
+        combined.sort_indices()
+        combined = canonical_csr(combined.indptr, combined.indices, combined.data, combined.shape)
+        return Features._from_canonical_csr(
+            combined, new_reference, row_ids=features.row_ids, events=events
+        )
+
+    def state(self) -> Mapping[str, Any]:
+        """Return the JSON-compatible state of this fitted interactions step."""
+        return {"scale": self._scale, "pairs": [dict(p) for p in self._pairs]}
+
+
+def _select_demographic_columns(rows: Sequence[Mapping[str, Any]]) -> list[int]:
+    """Select continuous age and at most one binary sex indicator for demographic pairs.
+
+    Multi-level categorical demographics (such as five-year age groups, race, ethnicity,
+    or index year/month) are intentionally excluded from unconditional demographic pairing
+    to avoid collinear fan-out; they still participate in residual Rao-score screening.
+    """
+    demo_cols: list[int] = []
+    sex_candidates: list[tuple[int, int]] = []
+    for j, r in enumerate(rows):
+        if str(r.get("analysis")) != "Demographics":
+            continue
+        is_bin = bool(r.get("is_binary", True))
+        if not is_bin:
+            demo_cols.append(j)
+            continue
+        cid = r.get("concept_id")
+        name = str(r.get("name", "")).lower()
+        if cid == 8532:
+            sex_candidates.append((0, j))
+        elif cid == 8507 or "sex" in name or "gender" in name:
+            sex_candidates.append((1, j))
+    if sex_candidates:
+        sex_candidates.sort()
+        demo_cols.append(sex_candidates[0][1])
+    return demo_cols
+
+
+def fit_screened_interactions(
+    training: TrainingData,
+    *,
+    demographic_predictors: int = 40,
+    candidate_predictors: int = 60,
+    max_pairs: int = 60,
+    min_z: float = 2.8,
+    min_joint_count: int = 30,
+    scale: float = 1.0,
+    stage1_variance: float = 0.05,
+    stage1_tolerance: float = 1e-3,
+    stage1_max_iterations: int = 300,
+) -> FittedScreenedInteractions:
+    """Screen demographic and residual-correlated pairwise interactions on training rows."""
+    from prognos._backends.cyclops import _cyclops, _load_cyclops_data, _scan_csr_for_cyclops
+    from prognos._db.covariates import covariate_id as hashed_id
+
+    cyclops = _cyclops()
+
+    feats = training.features
+    mat = feats.to_csr()
+    n_rows, n_cols = mat.shape
+    if (
+        n_rows == 0
+        or n_cols == 0
+        or mat.nnz == 0
+        or n_rows < min_joint_count
+        or (demographic_predictors == 0 and (candidate_predictors < 2 or max_pairs == 0))
+    ):
+        return FittedScreenedInteractions((), scale=scale)
+
+    outcome_bool = np.asarray(training.outcome, dtype=np.bool_)
+    n_pos = int(np.count_nonzero(outcome_bool))
+    if n_pos < 5 or (n_rows - n_pos) < 5:
+        return FittedScreenedInteractions((), scale=scale)
+
+    ref = feats.reference
+    rows = ref.to_pylist()
+    ids = _covariate_ids(feats)
+    pos = {int(c): j for j, c in enumerate(ids.tolist())}
+
+    all_finite, all_ones, is_ind = _scan_csr_for_cyclops(mat, n_cols, None)
+    if not all_finite:
+        return FittedScreenedInteractions((), scale=scale)
+    cd, _ = _load_cyclops_data(
+        cyclops,
+        mat,
+        outcome_bool,
+        model="lr",
+        is_indicator=is_ind,
+        all_ones=all_ones,
+    )
+    prior = cyclops.Prior(kind="laplace", variance=float(stage1_variance), exclude=[0])
+    ctrl = cyclops.Control(
+        cv_search="auto",
+        convergence="gap",
+        tolerance=float(stage1_tolerance),
+        max_iterations=int(stage1_max_iterations),
+        threads=max(1, int(training.threads)),
+        seed=int(training.seed) & 0x7FFFFFFF,
+        noise="silent",
+    )
+    res = cyclops.CyclopsModel(cd, prior=prior, control=ctrl).fit()
+    intercept = 0.0
+    coefs: dict[int, float] = {}
+    for cid_raw, beta_raw in zip(
+        res.covariate_ids.tolist(), res.coefficients.tolist(), strict=True
+    ):
+        cid_i = int(cid_raw)
+        beta_f = float(beta_raw)
+        if cid_i == int(cyclops.INTERCEPT_ID):
+            intercept = beta_f
+        elif 1 <= cid_i <= ids.size and beta_f != 0.0 and math.isfinite(beta_f):
+            coefs[int(ids[cid_i - 1])] = beta_f
+    if not coefs:
+        return FittedScreenedInteractions((), scale=scale)
+
+    demo_cols = _select_demographic_columns(rows) if demographic_predictors > 0 else []
+    demo_cids = {int(ids[j]) for j in demo_cols}
+    demo_targets: list[int] = []
+    if demo_cols and demographic_predictors > 0:
+        ranked_demo = sorted(
+            ((abs(v), cid) for cid, v in coefs.items() if cid not in demo_cids and cid in pos),
+            reverse=True,
+        )[:demographic_predictors]
+        demo_targets = [pos[cid] for _, cid in ranked_demo]
+
+    resid_targets: list[int] = []
+    if candidate_predictors >= 2 and max_pairs > 0:
+        ranked_res = sorted(
+            ((abs(v), cid) for cid, v in coefs.items() if cid in pos), reverse=True
+        )[:candidate_predictors]
+        resid_targets = [pos[cid] for _, cid in ranked_res]
+
+    if not (demo_cols and demo_targets) and len(resid_targets) < 2:
+        return FittedScreenedInteractions((), scale=scale)
+
+    if len(resid_targets) >= 2 and max_pairs > 0:
+        y_f64 = outcome_bool.astype(np.float64)
+        w = np.zeros(ids.size, dtype=np.float64)
+        for cid, val in coefs.items():
+            j = pos.get(cid)
+            if j is not None:
+                w[j] = val
+        native = native_module()
+        if native is not None and hasattr(native, "csr_matvec_f64"):
+            eta = np.clip(
+                native.csr_matvec_f64(mat.indptr, mat.indices, mat.data, w, intercept),
+                -500.0,
+                500.0,
+            )
+        else:
+            eta = np.clip(intercept + np.asarray(mat.dot(w), dtype=np.float64), -500.0, 500.0)
+        p_hat = 1.0 / (1.0 + np.exp(-eta))
+        resid = np.ascontiguousarray(y_f64 - p_hat, dtype=np.float64)
+        var_weights = np.ascontiguousarray(p_hat * (1.0 - p_hat), dtype=np.float64)
+    else:
+        resid = np.empty(0, dtype=np.float64)
+        var_weights = np.empty(0, dtype=np.float64)
+
+    native = native_module()
+    if native is not None and hasattr(native, "screen_interactions_csr"):
+        demo_a, demo_b, resid_a, resid_b, _ = native.screen_interactions_csr(
+            mat.indptr,
+            mat.indices,
+            mat.data,
+            n_cols,
+            np.asarray(demo_cols, dtype=np.int64),
+            np.asarray(demo_targets, dtype=np.int64),
+            np.asarray(resid_targets, dtype=np.int64),
+            resid,
+            int(min_joint_count),
+            float(min_z),
+            int(max_pairs),
+            var_weights if var_weights.size else None,
+        )
+        all_pair_cols = [
+            *zip(demo_a.tolist(), demo_b.tolist(), strict=True),
+            *zip(resid_a.tolist(), resid_b.tolist(), strict=True),
+        ]
+    else:
+        all_needed = sorted(set(demo_cols) | set(demo_targets) | set(resid_targets))
+        remap = {c: k for k, c in enumerate(all_needed)}
+        sub_csc = _filter_csr_columns(mat, np.asarray(all_needed, dtype=np.intp)).tocsc()
+        seen_keys: set[tuple[int, int]] = set()
+        demo_pair_cols: list[tuple[int, int]] = []
+        for dj in demo_cols:
+            da = remap[dj]
+            ra = sub_csc.indices[sub_csc.indptr[da] : sub_csc.indptr[da + 1]]
+            va = sub_csc.data[sub_csc.indptr[da] : sub_csc.indptr[da + 1]]
+            ra = ra[(va != 0.0) & np.isfinite(va)]
+            if ra.size < min_joint_count:
+                continue
+            for tj in demo_targets:
+                key = (min(dj, tj), max(dj, tj))
+                if key in seen_keys or dj == tj:
+                    continue
+                tb = remap[tj]
+                rb = sub_csc.indices[sub_csc.indptr[tb] : sub_csc.indptr[tb + 1]]
+                vb = sub_csc.data[sub_csc.indptr[tb] : sub_csc.indptr[tb + 1]]
+                rb = rb[(vb != 0.0) & np.isfinite(vb)]
+                if np.intersect1d(ra, rb, assume_unique=True).size >= min_joint_count:
+                    seen_keys.add(key)
+                    demo_pair_cols.append((dj, tj))
+        scored: list[tuple[float, int, int]] = []
+        m = len(resid_targets)
+        for ai in range(m):
+            ja = resid_targets[ai]
+            ca = remap[ja]
+            ra_raw = sub_csc.indices[sub_csc.indptr[ca] : sub_csc.indptr[ca + 1]]
+            va_raw = sub_csc.data[sub_csc.indptr[ca] : sub_csc.indptr[ca + 1]].astype(np.float64)
+            ma = (va_raw != 0.0) & np.isfinite(va_raw)
+            ra, va = ra_raw[ma], va_raw[ma]
+            if ra.size < min_joint_count:
+                continue
+            for bi in range(ai + 1, m):
+                jb = resid_targets[bi]
+                key = (min(ja, jb), max(ja, jb))
+                if key in seen_keys or ja == jb:
+                    continue
+                cb = remap[jb]
+                rb_raw = sub_csc.indices[sub_csc.indptr[cb] : sub_csc.indptr[cb + 1]]
+                vb_raw = sub_csc.data[sub_csc.indptr[cb] : sub_csc.indptr[cb + 1]].astype(
+                    np.float64
+                )
+                mb = (vb_raw != 0.0) & np.isfinite(vb_raw)
+                rb, vb = rb_raw[mb], vb_raw[mb]
+                if rb.size < min_joint_count:
+                    continue
+                common, ia, ib = np.intersect1d(ra, rb, assume_unique=True, return_indices=True)
+                if common.size < min_joint_count:
+                    continue
+                prod = va[ia] * vb[ib]
+                num = float(np.dot(resid[common], prod))
+                den_sq = float(np.dot(var_weights[common], prod * prod))
+                if den_sq <= 1e-18:
+                    continue
+                z = abs(num) / math.sqrt(den_sq)
+                if math.isfinite(z) and z >= min_z:
+                    scored.append((z, ja, jb))
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+        resid_pair_cols = [(ja, jb) for _, ja, jb in scored[:max_pairs]]
+        all_pair_cols = [*demo_pair_cols, *resid_pair_cols]
+
+    pairs: list[dict[str, Any]] = []
+    seen_cids: set[int] = set()
+    for ja, jb in all_pair_cols:
+        cid_a, cid_b = int(ids[ja]), int(ids[jb])
+        lo_id, hi_id = (cid_a, cid_b) if cid_a <= cid_b else (cid_b, cid_a)
+        pair_cid = hashed_id(["ScreenedInteractions.pair", lo_id, hi_id])
+        if pair_cid in seen_cids or pair_cid in pos:
+            continue
+        seen_cids.add(pair_cid)
+        row_a, row_b = rows[ja], rows[jb]
+        is_bin = bool(
+            row_a.get("is_binary", False) and row_b.get("is_binary", False) and scale == 1.0
+        )
+        pairs.append(
+            {
+                "covariate_id": pair_cid,
+                "name": f"{row_a.get('name', cid_a)} * {row_b.get('name', cid_b)}",
+                "analysis": "ScreenedInteractions",
+                "concept_id": 0,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": None,
+                "window_end": None,
+                "is_binary": is_bin,
+                "missing_means_zero": True,
+                "source_a_covariate_id": cid_a,
+                "source_b_covariate_id": cid_b,
+            }
+        )
+    return FittedScreenedInteractions(pairs, scale=scale)
+
+
+def load_screened_interactions(state: Mapping[str, Any]) -> FittedScreenedInteractions:
+    """Rebuild a `FittedScreenedInteractions` from its state."""
+    scale = state.get("scale", 1.0)
+    pairs = state.get("pairs")
+    if (
+        isinstance(scale, bool)
+        or not isinstance(scale, int | float)
+        or not math.isfinite(scale)
+        or float(scale) <= 0.0
+        or not isinstance(pairs, list)
+        or not all(
+            isinstance(row, Mapping)
+            and isinstance(row.get("covariate_id"), int)
+            and not isinstance(row.get("covariate_id"), bool)
+            and isinstance(row.get("source_a_covariate_id"), int)
+            and not isinstance(row.get("source_a_covariate_id"), bool)
+            and isinstance(row.get("source_b_covariate_id"), int)
+            and not isinstance(row.get("source_b_covariate_id"), bool)
+            for row in pairs
+        )
+    ):
+        raise DataError(
+            message(
+                "The fitted screened-interactions state is malformed.",
+                "Expected a positive finite scale and a list of pair mappings with integer "
+                "covariate_id, source_a_covariate_id, and source_b_covariate_id.",
+                "Load a model file written by prognos, without editing it.",
+                (type(scale).__name__, type(pairs).__name__),
+            )
+        )
+    return FittedScreenedInteractions(pairs, scale=float(scale))

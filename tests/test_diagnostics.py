@@ -459,7 +459,7 @@ def test_diagnose_checks_its_arguments() -> None:
 
 
 def test_the_eunomia_problem_of_journey_one(cdm: pg.CdmDatabase, tmp_path: Path) -> None:
-    data = pg.extract(PROBLEM, cdm, cache=tmp_path)
+    data = pg.extract(PROBLEM, cdm, covariates=pg.Covariates.plp(), cache=tmp_path)
     diagnostics = pg.diagnose(data)
     ids = [c.id for c in diagnostics.checks]
     assert ids == [

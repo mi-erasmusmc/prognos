@@ -13,7 +13,7 @@ Import the module on its own (`from prognos.bridge import plp`). It requires no 
 | R `PatientLevelPrediction` | `prognos` |
 |---|---|
 | `createStudyPopulationSettings(...)` | `pg.Problem(target=..., outcome=..., time_at_risk=...)` |
-| `FeatureExtraction::createCovariateSettings(...)` | `pg.Covariates.default()` or `pg.Covariates([...])` |
+| `FeatureExtraction::createCovariateSettings(...)` | `pg.Covariates.plp()` (classic PLP), `pg.Covariates.default()` (rich multi-window), or `pg.Covariates([...])` |
 | `setLassoLogisticRegression(...)` | `pg.LogisticRegression(penalty="lasso")` |
 | `setGradientBoostingMachine(...)` | `pg.XGBoost(...)` |
 | `setLightGBM(...)` | `pg.LightGBM(...)` |
@@ -97,8 +97,8 @@ Supported R FeatureExtraction covariate analyses on import include `Demographics
 
 `plp.export_model` writes a fitted `LogisticRegression`, `CoxRegression`, logistic
 `Model.from_coefficients`, or folded logistic recalibrated model as an R PLP model folder when
-every covariate and preprocessing step has a FeatureExtraction / PLP equivalent (which covers
-`Covariates.default()`):
+every covariate and preprocessing step has a FeatureExtraction / PLP equivalent (use
+`Covariates.plp()` and `pg.preprocessing.plp()` for R PLP export):
 
 ```python
 import prognos as pg
@@ -110,7 +110,12 @@ problem = pg.Problem(
     outcome=pg.Cohort(3),
     time_at_risk=pg.TimeAtRisk(1, 365),
 )
-result = pg.develop(problem, cdm)
+result = pg.develop(
+    problem,
+    cdm,
+    covariates=pg.Covariates.plp(),
+    preprocessing=pg.preprocessing.plp(),
+)
 export_report = plp.export_model(result.model, "model_for_r")
 print(export_report)
 ```

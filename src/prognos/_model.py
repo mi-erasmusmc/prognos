@@ -891,6 +891,7 @@ class Model:
             FittedRemoval,
             FittedRobustScaling,
             FittedScaling,
+            FittedScreenedInteractions,
         )
 
         covariate_data = data.covariate_data if isinstance(data, PredictionData) else data
@@ -907,6 +908,7 @@ class Model:
                     FittedImputation,
                     FittedPresenceIndicators,
                     FittedQuantileSplines,
+                    FittedScreenedInteractions,
                 )
                 for step in self._fitted_steps
             )
@@ -943,6 +945,13 @@ class Model:
                         cid = int(row["covariate_id"])
                         if cid in needed_ids:
                             needed_ids.add(int(row["source_covariate_id"]))
+                            produced_ids.add(cid)
+                elif isinstance(step, FittedScreenedInteractions):
+                    for row in step._pairs:
+                        cid = int(row["covariate_id"])
+                        if cid in needed_ids:
+                            needed_ids.add(int(row["source_a_covariate_id"]))
+                            needed_ids.add(int(row["source_b_covariate_id"]))
                             produced_ids.add(cid)
             needed_arr = np.fromiter(needed_ids, dtype=np.int64, count=len(needed_ids))
             keep = np.flatnonzero(np.isin(ids, needed_arr))
@@ -1575,20 +1584,24 @@ def _check_prepared_preprocessing(estimator: Estimator, prepared: PreparedSplit)
     if "missing_means_zero" in ref.column_names and ref.num_rows > 0:
         mmz = np.asarray(ref.column("missing_means_zero").to_numpy(zero_copy_only=False))
         has_non_zero_missing = bool(np.any(~mmz.astype(np.bool_)))
-    est_wants_impute = any(isinstance(s, Impute) for s in est_default)
+    est_handles_missing = any(
+        isinstance(s, Impute) or (isinstance(s, Normalize) and s.method == "robust")
+        for s in est_default
+    )
     prep_handles_missing = any(
         isinstance(s, Impute) or (isinstance(s, Normalize) and s.method == "robust")
         for s in prep_steps
     )
-    if has_non_zero_missing and est_wants_impute and not prep_handles_missing:
+    if has_non_zero_missing and est_handles_missing and not prep_handles_missing:
         raise SpecError(
             message(
-                f"{type(estimator).__name__} requires Impute for covariates whose missing values "
-                "do not mean zero, but this PreparedSplit was prepared without Impute.",
-                "Without imputation, missing continuous covariates (such as lab measurements) "
-                "would be treated as zero or fail to fit.",
+                f"{type(estimator).__name__} requires missing-value handling (Impute or "
+                "Normalize(method='robust')) for covariates whose missing values do not mean "
+                "zero, but this PreparedSplit was prepared without either.",
+                "Without imputation or robust median-centring, missing continuous covariates "
+                "(such as lab measurements) would be treated as zero or fail to fit.",
                 f"Prepare the split with for_estimator={type(estimator).__name__}() or include "
-                "Impute() in preprocessing.",
+                "Normalize(method='robust') or Impute() in preprocessing.",
                 {"prepared": prep_steps, "estimator_default": est_default},
             )
         )
@@ -1748,6 +1761,25 @@ def fit(
             )
         for step in preprocessing:
             expect(step, PreprocessingStep, function="fit", argument="preprocessing")
+        from prognos.models import LogisticRegression
+        from prognos.preprocessing import ScreenedInteractions
+
+        if (
+            isinstance(estimator, LogisticRegression)
+            and estimator.interactions
+            and not any(isinstance(step, ScreenedInteractions) for step in preprocessing)
+        ):
+            raise SpecError(
+                message(
+                    "LogisticRegression(interactions=True) cannot be combined with a custom "
+                    "preprocessing list that omits ScreenedInteractions.",
+                    "Passing preprocessing replaces the estimator's default preprocessing, "
+                    "which would silently ignore interactions=True.",
+                    "Leave preprocessing=None, include ScreenedInteractions() in preprocessing, "
+                    "or set interactions=False.",
+                    tuple(preprocessing),
+                )
+            )
     if tuning is not None:
         expect(tuning, Tuning, function="fit", argument="tuning")
     steps = tuple(estimator.default_preprocessing() if preprocessing is None else preprocessing)

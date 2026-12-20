@@ -753,15 +753,19 @@ class Covariates:
         exclude_concepts: Sequence[int] = (),
         exclude_descendants: bool = True,
     ) -> Covariates:
-        """Return the standard covariate set.
+        """Return the default OMOP covariate set.
 
-        Sex, five-year age groups, and conditions, drugs, procedures, measurements and
-        observations in the last 365 and the last 30 days, with drug classes and broader
-        conditions, plus the Charlson index.
+        Continuous age and sex, per-concept event counts across 1d, 7d, 30d, 60d, 365d,
+        and all-time lookbacks with condition/drug ancestor rollups, smooth all-time
+        per-concept recency, and numeric measurement/observation value summaries.
+
+        Use `Covariates.plp` for the classic fast binary OHDSI FeatureExtraction set
+        (and R PatientLevelPrediction export compatibility), or `Covariates.meds_tab`
+        for exact MEDS-Tab paper parity.
 
         Args:
-            end_day: Last day of every window, at most ``0``. Pass ``0`` to include the
-                index date, which is what R FeatureExtraction does by default.
+            end_day: Last day of every window, at most ``0``. Defaults to ``-1`` for
+                strict zero-lookahead features. Pass ``0`` to include the index date.
             allow_index_day: Allow every windowed analysis in the set to include day 0
                 even when the time-at-risk starts on day 0. Requires ``end_day=0``.
             exclude_concepts: Concept ids never to use as covariates, for example the
@@ -769,11 +773,11 @@ class Covariates:
             exclude_descendants: Also exclude every descendant of ``exclude_concepts``.
 
         Returns:
-            The standard covariates.
+            The default rich OMOP covariates.
 
         Raises:
-            SpecError: If ``end_day`` is after day 0 or before day -30, or
-                ``allow_index_day=True`` is passed without ``end_day=0``.
+            SpecError: If ``end_day`` is after day 0, or ``allow_index_day=True`` is
+                passed without ``end_day=0``.
         """
         _check_int("Covariates.default", "end_day", end_day)
         _check_bool("Covariates.default", "allow_index_day", allow_index_day)
@@ -786,11 +790,75 @@ class Covariates:
                     end_day,
                 )
             )
+        if allow_index_day and end_day != 0:
+            raise SpecError(
+                message(
+                    "Covariates.default got allow_index_day=True, but end_day is not 0.",
+                    "allow_index_day only applies to windows ending on day 0.",
+                    "Pass end_day=0 alongside allow_index_day=True, or leave allow_index_day "
+                    "False.",
+                    end_day,
+                )
+            )
+        windows = tuple(w for w in (-1, -7, -30, -60, -365, None) if w is None or w <= end_day)
+        return cls.meds_tab(
+            end_day=end_day,
+            windows=windows,
+            ancestors=True,
+            recency=True,
+            allow_index_day=allow_index_day,
+            exclude_concepts=exclude_concepts,
+            exclude_descendants=exclude_descendants,
+        )
+
+    @classmethod
+    def plp(
+        cls,
+        *,
+        end_day: int = -1,
+        allow_index_day: bool = False,
+        exclude_concepts: Sequence[int] = (),
+        exclude_descendants: bool = True,
+    ) -> Covariates:
+        """Return the classic OHDSI FeatureExtraction / PatientLevelPrediction covariate set.
+
+        Sex, five-year age groups, and binary conditions, drugs, procedures, measurements,
+        and observations in the last 365 and 30 days, with drug classes and broader
+        conditions, plus the Charlson index. Pair with ``prognos.preprocessing.plp()``
+        for direct Parquet-to-Cyclops streaming and R PatientLevelPrediction export.
+
+        Args:
+            end_day: Last day of every window, at most ``0``. Pass ``0`` to include the
+                index date, which is what R FeatureExtraction does by default.
+            allow_index_day: Allow every windowed analysis in the set to include day 0
+                even when the time-at-risk starts on day 0. Requires ``end_day=0``.
+            exclude_concepts: Concept ids never to use as covariates, for example the
+                drug that defines the target cohort.
+            exclude_descendants: Also exclude every descendant of ``exclude_concepts``.
+
+        Returns:
+            The classic OHDSI PLP covariates.
+
+        Raises:
+            SpecError: If ``end_day`` is after day 0 or before day -30, or
+                ``allow_index_day=True`` is passed without ``end_day=0``.
+        """
+        _check_int("Covariates.plp", "end_day", end_day)
+        _check_bool("Covariates.plp", "allow_index_day", allow_index_day)
+        if end_day > 0:
+            raise SpecError(
+                message(
+                    f"Covariates.plp got end_day {end_day}, after the index date.",
+                    "Covariates may not use what happens after the index date.",
+                    "Pass -1, or 0 to include the index date.",
+                    end_day,
+                )
+            )
         if end_day < -30:
             raise SpecError(
                 message(
-                    f"Covariates.default got end_day {end_day}, before day -30.",
-                    "The standard set has windows that start on day -30, so they must "
+                    f"Covariates.plp got end_day {end_day}, before day -30.",
+                    "The PLP set has windows that start on day -30, so they must "
                     "end on or after that day.",
                     "Pass an end_day from -30 to 0, or build the analyses yourself with "
                     "the windows you need.",
@@ -800,7 +868,7 @@ class Covariates:
         if allow_index_day and end_day != 0:
             raise SpecError(
                 message(
-                    "Covariates.default got allow_index_day=True, but end_day is not 0.",
+                    "Covariates.plp got allow_index_day=True, but end_day is not 0.",
                     "allow_index_day only applies to windows ending on day 0.",
                     "Pass end_day=0 alongside allow_index_day=True, or leave allow_index_day "
                     "False.",
@@ -855,6 +923,7 @@ class Covariates:
         ),
         include_observation_values: bool = True,
         ancestors: bool = False,
+        recency: bool = False,
         allow_index_day: bool = False,
         exclude_concepts: Sequence[int] = (),
         exclude_descendants: bool = True,
@@ -877,6 +946,8 @@ class Covariates:
             include_observation_values: Also extract numeric ``observation.value_as_number``
                 summaries alongside ``measurement.value_as_number``.
             ancestors: Roll up condition and drug counts to SNOMED/ATC ancestor groups.
+            recency: Also include all-time smooth recency covariates
+                (``Concepts(..., value="recency")``) for each clinical domain.
             allow_index_day: Allow windows ending on day 0 when time-at-risk starts on
                 day 0. Requires ``end_day=0``.
             exclude_concepts: Concept ids never to use as covariates.
@@ -892,6 +963,7 @@ class Covariates:
         _check_int("Covariates.meds_tab", "end_day", end_day)
         _check_bool("Covariates.meds_tab", "include_observation_values", include_observation_values)
         _check_bool("Covariates.meds_tab", "ancestors", ancestors)
+        _check_bool("Covariates.meds_tab", "recency", recency)
         _check_bool("Covariates.meds_tab", "allow_index_day", allow_index_day)
         if end_day > 0:
             raise SpecError(
@@ -955,6 +1027,16 @@ class Covariates:
                         window=win,
                         ancestors=use_ancestors,
                         value="count",
+                        allow_index_day=allow_index_day,
+                    )
+                )
+            if recency:
+                analyses.append(
+                    Concepts(
+                        domain=domain,
+                        window=Window(None, end_day),
+                        ancestors=use_ancestors,
+                        value="recency",
                         allow_index_day=allow_index_day,
                     )
                 )

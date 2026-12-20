@@ -299,7 +299,10 @@ def _is_sparse_count_columns(features: Features) -> NDArray[np.bool_]:
     out = np.zeros(n_cols, dtype=np.bool_)
     for j, ident in enumerate(analyses):
         if isinstance(ident, str) and (
-            (ident.startswith("Concepts{") and '"value":"count"' in ident)
+            (
+                ident.startswith("Concepts{")
+                and ('"value":"count"' in ident or '"value":"recency"' in ident)
+            )
             or (ident.startswith("MeasurementValues{") and '"aggregate":"count"' in ident)
         ):
             out[j] = True

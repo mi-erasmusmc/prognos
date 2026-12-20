@@ -78,7 +78,7 @@ Everyday workflows only need `import prognos as pg`. Specialized catalogs live i
 | `prognos` | Core pipeline (`extract`, `split`, `diagnose`, `fit`, `predict`, `evaluate`, `develop`, `validate`, `recalibrate`, `run`, `prepare`, `count_population`), specifications, built-in models, and `configure` |
 | `prognos.covariates` | `Covariates`, `Demographics`, `Concepts`, `ConceptCounts`, `MeasurementValues`, `RiskScore`, `CohortPresence`, `Events`, `Window` |
 | `prognos.models` | Built-in estimators (`LogisticRegression`, `CoxRegression`, `XGBoost`, `LightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier` — also re-exported on `prognos`) |
-| `prognos.preprocessing` | `RemoveRareCovariates`, `RemoveRedundantCovariates`, `Normalize`, `Impute` |
+| `prognos.preprocessing` | `RemoveRareCovariates`, `RemoveRedundantCovariates`, `PresenceIndicators`, `LogTransform`, `Normalize`, `QuantileSplines`, `ScreenedInteractions`, `Impute`, and presets `linear()`, `linear_max()`, `plp()` |
 | `prognos.extend` | Base classes and `@register` for custom estimators, covariates, steps, and metrics |
 | `prognos.types` | Large-scale runtime types (`PreparedSplit`, `PreparedTestSet`, `StudyLedger`, `Execution`, `LedgerStorage`) and typing aliases |
 | `prognos.bridge.plp` | Bidirectional R `PatientLevelPrediction` bridge (imported separately) |

@@ -28,6 +28,10 @@ __all__ = [
     "QuantileSplines",
     "RemoveRareCovariates",
     "RemoveRedundantCovariates",
+    "ScreenedInteractions",
+    "linear",
+    "linear_max",
+    "plp",
 ]
 
 
@@ -201,8 +205,9 @@ class Normalize(PreprocessingStep):
             and IQR and transformed when ``median != 0`` so ordering is preserved
             (sparse covariates with ``median == 0`` stay sparse). For covariates
             whose absence is unknown (such as measurements), quantiles are taken over
-            stored values only and absent entries are left alone; pair with `Impute`
-            to fill missing measurements.
+            stored values only and absent entries are left alone: because the odd
+            squash maps the training median to ``0``, absent entries already equal the
+            training median without dense `Impute` filling for linear and Cox models.
     """
 
     method: Literal["max", "robust"] = "max"
@@ -293,7 +298,8 @@ class LogTransform(PreprocessingStep):
         columns: Which non-binary covariates to transform:
 
             - ``"counts"`` (default): non-binary covariates whose absence means zero
-              (per-concept counts, domain counts, comorbidity scores, continuous age).
+              (per-concept counts, domain counts, comorbidity scores, continuous age),
+              excluding bounded ``Concepts(value="recency")`` covariates.
             - ``"non_binary"``: every non-binary covariate, including numeric
               measurement and observation summaries.
     """
@@ -503,3 +509,265 @@ class QuantileSplines(PreprocessingStep):
         from prognos._backends.steps import load_quantile_splines
 
         return load_quantile_splines(state)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ScreenedInteractions(PreprocessingStep):
+    """Screen and add sparse pairwise interaction terms inside each training fold.
+
+    Fits a fast L1 logistic regression on the preprocessed training rows to shortlist
+    strong main effects, then adds two sparse interaction pools:
+
+    1. **Demographic interactions:** continuous age and a single sex indicator crossed
+       with the top ``demographic_predictors`` non-demographic main effects.
+    2. **Residual-screened clinical pairs:** unordered pairs among the top
+       ``candidate_predictors`` main effects whose model-based Rao score ``|z|``
+       against the Stage-1 logistic residuals is at least ``min_z`` (capped at
+       ``max_pairs``).
+
+    Every pair requires at least ``min_joint_count`` training patients where both
+    covariates are non-zero. Needs the ``prognos[cyclops]`` extra.
+
+    Args:
+        demographic_predictors: Number of strongest non-demographic main-effect
+            predictors crossed with continuous age and sex (``0`` disables
+            demographic interactions). Default ``40``.
+        candidate_predictors: Number of strongest main-effect predictors screened
+            pairwise against Stage-1 residuals (``0`` disables residual screening).
+            Default ``60``.
+        max_pairs: Maximum number of residual-screened clinical pairs to keep
+            (``0`` disables residual screening). Default ``60``.
+        min_z: Minimum absolute Rao score ``|z|`` required to keep a
+            residual-screened pair. Default ``2.8``.
+        min_joint_count: Minimum number of training rows where both covariates are
+            non-zero (>= 1). Default ``30``.
+        scale: Positive multiplier applied to each interaction product column
+            (values below ``1`` apply stronger L1 shrinkage to interactions than to
+            main effects). Default ``1.0``.
+        stage1_variance: Laplace prior variance for the Stage-1 main-effects L1 fit.
+            Default ``0.05``.
+        stage1_tolerance: Convergence tolerance on the duality gap for Stage-1.
+            Default ``1e-3``.
+        stage1_max_iterations: Iteration limit for the Stage-1 fit (>= 1).
+            Default ``300``.
+    """
+
+    demographic_predictors: int = 40
+    candidate_predictors: int = 60
+    max_pairs: int = 60
+    min_z: float = 2.8
+    min_joint_count: int = 30
+    scale: float = 1.0
+    stage1_variance: float = 0.05
+    stage1_tolerance: float = 1e-3
+    stage1_max_iterations: int = 300
+
+    def __post_init__(self) -> None:
+        for field_name, min_val in (
+            ("demographic_predictors", 0),
+            ("candidate_predictors", 0),
+            ("max_pairs", 0),
+            ("min_joint_count", 1),
+            ("stage1_max_iterations", 1),
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                raise SpecError(
+                    message(
+                        f"ScreenedInteractions {field_name} must be a whole number >= {min_val}.",
+                        "It controls the interaction screening budget or minimum support.",
+                        f"Pass an integer >= {min_val}.",
+                        val,
+                    )
+                )
+        for field_name, strict_pos in (
+            ("min_z", False),
+            ("scale", True),
+            ("stage1_variance", True),
+            ("stage1_tolerance", True),
+        ):
+            val = getattr(self, field_name)
+            ok = (
+                not isinstance(val, bool)
+                and isinstance(val, int | float)
+                and math.isfinite(val)
+                and (float(val) > 0.0 if strict_pos else float(val) >= 0.0)
+            )
+            if not ok:
+                bound = "> 0" if strict_pos else ">= 0"
+                raise SpecError(
+                    message(
+                        f"ScreenedInteractions {field_name} must be a finite number {bound}.",
+                        "It controls the interaction screening threshold, scale, or Stage-1 fit.",
+                        f"Pass a finite float {bound}.",
+                        val,
+                    )
+                )
+            object.__setattr__(self, field_name, float(val))
+
+    def fit(self, training: TrainingData) -> FittedStep:
+        """Screen candidate pairwise interactions on training rows only. See the base class."""
+        from prognos._backends.steps import fit_screened_interactions
+
+        return fit_screened_interactions(
+            training,
+            demographic_predictors=self.demographic_predictors,
+            candidate_predictors=self.candidate_predictors,
+            max_pairs=self.max_pairs,
+            min_z=self.min_z,
+            min_joint_count=self.min_joint_count,
+            scale=self.scale,
+            stage1_variance=self.stage1_variance,
+            stage1_tolerance=self.stage1_tolerance,
+            stage1_max_iterations=self.stage1_max_iterations,
+        )
+
+    def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
+        """Rebuild the fitted step from its state. See the base class."""
+        from prognos._backends.steps import load_screened_interactions
+
+        return load_screened_interactions(state)
+
+
+def linear(
+    *,
+    min_fraction: float = 0.001,
+    min_count: int | None = None,
+    spline_bins: int = 8,
+    interactions: bool | ScreenedInteractions = False,
+) -> tuple[PreprocessingStep, ...]:
+    """Return the default sparse non-linear preprocessing pipeline for linear and Cox models.
+
+    Steps:
+
+    1. ``RemoveRareCovariates(min_fraction, min_count)``
+    2. ``PresenceIndicators(columns="all")``
+    3. ``LogTransform(columns="counts")``
+    4. ``Normalize(method="robust")`` (centres missing measurements at ``0`` without
+       dense imputation)
+    5. ``QuantileSplines(bins=spline_bins, columns="continuous")``
+    6. Optionally ``ScreenedInteractions()`` when ``interactions`` is ``True`` or a
+       `ScreenedInteractions` specification.
+
+    Args:
+        min_fraction: Minimum training share for `RemoveRareCovariates`. Default ``0.001``.
+        min_count: Optional minimum training count for `RemoveRareCovariates`.
+        spline_bins: Maximum bins for `QuantileSplines`. Default ``8``.
+        interactions: ``False`` (default) for the fast linear pipeline, ``True`` to append
+            a default `ScreenedInteractions`, or a customised `ScreenedInteractions`
+            instance.
+
+    Returns:
+        An ordered tuple of preprocessing steps.
+
+    Raises:
+        SpecError: If ``interactions`` is neither a bool nor a `ScreenedInteractions`.
+    """
+    steps: list[PreprocessingStep] = [
+        RemoveRareCovariates(min_fraction=min_fraction, min_count=min_count),
+        PresenceIndicators(columns="all"),
+        LogTransform(columns="counts"),
+        Normalize(method="robust"),
+        QuantileSplines(bins=spline_bins, columns="continuous"),
+    ]
+    if isinstance(interactions, bool):
+        if interactions:
+            steps.append(ScreenedInteractions())
+    elif isinstance(interactions, ScreenedInteractions):
+        steps.append(interactions)
+    else:
+        raise SpecError(
+            message(
+                "linear() interactions must be a bool or ScreenedInteractions.",
+                "Pass True for default screened interactions, False to omit them, or a "
+                "ScreenedInteractions instance.",
+                "Pass False, True, or ScreenedInteractions(...).",
+                interactions,
+            )
+        )
+    return tuple(steps)
+
+
+def linear_max(
+    *,
+    min_fraction: float = 0.001,
+    min_count: int | None = None,
+    spline_bins: int = 8,
+    demographic_predictors: int = 40,
+    candidate_predictors: int = 60,
+    max_pairs: int = 60,
+    min_z: float = 2.8,
+    min_joint_count: int = 30,
+    scale: float = 1.0,
+) -> tuple[PreprocessingStep, ...]:
+    """Return `linear` with `ScreenedInteractions` enabled for maximum linear accuracy.
+
+    Args:
+        min_fraction: Minimum training share for `RemoveRareCovariates`. Default ``0.001``.
+        min_count: Optional minimum training count for `RemoveRareCovariates`.
+        spline_bins: Maximum bins for `QuantileSplines`. Default ``8``.
+        demographic_predictors: Passed to `ScreenedInteractions`. Default ``40``.
+        candidate_predictors: Passed to `ScreenedInteractions`. Default ``60``.
+        max_pairs: Passed to `ScreenedInteractions`. Default ``60``.
+        min_z: Passed to `ScreenedInteractions`. Default ``2.8``.
+        min_joint_count: Passed to `ScreenedInteractions`. Default ``30``.
+        scale: Passed to `ScreenedInteractions`. Default ``1.0``.
+
+    Returns:
+        The six-step linear preprocessing pipeline ending with `ScreenedInteractions`.
+    """
+    return linear(
+        min_fraction=min_fraction,
+        min_count=min_count,
+        spline_bins=spline_bins,
+        interactions=ScreenedInteractions(
+            demographic_predictors=demographic_predictors,
+            candidate_predictors=candidate_predictors,
+            max_pairs=max_pairs,
+            min_z=min_z,
+            min_joint_count=min_joint_count,
+            scale=scale,
+        ),
+    )
+
+
+def plp(
+    *,
+    min_fraction: float = 0.001,
+    min_count: int | None = None,
+    remove_redundant: bool = False,
+) -> tuple[PreprocessingStep, ...]:
+    """Return classic OHDSI PatientLevelPrediction preprocessing.
+
+    Keeps the direct Parquet-to-Cyclops streaming path and full R
+    ``PatientLevelPrediction::savePlpModel`` export compatibility when paired with
+    `Covariates.plp`.
+
+    Args:
+        min_fraction: Minimum training share for `RemoveRareCovariates`. Default ``0.001``.
+        min_count: Optional minimum training count for `RemoveRareCovariates`.
+        remove_redundant: Include `RemoveRedundantCovariates` between rare-feature
+            removal and max normalisation. Default ``False``.
+
+    Returns:
+        An ordered tuple of preprocessing steps.
+
+    Raises:
+        SpecError: If ``remove_redundant`` is not a bool.
+    """
+    if not isinstance(remove_redundant, bool):
+        raise SpecError(
+            message(
+                "plp() remove_redundant must be True or False.",
+                "It says whether to include RemoveRedundantCovariates.",
+                "Pass a bool.",
+                remove_redundant,
+            )
+        )
+    steps: list[PreprocessingStep] = [
+        RemoveRareCovariates(min_fraction=min_fraction, min_count=min_count)
+    ]
+    if remove_redundant:
+        steps.append(RemoveRedundantCovariates())
+    steps.append(Normalize(method="max"))
+    return tuple(steps)

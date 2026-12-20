@@ -354,7 +354,7 @@ def test_fe_map_demographics_and_standard_analyses_match_prognos_hashes() -> Non
 
 
 def test_fe_map_round_trip_on_default_and_eunomia_covariates() -> None:
-    covs = Covariates.default(end_day=-1)
+    covs = Covariates.plp(end_day=-1)
     exported = prognos_to_fe_settings(covs)
     assert exported.settings["DemographicsGender"] is True
     assert exported.settings["DemographicsAgeGroup"] is True
@@ -782,6 +782,7 @@ def test_export_results_sqlite_schema_fk_and_suppression(tmp_path: Path) -> None
         problem_bin,
         cdm,
         estimator=pg.LogisticRegression(variance=0.1),
+        preprocessing=pg.preprocessing.plp(),
     )
     val_bin = pg.validate(dev_bin.model, cdm, target=pg.Cohort(1), outcome=pg.Cohort(3))
 
@@ -1079,14 +1080,20 @@ def test_export_model_default_covariates_and_glm_round_trip(tmp_path: Path) -> N
     problem = pg.Problem(
         target=pg.Cohort(1), outcome=pg.Cohort(3), time_at_risk=pg.TimeAtRisk(1, 365)
     )
-    dev = pg.develop(problem, cdm, estimator=pg.LogisticRegression(variance=0.1))
+    dev = pg.develop(
+        problem,
+        cdm,
+        covariates=pg.Covariates.plp(),
+        estimator=pg.LogisticRegression(variance=0.1),
+        preprocessing=pg.preprocessing.plp(),
+    )
 
-    # Default Covariates uses Concepts(eras=False, ancestors=True) and default preprocessing
-    # includes no-op Impute(); export_model must succeed and document both in BridgeReport.
+    # Classic PLP covariates use Concepts(eras=False, ancestors=True); export_model must succeed
+    # and document the occurrence -> era group note in BridgeReport.
     out_default = tmp_path / "exported_default"
     rep = plp.export_model(dev.model, out_default)
     assert rep.transferred
-    assert any("era" in d.lower() or "impute" in d.lower() for d in rep.dropped)
+    assert any("era" in d.lower() for d in rep.dropped)
     if _has_r_plp():
         proc = subprocess.run(
             [
@@ -1126,6 +1133,7 @@ def test_export_model_default_covariates_and_glm_round_trip(tmp_path: Path) -> N
             ]
         ),
         estimator=pg.LogisticRegression(variance=0.1),
+        preprocessing=pg.preprocessing.plp(),
     )
     recal_exact = pg.recalibrate(pg.validate(dev_exact.model, cdm), method="intercept")
     out_recal = tmp_path / "exported_recal"

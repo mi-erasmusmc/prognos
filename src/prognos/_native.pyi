@@ -604,6 +604,7 @@ def screen_interactions_csr(
     min_joint_nnz: int,
     min_z: float,
     max_resid_pairs: int,
+    var_weights: NDArray[np.float64] | None = None,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.int64],

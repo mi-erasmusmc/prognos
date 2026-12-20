@@ -170,15 +170,17 @@ threshold via `min_count=` (for example `RemoveRareCovariates(min_count=10)`, wh
 
 ## Composing covariate sets
 
-Start from `pg.Covariates.default()` and adjust it fluently with `.without()`, `.add()`, and
+Start from `pg.Covariates.default()` (rich multi-window counts, recency, and numeric
+summaries), `pg.Covariates.plp()` (classic fast binary OHDSI FeatureExtraction), or
+`pg.Covariates.meds_tab()` and adjust fluently with `.without()`, `.add()`, and
 `.replace()`, or filter to specific concept IDs with `include_concepts=`. Inspect what is inside
-the default set with `print(pg.Covariates.default())`.
+any set with `print(pg.Covariates.default())`.
 
 ```python
 from prognos.covariates import Covariates, MeasurementValues, RiskScore, Window
 
 cov = (
-    Covariates.default()
+    Covariates.plp()
     .without(RiskScore)  # match by class, instance (RiskScore("charlson")), or explicit name=
     .add(MeasurementValues(window=Window(-180, -1), include_concepts=[3004249, 3012888]))
 )
@@ -186,8 +188,8 @@ cov = (
 
 !!! note "Matching targets in `.without()` and `.replace()`"
     Passing a string matches only analyses given an explicit `name=...`. Built-in analyses in
-    `Covariates.default()` leave `name=None`, so remove them by class (`RiskScore`) or by value
-    (`RiskScore("charlson")`).
+    `Covariates.default()` and `Covariates.plp()` leave `name=None`, so remove them by class
+    (`RiskScore`) or by value (`RiskScore("charlson")`).
 
 ## Sparse CSR matrices
 

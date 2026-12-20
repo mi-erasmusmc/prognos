@@ -9,6 +9,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+import prognos as pg
 from prognos import _codec
 from prognos._errors import SpecError
 from prognos._tuning import Choice, LogUniform, Uniform
@@ -147,11 +148,27 @@ STANDARD = (RemoveRareCovariates(), Normalize(), Impute())
 
 @pytest.mark.parametrize(
     "estimator",
-    [LogisticRegression(), CoxRegression(), MLP(), ResNet(), Transformer()],
+    [MLP(), ResNet(), Transformer()],
     ids=lambda estimator: type(estimator).__name__,
 )
 def test_default_preprocessing_is_remove_rare_normalize_impute(estimator: Estimator) -> None:
     assert tuple(estimator.default_preprocessing()) == STANDARD
+
+
+@pytest.mark.parametrize(
+    "estimator",
+    [LogisticRegression(), CoxRegression()],
+    ids=lambda estimator: type(estimator).__name__,
+)
+def test_linear_default_preprocessing_matches_linear_preset(estimator: Estimator) -> None:
+    assert tuple(estimator.default_preprocessing()) == pg.preprocessing.linear()
+
+
+def test_logistic_regression_interactions_appends_screened_interactions() -> None:
+    est = LogisticRegression(interactions=True)
+    assert tuple(est.default_preprocessing()) == pg.preprocessing.linear_max()
+    with pytest.raises(SpecError, match="interactions must be True or False"):
+        LogisticRegression(interactions="yes")  # type: ignore[arg-type]
 
 
 def test_gradient_boosting_default_preprocessing_only_removes_rare_covariates() -> None:
