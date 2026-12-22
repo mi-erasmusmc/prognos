@@ -8,6 +8,7 @@ be replayed on features whose columns differ from the training columns.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -806,13 +807,147 @@ def load_robust_scaling(state: Mapping[str, Any]) -> FittedRobustScaling:
     )
 
 
-def fit_remove_redundant(features: Features) -> FittedRemoval:
+def _duplicate_column_ranks(
+    features: Features,
+    ids: NDArray[np.int64],
+    counts: NDArray[np.int64],
+) -> NDArray[np.int64]:
+    """Return dense leaf-first integer ranks (smaller wins) for duplicate-column tie-breaking.
+
+    Uses cross-window set inclusion (``leaf <= parent <= grandparent`` in every window)
+    so concepts with smaller maximum support across windows are preferred over broader
+    single-descendant ancestors without querying any external vocabulary table.
+    """
+    n_cols = ids.size
+    if n_cols == 0:
+        return np.empty(0, dtype=np.int64)
+    reference = features.reference
+    cols_present = set(reference.column_names)
+    analyses = (
+        reference.column("analysis").to_pylist() if "analysis" in cols_present else [None] * n_cols
+    )
+    concept_ids = (
+        reference.column("concept_id").to_pylist()
+        if "concept_id" in cols_present
+        else [None] * n_cols
+    )
+    window_starts = (
+        reference.column("window_start").to_pylist()
+        if "window_start" in cols_present
+        else [None] * n_cols
+    )
+
+    max_nnz_by_concept: dict[int, int] = {}
+    for j in range(n_cols):
+        cid = concept_ids[j]
+        if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+            cnt = int(counts[j])
+            prev = max_nnz_by_concept.get(cid, -1)
+            if cnt > prev:
+                max_nnz_by_concept[cid] = cnt
+
+    keys: list[tuple[int, int, int, int, int, int]] = []
+    for j in range(n_cols):
+        cid = concept_ids[j]
+        max_nnz = (
+            max_nnz_by_concept[cid]
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0
+            else int(counts[j])
+        )
+        ws = window_starts[j]
+        win_w = abs(int(ws)) if isinstance(ws, int) and not isinstance(ws, bool) else 10**9
+        ident = str(analyses[j] or "")
+        is_rec = 1 if '"value":"recency"' in ident else 0
+        is_anc = 1 if '"ancestors":true' in ident else 0
+        keys.append((max_nnz, win_w, is_rec, is_anc, int(ids[j]), j))
+    keys.sort()
+    ranks = np.empty(n_cols, dtype=np.int64)
+    for rank, item in enumerate(keys):
+        ranks[item[5]] = rank
+    return ranks
+
+
+def _find_duplicate_columns_python(
+    matrix: csr_matrix,
+    col_rank: NDArray[np.int64],
+    unknown: NDArray[np.bool_] | None,
+) -> NDArray[np.bool_]:
+    """Exact Python CSC fallback matching ``native.find_duplicate_columns_csr``."""
+    n_rows, n_cols = matrix.shape
+    is_dup = np.zeros(n_cols, dtype=np.bool_)
+    if n_rows == 0 or n_cols <= 1 or matrix.nnz == 0:
+        return is_dup
+    csc = matrix.tocsc()
+    buckets: dict[tuple[bool, int], list[int]] = {}
+    col_entries: dict[int, tuple[NDArray[Any], NDArray[np.float64]]] = {}
+    for j in range(n_cols):
+        s, e = int(csc.indptr[j]), int(csc.indptr[j + 1])
+        if s == e:
+            continue
+        is_unk = bool(unknown[j]) if unknown is not None else False
+        idx_j = csc.indices[s:e]
+        dat_j = csc.data[s:e].astype(np.float64, copy=False)
+        if not is_unk:
+            nz = dat_j != 0.0
+            if not bool(np.all(nz)):
+                idx_j = idx_j[nz]
+                dat_j = dat_j[nz]
+        if idx_j.size == 0:
+            continue
+        # Canonicalize -0.0 -> +0.0
+        dat_c = np.where(dat_j == 0.0, 0.0, dat_j)
+        col_entries[j] = (idx_j, dat_c)
+        buckets.setdefault((is_unk, int(idx_j.size)), []).append(j)
+
+    for cols in buckets.values():
+        if len(cols) < 2:
+            continue
+        by_hash: dict[bytes, list[int]] = {}
+        for j in cols:
+            idx_j, dat_j = col_entries[j]
+            h = hashlib.blake2b(digest_size=16)
+            h.update(idx_j.astype(np.int64, copy=False).tobytes())
+            h.update(dat_j.tobytes())
+            by_hash.setdefault(h.digest(), []).append(j)
+        for group in by_hash.values():
+            if len(group) < 2:
+                continue
+            clusters: list[list[int]] = []
+            for j in group:
+                idx_j, dat_j = col_entries[j]
+                placed = False
+                for cl in clusters:
+                    idx_k, dat_k = col_entries[cl[0]]
+                    if np.array_equal(idx_j, idx_k) and np.array_equal(
+                        dat_j, dat_k, equal_nan=True
+                    ):
+                        cl.append(j)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([j])
+            for cl in clusters:
+                if len(cl) < 2:
+                    continue
+                cl.sort(key=lambda c: (int(col_rank[c]), c))
+                for dropped_j in cl[1:]:
+                    is_dup[dropped_j] = True
+    return is_dup
+
+
+def fit_remove_redundant(
+    features: Features,
+    *,
+    one_hot: bool = True,
+    duplicates: bool = False,
+) -> FittedRemoval:
     """Learn which covariates carry no information given the others.
 
     First, covariates with the same value in every training row (including those that
-    are zero everywhere). Then, among the remaining binary covariates of one analysis
-    (reference columns ``analysis`` and ``is_binary``), if every row has exactly one of
-    them, the most frequent one (the smallest ``covariate_id`` on ties).
+    are zero everywhere). When ``duplicates=True``, also drops exact bit-for-bit
+    duplicate columns (preferring the most specific concept and narrowest window). When
+    ``one_hot=True``, also drops the most frequent level of each mutually exclusive
+    binary analysis group.
 
     For a covariate whose absence is unknown, a stored 0 is a value: such a covariate is
     constant only when it is absent everywhere or recorded in every row with one value.
@@ -821,15 +956,16 @@ def fit_remove_redundant(features: Features) -> FittedRemoval:
     n_rows, n_cols = matrix.shape
     ids = _covariate_ids(features)
     reference = features.reference
+    has_unknown = "missing_means_zero" in reference.column_names
+    unk = _absence_is_unknown(features) if has_unknown else None
+    if unk is not None and not bool(np.any(unk)):
+        unk = None
+
     native = native_module()
     if native is not None:
-        has_unknown = "missing_means_zero" in reference.column_names
-        unk = _absence_is_unknown(features) if has_unknown else None
-        if unk is not None and not bool(np.any(unk)):
-            unk = None
         col_group: NDArray[np.int32] | None = None
         n_groups = 0
-        if n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
+        if one_hot and n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
             import pyarrow as pa
 
             analysis_col = reference.column("analysis")
@@ -864,13 +1000,24 @@ def fit_remove_redundant(features: Features) -> FittedRemoval:
             n_groups,
         )
         removed = set(ids[constant].tolist())
-        if col_group is not None and bool(np.any(group_all_one)):
+        if duplicates and n_rows > 0 and n_cols > 1 and matrix.nnz > 0:
+            col_rank = _duplicate_column_ranks(features, ids, counts)
+            if matrix.has_canonical_format and hasattr(native, "find_duplicate_columns_csr"):
+                dup_mask = native.find_duplicate_columns_csr(
+                    matrix.indptr, matrix.indices, matrix.data, n_cols, col_rank, unk
+                )
+            else:
+                dup_mask = _find_duplicate_columns_python(matrix, col_rank, unk)
+            removed.update(ids[dup_mask & ~constant].tolist())
+        if one_hot and col_group is not None and bool(np.any(group_all_one)):
             for g_idx in np.flatnonzero(group_all_one).tolist():
                 cols_g = np.flatnonzero((col_group == g_idx) & ~constant)
+                cols_g = np.array([j for j in cols_g.tolist() if int(ids[j]) not in removed])
                 if cols_g.size:
                     best = max(cols_g.tolist(), key=lambda j: (int(counts[j]), -int(ids[j])))
                     removed.add(int(ids[best]))
         return FittedRemoval(sorted(removed))
+
     counts = _present_counts(features)
     stored = np.bincount(matrix.indices, minlength=n_cols)
     low = np.full(n_cols, np.inf)
@@ -881,12 +1028,22 @@ def fit_remove_redundant(features: Features) -> FittedRemoval:
     constant = (counts == 0) | ((stored == n_rows) & (low == high))
     removed = set(ids[constant].tolist())
 
-    if n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
+    if duplicates and n_rows > 0 and n_cols > 1 and matrix.nnz > 0:
+        col_rank = _duplicate_column_ranks(features, ids, counts)
+        dup_mask = _find_duplicate_columns_python(matrix, col_rank, unk)
+        removed.update(ids[dup_mask & ~constant].tolist())
+
+    if one_hot and n_rows and {"analysis", "is_binary"} <= set(reference.column_names):
         analysis = reference.column("analysis").to_pylist()
         binary = [bool(b) for b in reference.column("is_binary").to_pylist()]
         groups: dict[object, list[int]] = {}
         for j in range(n_cols):
-            if binary[j] and not constant[j] and analysis[j] is not None:
+            if (
+                binary[j]
+                and not constant[j]
+                and int(ids[j]) not in removed
+                and analysis[j] is not None
+            ):
                 groups.setdefault(analysis[j], []).append(j)
         csc = matrix.tocsc()
         for columns in groups.values():

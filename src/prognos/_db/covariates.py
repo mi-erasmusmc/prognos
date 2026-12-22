@@ -2226,7 +2226,7 @@ def _expand_concepts_group_client_side(
                 for fi in f_idx_cols:
                     f_col = batch.column(fi)
                     if f_col.null_count:
-                        f_col = f_col.fill_null(0)
+                        f_col = cast("Any", f_col).fill_null(0)
                     f_arr = np.asarray(f_col.to_numpy(zero_copy_only=False))
                     if f_arr.dtype not in (
                         np.bool_,
@@ -2536,7 +2536,7 @@ def _expand_concepts_count_group_client_side(
                 for vi in v_idx_cols:
                     v_col = batch.column(vi)
                     if v_col.null_count:
-                        v_col = v_col.fill_null(0.0)
+                        v_col = cast("Any", v_col).fill_null(0.0)
                     v_np.append(np.asarray(v_col.to_numpy(zero_copy_only=False), dtype=np.float32))
                 base_rows += batch.num_rows
                 if progress is not None:

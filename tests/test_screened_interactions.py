@@ -16,9 +16,11 @@ from prognos import _codec
 from prognos._backends.boosting import _xgboost_fill_masks
 from prognos._backends.steps import (
     FittedScreenedInteractions,
+    _find_duplicate_columns_python,
     _select_demographic_columns,
     fit_log_transform,
     fit_presence_indicators,
+    fit_remove_redundant,
     load_screened_interactions,
 )
 from prognos._db.covariates import analysis_identity, reference_schema
@@ -194,6 +196,7 @@ def test_screened_interactions_spec_validation_and_codec_round_trip() -> None:
 def test_preprocessing_presets_and_interactions_conflict_guards() -> None:
     assert linear() == (
         RemoveRareCovariates(min_fraction=0.001),
+        RemoveRedundantCovariates(one_hot=False, duplicates=True),
         PresenceIndicators(columns="all"),
         LogTransform(columns="counts"),
         Normalize(method="robust"),
@@ -517,3 +520,159 @@ def test_screened_interactions_handles_tiny_or_single_class_cohort() -> None:
     fitted = ScreenedInteractions(min_joint_count=5).fit(td)
     assert isinstance(fitted, FittedScreenedInteractions)
     assert fitted.state()["pairs"] == []
+
+
+# --- Zero-transpose parallel Rust exact-duplicate column deduplication ----------------------
+
+
+@pytest.mark.parametrize("idx_dtype", [np.int32, np.int64])
+@pytest.mark.parametrize("val_dtype", [np.float32, np.float64])
+def test_find_duplicate_columns_csr_rust_matches_python_across_dtypes(
+    idx_dtype: type[np.integer[object]], val_dtype: type[np.floating[object]]
+) -> None:
+    native = native_module()
+    assert native is not None
+
+    # 8 columns:
+    # 0, 1: identical sparse non-binary (rank 0 < rank 1 -> keep 0, drop 1)
+    # 2: same rows/vals as 0,1 but absence_is_unknown=True -> MUST NOT be equated with 0/1!
+    # 3: identical to 2 with absence_is_unknown=True (rank 3 > rank 2 -> drop 3)
+    # 4: explicit stored 0.0 on mmz=True column matching col 0 -> identical to 0 (drop 4!)
+    # 5: distinct values on same rows -> must keep
+    # 6: all zero -> skipped (not marked duplicate; handled by constant check)
+    # 7: negative zero -0.0 on unknown=True column matching +0.0 on col 2? Distinct rows -> keep
+    dense = np.array(
+        [
+            [2.0, 2.0, 2.0, 2.0, 2.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=val_dtype,
+    )
+    mat = csr_matrix(dense)
+    # Inject an explicit 0.0 into row 1 col 4 (mmz=True) to test implicit==explicit 0 handling.
+    rows_l, cols_l = mat.nonzero()
+    vals_l = mat.data
+    rows_l = np.append(rows_l, 1)
+    cols_l = np.append(cols_l, 4)
+    vals_l = np.append(vals_l, val_dtype(0.0))
+    mat2 = csr_matrix((vals_l, (rows_l, cols_l)), shape=dense.shape, dtype=val_dtype)
+    mat2.sort_indices()
+    ip = mat2.indptr.astype(idx_dtype)
+    idx = mat2.indices.astype(idx_dtype)
+    dat = mat2.data.astype(val_dtype)
+
+    col_rank = np.arange(8, dtype=np.int64)
+    unk = np.array([False, False, True, True, False, False, False, False], dtype=np.bool_)
+
+    rust_dup = native.find_duplicate_columns_csr(ip, idx, dat, 8, col_rank, unk)
+    py_dup = _find_duplicate_columns_python(mat2, col_rank, unk)
+    np.testing.assert_array_equal(rust_dup, py_dup)
+    assert rust_dup.tolist() == [False, True, False, True, True, False, False, False]
+
+
+def test_remove_redundant_duplicates_prefers_leaf_and_narrow_window_and_preserves_one_hot() -> None:
+    # Build multi-window counts where:
+    # - Leaf (concept 100) has support=2 in -30d and support=2 in all-time
+    # - Ancestor (concept 200) has support=2 in -30d (IDENTICAL to leaf 100!)
+    #   but support=3 in all-time (because another patient has a sibling code!)
+    # -> In -30d, cross-window set inclusion sees max_nnz[100]=2 < max_nnz[200]=3,
+    #    so leaf 100 (-30d) is KEPT and redundant ancestor 200 (-30d) AND redundant
+    #    identical wider window leaf 100 (all-time) are DROPPED!
+    # - Meanwhile, sex: male & sex: female (mutually exclusive 1-hot) are BOTH KEPT when
+    #   one_hot=False!
+    anc_analysis = analysis_identity(
+        Concepts(domain="condition", window=Window(-30, -1), value="count", ancestors=True)
+    )
+    all_analysis = analysis_identity(
+        Concepts(domain="condition", window=Window(None, -1), value="count", ancestors=True)
+    )
+    ref = _make_ref(
+        [
+            {
+                "covariate_id": 1001,
+                "name": "leaf -30d",
+                "analysis": anc_analysis,
+                "concept_id": 100,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": True,
+            },
+            {
+                "covariate_id": 1002,
+                "name": "ancestor -30d (dup of leaf)",
+                "analysis": anc_analysis,
+                "concept_id": 200,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": True,
+            },
+            {
+                "covariate_id": 1003,
+                "name": "leaf all-time (dup of leaf -30d)",
+                "analysis": all_analysis,
+                "concept_id": 100,
+                "window_start": None,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": True,
+            },
+            {
+                "covariate_id": 1004,
+                "name": "ancestor all-time (aggregates sibling -> unique!)",
+                "analysis": all_analysis,
+                "concept_id": 200,
+                "window_start": None,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": True,
+            },
+            {
+                "covariate_id": 2001,
+                "name": "sex: male",
+                "analysis": "Demographics",
+                "concept_id": 8507,
+                "is_binary": True,
+                "missing_means_zero": True,
+            },
+            {
+                "covariate_id": 2002,
+                "name": "sex: female",
+                "analysis": "Demographics",
+                "concept_id": 8532,
+                "is_binary": True,
+                "missing_means_zero": True,
+            },
+        ]
+    )
+    dense = np.array(
+        [
+            [2.0, 2.0, 2.0, 2.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    feats = Features.from_csr(csr_matrix(dense), ref, row_ids=np.arange(4, dtype=np.int64))
+
+    fitted = fit_remove_redundant(feats, one_hot=False, duplicates=True)
+    # Kept: 1001 (leaf -30d), 1004 (ancestor all-time), 2001 & 2002 (both sexes)
+    # Dropped: 1002 (redundant ancestor -30d), 1003 (identical wider window leaf all-time)
+    assert set(fitted.state()["removed_covariate_ids"]) == {1002, 1003}
+
+    # Classic defaults (one_hot=True, duplicates=False) drop 1 sex level and keep duplicates.
+    classic = fit_remove_redundant(feats)
+    assert set(classic.state()["removed_covariate_ids"]) == {2001}
+
+    # Codec round-trip & omit_if_default compatibility
+    assert _codec.decode(_codec.encode(RemoveRedundantCovariates()), RemoveRedundantCovariates) == (
+        RemoveRedundantCovariates()
+    )
+    dup_spec = RemoveRedundantCovariates(one_hot=False, duplicates=True)
+    assert _codec.decode(_codec.encode(dup_spec), RemoveRedundantCovariates) == dup_spec
+    with pytest.raises(SpecError, match="duplicates must be True or False"):
+        RemoveRedundantCovariates(duplicates="yes")  # type: ignore[arg-type]

@@ -171,17 +171,46 @@ class RemoveRareCovariates(PreprocessingStep):
 class RemoveRedundantCovariates(PreprocessingStep):
     """Drop covariates that carry no information given the others.
 
-    These are covariates with the same value for everyone, and one level of each set of
-    mutually exclusive covariates (such as one age group). It is not part of any
-    built-in model's default preprocessing; add it for parity with R
+    Always drops covariates that take the same value in every training row. By default
+    (``one_hot=True, duplicates=False``), also drops one reference level of each set of
+    mutually exclusive binary covariates (such as one age group) for parity with R
     PatientLevelPrediction.
+
+    Set ``duplicates=True`` (typically with ``one_hot=False`` to keep symmetric one-hot
+    levels under L1 regularisation) to drop exact bit-for-bit duplicate columns such as
+    single-descendant ancestor rollups and identical lookback windows, preferring the
+    most specific concept and narrowest window.
+
+    Args:
+        one_hot: Drop one reference level from each mutually exclusive binary analysis
+            group. Default ``True``.
+        duplicates: Drop exact bit-for-bit duplicate columns on training rows (zero-copy
+            parallel Rust screening). Default ``False``.
     """
+
+    one_hot: bool = field(default=True, metadata={"omit_if_default": True})
+    duplicates: bool = field(default=False, metadata={"omit_if_default": True})
+
+    def __post_init__(self) -> None:
+        for field_name in ("one_hot", "duplicates"):
+            val = getattr(self, field_name)
+            if not isinstance(val, bool):
+                raise SpecError(
+                    message(
+                        f"RemoveRedundantCovariates {field_name} must be True or False.",
+                        "It selects which kinds of redundant covariates to drop.",
+                        "Pass a bool.",
+                        val,
+                    )
+                )
 
     def fit(self, training: TrainingData) -> FittedStep:
         """Learn which covariates are redundant in the training rows. See the base class."""
         from prognos._backends.steps import fit_remove_redundant
 
-        return fit_remove_redundant(training.features)
+        return fit_remove_redundant(
+            training.features, one_hot=self.one_hot, duplicates=self.duplicates
+        )
 
     def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:
         """Rebuild the fitted step from its state. See the base class."""
@@ -641,12 +670,15 @@ def linear(
     Steps:
 
     1. ``RemoveRareCovariates(min_fraction, min_count)``
-    2. ``PresenceIndicators(columns="all")``
-    3. ``LogTransform(columns="counts")``
-    4. ``Normalize(method="robust")`` (centres missing measurements at ``0`` without
+    2. ``RemoveRedundantCovariates(one_hot=False, duplicates=True)`` (drops constant
+       columns and exact-duplicate collinear ancestors while keeping symmetric one-hot
+       levels for L1 regularisation)
+    3. ``PresenceIndicators(columns="all")``
+    4. ``LogTransform(columns="counts")``
+    5. ``Normalize(method="robust")`` (centres missing measurements at ``0`` without
        dense imputation)
-    5. ``QuantileSplines(bins=spline_bins, columns="continuous")``
-    6. Optionally ``ScreenedInteractions()`` when ``interactions`` is ``True`` or a
+    6. ``QuantileSplines(bins=spline_bins, columns="continuous")``
+    7. Optionally ``ScreenedInteractions()`` when ``interactions`` is ``True`` or a
        `ScreenedInteractions` specification.
 
     Args:
@@ -665,6 +697,7 @@ def linear(
     """
     steps: list[PreprocessingStep] = [
         RemoveRareCovariates(min_fraction=min_fraction, min_count=min_count),
+        RemoveRedundantCovariates(one_hot=False, duplicates=True),
         PresenceIndicators(columns="all"),
         LogTransform(columns="counts"),
         Normalize(method="robust"),

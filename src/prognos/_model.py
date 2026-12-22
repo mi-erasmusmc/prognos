@@ -15,7 +15,7 @@ import warnings
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
@@ -558,7 +558,7 @@ class Predictions:
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """Export the predictions table via the Arrow C Stream PyCapsule interface."""
-        return self._table.__arrow_c_stream__(requested_schema)
+        return self._table.__arrow_c_stream__(cast("Any", requested_schema))
 
     def __repr__(self) -> str:
         return (
@@ -1938,7 +1938,7 @@ def fit(
                 import pyarrow as pa
 
                 pruned_cov_ids = ids[~kept_mask]
-                work_reference = reference.filter(pa.array(kept_mask))
+                work_reference = reference.filter(pa.array(kept_mask, type=pa.bool_()))
                 work_ids = ids[kept_mask]
 
     use_disk_fold_streaming = (

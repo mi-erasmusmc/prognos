@@ -14,7 +14,7 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
@@ -204,7 +204,7 @@ class Attrition:
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """Export the attrition table via the Arrow C Stream PyCapsule interface."""
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def __str__(self) -> str:
         """Return the attrition as a plain-text table."""
@@ -449,7 +449,7 @@ class CovariateData:
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """Export the long-format covariates via the Arrow C Stream PyCapsule interface."""
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def to_csr(
         self, *, row_ids: Sequence[int] | NDArray[np.integer[Any]] | None = None
@@ -1457,7 +1457,7 @@ class PredictionData:
                     keep_mask[idx] = True
                     break
 
-        new_ref = ref.filter(pa.array(keep_mask))
+        new_ref = ref.filter(pa.array(keep_mask, type=pa.bool_()))
         parent_cov = self._covariate_data
         new_cov = CovariateData._create(
             new_ref,
@@ -1887,7 +1887,7 @@ def _conform(table: pa.Table, schema: pa.Schema, what: str) -> pa.Table:
     columns = []
     for field in schema:
         if field.name not in table.column_names:
-            columns.append(pa.nulls(table.num_rows, field.type))
+            columns.append(pa.nulls(table.num_rows, cast("Any", field.type)))
             continue
         column = table.column(field.name)
         try:
@@ -4551,7 +4551,7 @@ class PopulationSummary:
         )
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def _display_items(self) -> list[tuple[str, str]]:
         from prognos._export import safe_count
@@ -4702,7 +4702,7 @@ def _sample_rows_in_memory(
     if chosen.size == np.unique(pids).size:
         return rows_tbl
     mask = np.isin(pids, chosen)
-    filtered = rows_tbl.filter(pa.array(mask))
+    filtered = rows_tbl.filter(pa.array(mask, type=pa.bool_()))
     col_idx = filtered.schema.get_field_index("row_id")
     return filtered.set_column(
         col_idx,

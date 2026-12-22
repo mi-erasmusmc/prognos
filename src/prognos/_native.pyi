@@ -592,6 +592,15 @@ def apply_quantile_splines_csr(
     n_cols: int,
     n_out_cols: int,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def find_duplicate_columns_csr(
+    indptr: NDArray[Any],
+    indices: NDArray[Any],
+    data: NDArray[Any],
+    n_cols: int,
+    col_rank: NDArray[np.int64],
+    absence_is_unknown: NDArray[np.bool_] | None = None,
+    col_scope: NDArray[np.int32] | None = None,
+) -> NDArray[np.bool_]: ...
 def screen_interactions_csr(
     indptr: NDArray[Any],
     indices: NDArray[Any],

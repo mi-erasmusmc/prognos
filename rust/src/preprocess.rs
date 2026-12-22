@@ -3714,3 +3714,375 @@ pub(crate) fn apply_pairwise_products_csr(
     };
     Ok((py_indptr, py_indices, py_data))
 }
+
+
+#[derive(Clone, Copy, Default)]
+struct ColFp {
+    nnz: u64,
+    h1: u64,
+    h2: u64,
+    x1: u64,
+}
+
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline(always)]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn fingerprint_columns_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    n_cols: usize,
+    unknown: Option<&[bool]>,
+) -> Vec<ColFp> {
+    let n_rows = indptr.len().saturating_sub(1);
+    let max_chunks = if n_cols == 0 {
+        1
+    } else {
+        (8_000_000 / n_cols).clamp(1, 8)
+    };
+    let n_chunks = if data.len() >= PARALLEL_THRESHOLD && n_rows > 128 && max_chunks > 1 {
+        rayon::current_num_threads().min(max_chunks).max(1)
+    } else {
+        1
+    };
+
+    let run_range = |r0: usize, r1: usize| -> Vec<ColFp> {
+        let mut fps = vec![ColFp::default(); n_cols];
+        for r in r0..r1 {
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            let r_u64 = r as u64;
+            let r_mix = r_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let r_plus = r_u64.wrapping_add(1);
+            for p in p0..p1 {
+                let col = indices[p].as_usize();
+                let v = data[p].to_f64();
+                let is_unk = unknown.is_some_and(|u| u[col]);
+                if !is_unk && v == 0.0 {
+                    continue;
+                }
+                let bits = canonical_f64_bits(v);
+                let a = mix64(r_mix ^ bits);
+                let b = mix64(bits.wrapping_mul(0x517c_c1b7_2722_0a95) ^ r_plus);
+                let fp = &mut fps[col];
+                fp.nnz = fp.nnz.wrapping_add(1);
+                fp.h1 = fp.h1.wrapping_add(a);
+                fp.h2 = fp.h2.wrapping_add(b);
+                fp.x1 ^= a.rotate_left(17) ^ b;
+            }
+        }
+        fps
+    };
+
+    if n_chunks == 1 {
+        return run_range(0, n_rows);
+    }
+
+    let chunk_rows = n_rows.div_ceil(n_chunks);
+    let partials: Vec<Vec<ColFp>> = (0..n_chunks)
+        .into_par_iter()
+        .filter_map(|c| {
+            let r0 = c * chunk_rows;
+            if r0 >= n_rows {
+                return None;
+            }
+            let r1 = (r0 + chunk_rows).min(n_rows);
+            Some(run_range(r0, r1))
+        })
+        .collect();
+
+    let mut iter = partials.into_iter();
+    let Some(mut acc) = iter.next() else {
+        return vec![ColFp::default(); n_cols];
+    };
+    for part in iter {
+        for (dst, src) in acc.iter_mut().zip(part.iter()) {
+            dst.nnz = dst.nnz.wrapping_add(src.nnz);
+            dst.h1 = dst.h1.wrapping_add(src.h1);
+            dst.h2 = dst.h2.wrapping_add(src.h2);
+            dst.x1 ^= src.x1;
+        }
+    }
+    acc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_duplicate_clusters_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
+    indptr: &[P],
+    indices: &[I],
+    data: &[V],
+    unknown: Option<&[bool]>,
+    cluster_id: &[i32],
+    is_leader: &[bool],
+    n_clusters: usize,
+    mismatch: &[AtomicBool],
+) {
+    let n_rows = indptr.len().saturating_sub(1);
+    let block_rows = 2048usize;
+    let n_blocks = n_rows.div_ceil(block_rows);
+
+    let verify_block = |b: usize| {
+        let r0 = b * block_rows;
+        let r1 = (r0 + block_rows).min(n_rows);
+        let mut leader_stamp = vec![0_u32; n_clusters];
+        let mut leader_bits = vec![0_u64; n_clusters];
+        let mut stamp = 0_u32;
+        for r in r0..r1 {
+            let p0 = indptr[r].as_usize();
+            let p1 = indptr[r + 1].as_usize();
+            if p0 == p1 {
+                continue;
+            }
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                leader_stamp.fill(0);
+                stamp = 1;
+            }
+            let mut any_cand = false;
+            for p in p0..p1 {
+                let col = indices[p].as_usize();
+                let cid = cluster_id[col];
+                if cid < 0 {
+                    continue;
+                }
+                let v = data[p].to_f64();
+                let is_unk = unknown.is_some_and(|u| u[col]);
+                if !is_unk && v == 0.0 {
+                    continue;
+                }
+                if is_leader[col] {
+                    let cu = cid as usize;
+                    leader_stamp[cu] = stamp;
+                    leader_bits[cu] = canonical_f64_bits(v);
+                } else {
+                    any_cand = true;
+                }
+            }
+            if !any_cand {
+                continue;
+            }
+            for p in p0..p1 {
+                let col = indices[p].as_usize();
+                let cid = cluster_id[col];
+                if cid < 0 || is_leader[col] {
+                    continue;
+                }
+                if mismatch[col].load(Ordering::Relaxed) {
+                    continue;
+                }
+                let v = data[p].to_f64();
+                let is_unk = unknown.is_some_and(|u| u[col]);
+                if !is_unk && v == 0.0 {
+                    continue;
+                }
+                let cu = cid as usize;
+                let bits = canonical_f64_bits(v);
+                if leader_stamp[cu] != stamp || leader_bits[cu] != bits {
+                    mismatch[col].store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    };
+
+    if data.len() >= PARALLEL_THRESHOLD && n_blocks > 1 {
+        (0..n_blocks).into_par_iter().for_each(verify_block);
+    } else {
+        for b in 0..n_blocks {
+            verify_block(b);
+        }
+    }
+}
+
+/// Zero-transpose parallel exact-duplicate column detection directly on canonical CSR.
+///
+/// Pass 1 computes a 192-bit associative-commutative multiset fingerprint per column in
+/// parallel row stripes. Pass 2 verifies every candidate duplicate cluster row-by-row
+/// against its lowest-`col_rank` leader so false positives are mathematically impossible.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (indptr, indices, data, n_cols, col_rank, absence_is_unknown = None, col_scope = None))]
+pub(crate) fn find_duplicate_columns_csr<'py>(
+    py: Python<'py>,
+    indptr: Bound<'_, PyAny>,
+    indices: Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    n_cols: usize,
+    col_rank: PyReadonlyArray1<'_, i64>,
+    absence_is_unknown: Option<PyReadonlyArray1<'_, bool>>,
+    col_scope: Option<PyReadonlyArray1<'_, i32>>,
+) -> PyResult<Bound<'py, PyArray1<bool>>> {
+    let indptr_h = IntArray::extract(&indptr, "indptr")?;
+    let indices_h = IntArray::extract(&indices, "indices")?;
+    let data_h = ValArray::extract(data, "data")?;
+    let indptr_v = indptr_h.view();
+    let indices_v = indices_h.view();
+    let data_v = data_h.view();
+
+    if indptr_v.len() == 0 {
+        return Err(PyValueError::new_err("indptr must have length at least 1"));
+    }
+    if indices_v.len() != data_v.len() {
+        return Err(PyValueError::new_err(
+            "indices and data must have the same length",
+        ));
+    }
+    let rank_s = cow_slice(&col_rank);
+    if rank_s.len() != n_cols {
+        return Err(PyValueError::new_err(
+            "col_rank length must equal n_cols",
+        ));
+    }
+    let unk_s = absence_is_unknown.as_ref().map(cow_slice);
+    if let Some(ref u) = unk_s {
+        if u.len() != n_cols {
+            return Err(PyValueError::new_err(
+                "absence_is_unknown length must equal n_cols",
+            ));
+        }
+    }
+    let scope_s = col_scope.as_ref().map(cow_slice);
+    if let Some(ref s) = scope_s {
+        if s.len() != n_cols {
+            return Err(PyValueError::new_err(
+                "col_scope length must equal n_cols",
+            ));
+        }
+    }
+
+    let n_rows = indptr_v.len() - 1;
+    if n_rows == 0 || n_cols <= 1 || data_v.is_empty() {
+        return Ok(PyArray1::from_vec(py, vec![false; n_cols]));
+    }
+
+    let is_dup = py.detach(|| {
+        let unk_ref: Option<&[bool]> = unk_s.as_deref();
+        let fps = match (&indptr_v, &indices_v, &data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                fingerprint_columns_typed(ip, idx, d, n_cols, unk_ref)
+            }
+        };
+
+        #[derive(Eq, PartialEq, Hash)]
+        struct DupKey(i32, bool, u64, u64, u64, u64);
+
+        let mut groups: std::collections::HashMap<DupKey, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (j, fp) in fps.iter().enumerate() {
+            if fp.nnz == 0 {
+                continue;
+            }
+            let sc = scope_s.as_deref().map_or(0, |s| s[j]);
+            let uk = unk_ref.is_some_and(|u| u[j]);
+            groups
+                .entry(DupKey(sc, uk, fp.nnz, fp.h1, fp.h2, fp.x1))
+                .or_default()
+                .push(j);
+        }
+
+        let mut cluster_id = vec![-1_i32; n_cols];
+        let mut is_leader = vec![false; n_cols];
+        let mut n_clusters = 0usize;
+        for mut members in groups.into_values() {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_unstable_by_key(|&j| (rank_s[j], j));
+            let cid = n_clusters as i32;
+            n_clusters += 1;
+            is_leader[members[0]] = true;
+            for j in members {
+                cluster_id[j] = cid;
+            }
+        }
+
+        if n_clusters == 0 {
+            return vec![false; n_cols];
+        }
+
+        let mismatch: Vec<AtomicBool> = (0..n_cols).map(|_| AtomicBool::new(false)).collect();
+        match (&indptr_v, &indices_v, &data_v) {
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I32(idx), ValSlice::F64(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I32(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F32(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+            (IntSlice::I64(ip), IntSlice::I64(idx), ValSlice::F64(d)) => {
+                verify_duplicate_clusters_typed(
+                    ip, idx, d, unk_ref, &cluster_id, &is_leader, n_clusters, &mismatch,
+                );
+            }
+        }
+
+        (0..n_cols)
+            .map(|j| cluster_id[j] >= 0 && !is_leader[j] && !mismatch[j].load(Ordering::Relaxed))
+            .collect()
+    });
+
+    Ok(PyArray1::from_vec(py, is_dup))
+}

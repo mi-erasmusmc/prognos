@@ -9,7 +9,7 @@ import logging
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
@@ -597,7 +597,7 @@ class Partition:
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """Export the partition table via the Arrow C Stream PyCapsule interface."""
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def fold(self, index: int) -> NDArray[np.int64]:
         """Return the ``row_id`` of every entry in one fold.
@@ -1020,7 +1020,7 @@ class LearningCurvePartitions(Mapping[tuple[int, int], Partition]):
         )
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def __repr__(self) -> str:
         return (

@@ -178,7 +178,7 @@ class Features:
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """Export the long-format features via the Arrow C Stream PyCapsule interface."""
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def with_matrix(
         self,

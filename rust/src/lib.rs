@@ -60,6 +60,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metrics::survival_point_metrics, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::survival_decile_calibration, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::remove_redundant_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(preprocess::find_duplicate_columns_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::robust_scale_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::impute_csr, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess::log_transform_csr, m)?)?;

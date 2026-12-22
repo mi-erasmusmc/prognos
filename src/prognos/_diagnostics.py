@@ -35,7 +35,7 @@ import html
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
@@ -191,7 +191,7 @@ class Diagnostics:
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """Export the checks via the Arrow C Stream PyCapsule interface."""
-        return self.to_arrow().__arrow_c_stream__(requested_schema)
+        return self.to_arrow().__arrow_c_stream__(cast("Any", requested_schema))
 
     def to_arrow(self) -> pa.Table:
         """Return the checks as a table, one row each.
