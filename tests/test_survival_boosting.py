@@ -672,3 +672,164 @@ def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path)
     study_res = pg.run(study, cdm)
     assert len(study_res.developments) == len(study_analyses)
     assert study_res.failures.num_rows == 0
+
+
+def test_survival_xgboost_fold_cache_reuses_matrices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SurvivalXGBoost reuses QuantileDMatrix across candidates inside boosting_fold_cache."""
+    from prognos._backends.boosting import boosting_fold_cache
+
+    pdata = _synthetic_survival_data(n=240, seed=7)
+    pop = pdata.population
+    days = pop.column("days_at_risk").to_numpy(zero_copy_only=False).astype(np.int64)
+    out = pop.column("outcome").to_numpy(zero_copy_only=False).astype(np.bool_)
+    mat = pdata.covariate_data.to_csr()
+    ref = pdata.covariate_data.reference
+    tr_f = Features.from_csr(mat[:200], ref)
+    va_f = Features.from_csr(mat[200:], ref)
+    val_data = TrainingData(
+        features=va_f,
+        outcome=out[200:],
+        days_at_risk=days[200:],
+        validation=None,
+        seed=13,
+        threads=1,
+    )
+    training = TrainingData(
+        features=tr_f,
+        outcome=out[:200],
+        days_at_risk=days[:200],
+        validation=val_data,
+        seed=13,
+        threads=1,
+    )
+
+    # 1. Discrete SurvPE caches both train and val QuantileDMatrix across grid candidates
+    orig_pp = sb_mod._build_pp_xgboost_matrix
+    pp_calls = 0
+
+    def _counting_pp(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal pp_calls
+        pp_calls += 1
+        return orig_pp(*args, **kwargs)
+
+    monkeypatch.setattr(sb_mod, "_build_pp_xgboost_matrix", _counting_pp)
+    spec_a = pg.SurvivalXGBoost(
+        method="discrete", n_intervals=5, n_trees=8, max_depth=3, learning_rate=0.1
+    )
+    spec_b = pg.SurvivalXGBoost(
+        method="discrete", n_intervals=5, n_trees=8, max_depth=5, learning_rate=0.05
+    )
+    with boosting_fold_cache():
+        fit_a = sb_mod.fit_survival_xgboost(spec_a, training)
+        fit_b = sb_mod.fit_survival_xgboost(spec_b, training)
+    assert pp_calls == 2  # 1 train + 1 val build across 2 grid candidates
+    uncached_b = sb_mod.fit_survival_xgboost(spec_b, training)
+    np.testing.assert_allclose(
+        fit_b.predict_risk(va_f, horizons=[180, 365]),
+        uncached_b.predict_risk(va_f, horizons=[180, 365]),
+        atol=1e-12,
+    )
+    assert fit_a.n_trees >= 1
+
+    # 2. Cox method caches train/val matrices across grid candidates
+    orig_cox = sb_mod._build_xgboost_matrices
+    cox_calls = 0
+
+    def _counting_cox(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal cox_calls
+        cox_calls += 1
+        return orig_cox(*args, **kwargs)
+
+    monkeypatch.setattr(sb_mod, "_build_xgboost_matrices", _counting_cox)
+    cox_a = pg.SurvivalXGBoost(method="cox", n_trees=8, max_depth=3, learning_rate=0.1)
+    cox_b = pg.SurvivalXGBoost(method="cox", n_trees=8, max_depth=5, learning_rate=0.05)
+    with boosting_fold_cache():
+        sb_mod.fit_survival_xgboost(cox_a, training)
+        fit_cox_b = sb_mod.fit_survival_xgboost(cox_b, training)
+    assert cox_calls == 1
+    uncached_cox_b = sb_mod.fit_survival_xgboost(cox_b, training)
+    np.testing.assert_allclose(
+        fit_cox_b.predict_risk(va_f, horizons=[180, 365]),
+        uncached_cox_b.predict_risk(va_f, horizons=[180, 365]),
+        atol=1e-12,
+    )
+
+
+def test_survival_lightgbm_fold_cache_reuses_datasets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SurvivalLightGBM reuses binned Datasets across candidates inside lightgbm_fold_cache."""
+    from prognos._backends.lightgbm import lightgbm_fold_cache
+
+    pdata = _synthetic_survival_data(n=240, seed=19)
+    pop = pdata.population
+    days = pop.column("days_at_risk").to_numpy(zero_copy_only=False).astype(np.int64)
+    out = pop.column("outcome").to_numpy(zero_copy_only=False).astype(np.bool_)
+    mat = pdata.covariate_data.to_csr()
+    ref = pdata.covariate_data.reference
+    tr_f = Features.from_csr(mat[:200], ref)
+    va_f = Features.from_csr(mat[200:], ref)
+    val_data = TrainingData(
+        features=va_f,
+        outcome=out[200:],
+        days_at_risk=days[200:],
+        validation=None,
+        seed=23,
+        threads=1,
+    )
+    training = TrainingData(
+        features=tr_f,
+        outcome=out[:200],
+        days_at_risk=days[:200],
+        validation=val_data,
+        seed=23,
+        threads=1,
+    )
+
+    orig_build = sb_mod._build_pp_lightgbm_dataset_pair
+    calls = 0
+
+    def _counting_build(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal calls
+        calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(sb_mod, "_build_pp_lightgbm_dataset_pair", _counting_build)
+    spec_a = pg.SurvivalLightGBM(
+        method="discrete", n_intervals=5, n_trees=8, num_leaves=15, learning_rate=0.1
+    )
+    spec_b = pg.SurvivalLightGBM(
+        method="discrete", n_intervals=5, n_trees=8, num_leaves=31, learning_rate=0.05
+    )
+    with lightgbm_fold_cache():
+        sb_mod.fit_survival_lightgbm(spec_a, training)
+        fit_b = sb_mod.fit_survival_lightgbm(spec_b, training)
+    assert calls == 1
+    uncached_b = sb_mod.fit_survival_lightgbm(spec_b, training)
+    np.testing.assert_allclose(
+        fit_b.predict_risk(va_f, horizons=[180, 365]),
+        uncached_b.predict_risk(va_f, horizons=[180, 365]),
+        atol=1e-12,
+    )
+
+
+def test_xgboost_warns_once_when_omp_num_threads_throttles(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """XGBoost warns once when OMP_NUM_THREADS restricts OpenMP below training.threads."""
+    import logging
+
+    from prognos._backends import boosting as b_mod
+
+    monkeypatch.setattr(b_mod, "_OMP_THROTTLE_WARNED", False)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    with caplog.at_level(logging.WARNING, logger="prognos"):
+        b_mod._warn_if_omp_throttled(4)
+        assert not caplog.records
+
+        monkeypatch.setenv("OMP_NUM_THREADS", "1")
+        b_mod._warn_if_omp_throttled(1)
+        assert not caplog.records
+
+        b_mod._warn_if_omp_throttled(8)
+        b_mod._warn_if_omp_throttled(8)
+        assert len(caplog.records) == 1
+        assert "OMP_NUM_THREADS=1" in caplog.records[0].message

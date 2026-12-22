@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 
 from prognos._backends.boosting import (
+    _BOOSTING_CACHE,
     _MAX_DENSE_ZERO_COLUMNS,
     _MAX_DENSE_ZERO_ELEMENTS,
     _build_xgboost_matrices,
@@ -36,11 +37,13 @@ from prognos._backends.boosting import (
     _save_tree_covariates,
     _validate_tree_predict,
     _validate_tree_training,
+    _warn_if_omp_throttled,
     _xgboost,
     _xgboost_fill_masks,
     _xgboost_predict_rows,
 )
 from prognos._backends.lightgbm import (
+    _LIGHTGBM_CACHE,
     _SPARSE_CELL_THRESHOLD,
     _build_streamed_lgb_dataset,
     _lightgbm,
@@ -827,7 +830,13 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         max_day = max(max_day, int(np.max(val.days_at_risk)))
     n_features = covariate_ids.size
     nthread = int(training.threads)
+    _warn_if_omp_throttled(nthread)
     seed32 = int(training.seed % (2**31 - 1))
+    val_feats = val.features if val is not None else None
+    val_days = val.days_at_risk if val is not None else None
+    val_out = val.outcome if val is not None else None
+    cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None)
+    max_entries = int(getattr(_BOOSTING_CACHE, "max_entries", 8))
 
     if spec.method == "cox":
         if n_features == 0 or not bool(np.any(outcome)):
@@ -847,20 +856,51 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 best_rounds=1 if has_val else None,
             )
         xgb = _xgboost()
-        cox_train_label = np.where(outcome, days, -days).astype(np.float32)
-        cox_val_label = (
-            np.where(val.outcome, val.days_at_risk, -val.days_at_risk).astype(np.float32)
-            if val is not None
-            else None
+        cox_key = (
+            "surv_xgb_cox",
+            id(training.features),
+            id(val_feats) if val_feats is not None else None,
+            nthread,
         )
-        dtrain, dval = _build_xgboost_matrices(
-            xgb,
-            training.features,
-            cox_train_label,
-            val.features if val is not None else None,
-            cox_val_label,
-            nthread=nthread,
-        )
+        cox_cached = None if cache is None else cache.get(cox_key)
+        if (
+            cox_cached is not None
+            and cox_cached[2] is training.features
+            and cox_cached[3] is val_feats
+            and cox_cached[4] is training.days_at_risk
+            and cox_cached[5] is training.outcome
+            and cox_cached[6] is val_days
+            and cox_cached[7] is val_out
+        ):
+            dtrain, dval = cox_cached[0], cox_cached[1]
+        else:
+            cox_train_label = np.where(outcome, days, -days).astype(np.float32)
+            cox_val_label = (
+                np.where(val.outcome, val.days_at_risk, -val.days_at_risk).astype(np.float32)
+                if val is not None
+                else None
+            )
+            dtrain, dval = _build_xgboost_matrices(
+                xgb,
+                training.features,
+                cox_train_label,
+                val_feats,
+                cox_val_label,
+                nthread=nthread,
+            )
+            if cache is not None:
+                while len(cache) >= max_entries:
+                    cache.pop(next(iter(cache)))
+                cache[cox_key] = (
+                    dtrain,
+                    dval,
+                    training.features,
+                    val_feats,
+                    training.days_at_risk,
+                    training.outcome,
+                    val_days,
+                    val_out,
+                )
         params = {
             "objective": "survival:cox",
             "eval_metric": "cox-nloglik",
@@ -912,48 +952,88 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
 
     # Discrete-time SurvPE ("discrete") or Piecewise-Exponential Poisson ("poisson")
     pp_method: Literal["discrete", "poisson"] = spec.method
-    edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
-    train_plan = _build_person_period_plan(
-        days,
-        outcome,
-        edges,
-        method=pp_method,
-        max_person_periods=spec.max_person_periods,
-        seed=seed32,
-    )
-    if (
-        n_features == 0
-        or train_plan.patient_idx.size == 0
-        or not bool(np.any(train_plan.label > 0.5))
-    ):
-        return SurvivalXGBoostFitted(
-            None,
-            method=pp_method,
-            covariate_ids=covariate_ids,
-            n_trees=1,
-            max_day=max_day,
-            edges=edges,
-            base_offset=train_plan.base_offset,
-            best_rounds=1 if has_val else None,
-            constant_hazards=train_plan.empirical_hazards,
-        )
-
     xgb = _xgboost()
-    dtrain = _build_pp_xgboost_matrix(xgb, training.features, train_plan, edges, nthread=nthread)
-    dval = None
-    if val is not None:
-        val_plan = _build_person_period_plan(
-            np.asarray(val.days_at_risk, dtype=np.int64),
-            np.asarray(val.outcome, dtype=np.bool_),
+    pp_key = (
+        "surv_xgb_pp",
+        id(training.features),
+        id(val_feats) if val_feats is not None else None,
+        pp_method,
+        int(spec.n_intervals),
+        spec.binning,
+        spec.max_person_periods,
+        nthread,
+        seed32,
+    )
+    pp_cached = None if cache is None else cache.get(pp_key)
+    if (
+        pp_cached is not None
+        and pp_cached[4] is training.features
+        and pp_cached[5] is val_feats
+        and pp_cached[6] is training.days_at_risk
+        and pp_cached[7] is training.outcome
+        and pp_cached[8] is val_days
+        and pp_cached[9] is val_out
+    ):
+        edges, train_plan, dtrain, dval = pp_cached[0], pp_cached[1], pp_cached[2], pp_cached[3]
+    else:
+        edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
+        train_plan = _build_person_period_plan(
+            days,
+            outcome,
             edges,
             method=pp_method,
             max_person_periods=spec.max_person_periods,
-            seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
-            base_offset_override=train_plan.base_offset,
+            seed=seed32,
         )
-        if val_plan.patient_idx.size > 0:
-            dval = _build_pp_xgboost_matrix(
-                xgb, val.features, val_plan, edges, nthread=nthread, ref=dtrain
+        if (
+            n_features == 0
+            or train_plan.patient_idx.size == 0
+            or not bool(np.any(train_plan.label > 0.5))
+        ):
+            return SurvivalXGBoostFitted(
+                None,
+                method=pp_method,
+                covariate_ids=covariate_ids,
+                n_trees=1,
+                max_day=max_day,
+                edges=edges,
+                base_offset=train_plan.base_offset,
+                best_rounds=1 if has_val else None,
+                constant_hazards=train_plan.empirical_hazards,
+            )
+
+        dtrain = _build_pp_xgboost_matrix(
+            xgb, training.features, train_plan, edges, nthread=nthread
+        )
+        dval = None
+        if val is not None:
+            val_plan = _build_person_period_plan(
+                np.asarray(val.days_at_risk, dtype=np.int64),
+                np.asarray(val.outcome, dtype=np.bool_),
+                edges,
+                method=pp_method,
+                max_person_periods=spec.max_person_periods,
+                seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
+                base_offset_override=train_plan.base_offset,
+            )
+            if val_plan.patient_idx.size > 0:
+                dval = _build_pp_xgboost_matrix(
+                    xgb, val.features, val_plan, edges, nthread=nthread, ref=dtrain
+                )
+        if cache is not None:
+            while len(cache) >= max_entries:
+                cache.pop(next(iter(cache)))
+            cache[pp_key] = (
+                edges,
+                train_plan,
+                dtrain,
+                dval,
+                training.features,
+                val_feats,
+                training.days_at_risk,
+                training.outcome,
+                val_days,
+                val_out,
             )
 
     # base_score=0.5 (logit=0) or 1.0 (log=0) prevents XGBoost from double-counting the intercept
@@ -1650,71 +1730,125 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
     nthread = int(training.threads)
     seed32 = int(training.seed % (2**31 - 1))
 
-    edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
-    train_plan = _build_person_period_plan(
-        days,
-        outcome,
-        edges,
-        method=spec.method,
-        max_person_periods=spec.max_person_periods,
-        seed=seed32,
-    )
-    if (
-        n_features == 0
-        or train_plan.patient_idx.size == 0
-        or not bool(np.any(train_plan.label > 0.5))
-    ):
-        return SurvivalLightGBMFitted(
-            None,
-            method=spec.method,
-            covariate_ids=covariate_ids,
-            n_trees=1,
-            max_day=max_day,
-            edges=edges,
-            base_offset=train_plan.base_offset,
-            best_rounds=1 if has_val else None,
-            constant_hazards=train_plan.empirical_hazards,
-        )
-
     lgb = _lightgbm()
-    val_plan = (
-        _build_person_period_plan(
-            np.asarray(val.days_at_risk, dtype=np.int64),
-            np.asarray(val.outcome, dtype=np.bool_),
+    val_feats = val.features if val is not None else None
+    val_days = val.days_at_risk if val is not None else None
+    val_out = val.outcome if val is not None else None
+    lgb_cache: dict[Any, Any] | None = getattr(_LIGHTGBM_CACHE, "entries", None)
+    lgb_max_entries = int(getattr(_LIGHTGBM_CACHE, "max_entries", 8))
+    lgb_key = (
+        "surv_lgb_pp",
+        id(training.features),
+        id(val_feats) if val_feats is not None else None,
+        spec.method,
+        int(spec.n_intervals),
+        spec.binning,
+        spec.max_person_periods,
+        nthread,
+        seed32,
+    )
+    lgb_cached = None if lgb_cache is None else lgb_cache.get(lgb_key)
+    if (
+        lgb_cached is not None
+        and lgb_cached[7] is training.features
+        and lgb_cached[8] is val_feats
+        and lgb_cached[9] is training.days_at_risk
+        and lgb_cached[10] is training.outcome
+        and lgb_cached[11] is val_days
+        and lgb_cached[12] is val_out
+    ):
+        (
+            edges,
+            train_plan,
+            dataset_params,
+            dtrain,
+            dval,
+            feature_perm,
+            n_sparse_cols,
+        ) = lgb_cached[:7]
+    else:
+        edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
+        train_plan = _build_person_period_plan(
+            days,
+            outcome,
             edges,
             method=spec.method,
             max_person_periods=spec.max_person_periods,
-            seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
-            base_offset_override=train_plan.base_offset,
+            seed=seed32,
         )
-        if val is not None
-        else None
-    )
-    use_sparse = (train_plan.patient_idx.size * (n_features + 2)) > _SPARSE_CELL_THRESHOLD
-    dataset_params = {
-        "zero_as_missing": False,
-        "feature_pre_filter": False,
-        "is_enable_sparse": use_sparse,
-        "force_row_wise": True,
-        "deterministic": True,
-        "data_random_seed": seed32,
-        "num_threads": nthread,
-        "verbose": -1,
-    }
-    dtrain, dval, feature_perm = _build_pp_lightgbm_dataset_pair(
-        lgb,
-        training.features,
-        train_plan,
-        val.features if val is not None else None,
-        val_plan,
-        edges,
-        dataset_params=dataset_params,
-    )
-    n_sparse_cols = (
-        int(np.count_nonzero(~_absence_is_unknown(training.features)))
-        if feature_perm is not None
-        else None
-    )
+        if (
+            n_features == 0
+            or train_plan.patient_idx.size == 0
+            or not bool(np.any(train_plan.label > 0.5))
+        ):
+            return SurvivalLightGBMFitted(
+                None,
+                method=spec.method,
+                covariate_ids=covariate_ids,
+                n_trees=1,
+                max_day=max_day,
+                edges=edges,
+                base_offset=train_plan.base_offset,
+                best_rounds=1 if has_val else None,
+                constant_hazards=train_plan.empirical_hazards,
+            )
+
+        val_plan = (
+            _build_person_period_plan(
+                np.asarray(val.days_at_risk, dtype=np.int64),
+                np.asarray(val.outcome, dtype=np.bool_),
+                edges,
+                method=spec.method,
+                max_person_periods=spec.max_person_periods,
+                seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
+                base_offset_override=train_plan.base_offset,
+            )
+            if val is not None
+            else None
+        )
+        use_sparse = (train_plan.patient_idx.size * (n_features + 2)) > _SPARSE_CELL_THRESHOLD
+        dataset_params = {
+            "zero_as_missing": False,
+            "feature_pre_filter": False,
+            "is_enable_sparse": use_sparse,
+            "force_row_wise": True,
+            "deterministic": True,
+            "data_random_seed": seed32,
+            "num_threads": nthread,
+            "verbose": -1,
+        }
+        dtrain, dval, feature_perm = _build_pp_lightgbm_dataset_pair(
+            lgb,
+            training.features,
+            train_plan,
+            val_feats,
+            val_plan,
+            edges,
+            dataset_params=dataset_params,
+        )
+        n_sparse_cols = (
+            int(np.count_nonzero(~_absence_is_unknown(training.features)))
+            if feature_perm is not None
+            else None
+        )
+        if lgb_cache is not None:
+            while len(lgb_cache) >= lgb_max_entries:
+                lgb_cache.pop(next(iter(lgb_cache)))
+            lgb_cache[lgb_key] = (
+                edges,
+                train_plan,
+                dataset_params,
+                dtrain,
+                dval,
+                feature_perm,
+                n_sparse_cols,
+                training.features,
+                val_feats,
+                training.days_at_risk,
+                training.outcome,
+                val_days,
+                val_out,
+            )
     subsample = float(spec.subsample)
     if spec.method == "discrete":
         obj, metric = "binary", "binary_logloss"

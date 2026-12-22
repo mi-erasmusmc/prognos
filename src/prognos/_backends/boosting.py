@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -53,6 +54,33 @@ _FEATURE_NAME = re.compile(r"^f(\d+)$")
 _MAX_DENSE_ZERO_COLUMNS = 10_000
 _MAX_DENSE_ZERO_ELEMENTS = 50_000_000
 _BOOSTING_CACHE = threading.local()
+_OMP_THROTTLE_WARNED = False
+logger = logging.getLogger("prognos")
+
+
+def _warn_if_omp_throttled(nthread: int) -> None:
+    """Warn once per process if ``OMP_NUM_THREADS`` restricts XGBoost below ``nthread``."""
+    global _OMP_THROTTLE_WARNED
+    if _OMP_THROTTLE_WARNED or nthread <= 1:
+        return
+    raw = os.environ.get("OMP_NUM_THREADS")
+    if not raw:
+        return
+    try:
+        omp = int(raw.split(",")[0].strip())
+    except ValueError:
+        return
+    if 0 < omp < nthread:
+        _OMP_THROTTLE_WARNED = True
+        logger.warning(
+            "OMP_NUM_THREADS=%s is set in the environment and restricts XGBoost OpenMP "
+            "training to %d thread(s) despite threads=%d. Unset OMP_NUM_THREADS (keep "
+            "OPENBLAS_NUM_THREADS=1 / MKL_NUM_THREADS=1 if limiting BLAS) for multi-threaded "
+            "XGBoost.",
+            raw,
+            omp,
+            nthread,
+        )
 
 
 @contextlib.contextmanager
@@ -947,6 +975,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
 
     xgb = _xgboost()
     nthread = int(training.threads)
+    _warn_if_omp_throttled(nthread)
     has_val = training.validation is not None and training.validation.features.n_rows > 0
     val = training.validation if has_val else None
     cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None)
