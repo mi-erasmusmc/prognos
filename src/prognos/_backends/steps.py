@@ -23,7 +23,7 @@ from prognos.extend import Features, FittedStep, TrainingData
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
 __all__ = [
     "FittedImputation",
@@ -128,14 +128,14 @@ def _row_chunks_by_nnz(
     return chunks
 
 
-def _filter_csr_columns(matrix: csr_matrix, keep: NDArray[np.intp]) -> csr_matrix:
+def _filter_csr_columns(matrix: csr_array, keep: NDArray[np.intp]) -> csr_array:
     """Return ``matrix[:, keep]`` in two streaming passes without SciPy sparse matmat."""
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     n_rows, n_cols = matrix.shape
     n_keep = int(keep.size)
     if n_keep == 0 or n_rows == 0 or matrix.nnz == 0:
-        empty = csr_matrix((n_rows, n_keep), dtype=matrix.data.dtype)
+        empty = csr_array((n_rows, n_keep), dtype=matrix.data.dtype)
         return canonical_csr(empty.indptr, empty.indices, empty.data, (n_rows, n_keep))
     native = native_module()
     if native is not None:
@@ -180,7 +180,7 @@ def _filter_csr_columns(matrix: csr_matrix, keep: NDArray[np.intp]) -> csr_matri
         m = mapped >= 0
         new_indices[dst0:dst1] = mapped[m]
         new_data[dst0:dst1] = data[p0:p1][m]
-    out = csr_matrix((new_data, new_indices, new_indptr), shape=(n_rows, n_keep), copy=False)
+    out = csr_array((new_data, new_indices, new_indptr), shape=(n_rows, n_keep), copy=False)
     out.has_sorted_indices = bool(matrix.has_sorted_indices)
     out.has_canonical_format = bool(matrix.has_canonical_format)
     for arr in (new_data, new_indices, new_indptr):
@@ -598,7 +598,7 @@ class FittedRobustScaling(FittedStep):
 
     def transform(self, features: Features) -> Features:
         """Return the features with each listed covariate centred, scaled and squashed."""
-        from scipy.sparse import coo_matrix, csr_matrix
+        from scipy.sparse import coo_array, csr_array
 
         ids = _covariate_ids(features)
         median = np.zeros(ids.size, dtype=np.float64)
@@ -658,7 +658,7 @@ class FittedRobustScaling(FittedStep):
         z = (matrix.data - median[columns]) / iqr[columns]
         data = np.where(listed[columns], z / np.sqrt(1.0 + (z / 3.0) ** 2), matrix.data)
         data.flags.writeable = False
-        scaled = csr_matrix((data, matrix.indices, matrix.indptr), shape=matrix.shape, copy=False)
+        scaled = csr_array((data, matrix.indices, matrix.indptr), shape=matrix.shape, copy=False)
         if n_rows > 0 and fill_cols.size:
             by_column = _filter_csr_columns(matrix, fill_cols).tocsc()
             fill_rows: list[NDArray[np.int64]] = []
@@ -679,7 +679,7 @@ class FittedRobustScaling(FittedStep):
                 fill_values.append(np.full(missing.size, v0, dtype=np.float64))
             if fill_rows:
                 stored = scaled.tocoo()
-                scaled = coo_matrix(
+                scaled = coo_array(
                     (
                         np.concatenate([stored.data, *fill_values]),
                         (
@@ -939,7 +939,7 @@ def _duplicate_column_ranks(
 
 
 def _find_duplicate_columns_python(
-    matrix: csr_matrix,
+    matrix: csr_array,
     col_rank: NDArray[np.int64],
     unknown: NDArray[np.bool_] | None,
 ) -> NDArray[np.bool_]:
@@ -1182,7 +1182,7 @@ class FittedImputation(FittedStep):
         if not self._ids.size:
             return features
         import pyarrow as pa
-        from scipy.sparse import coo_matrix, csr_matrix, hstack
+        from scipy.sparse import coo_array, csr_array, hstack
 
         ids = _covariate_ids(features)
         position = {int(i): j for j, i in enumerate(ids.tolist())}
@@ -1264,7 +1264,7 @@ class FittedImputation(FittedStep):
         # The filled cells are absent from the matrix, so the entries are joined rather than
         # added: adding sparse matrices would drop the stored zeros.
         stored = matrix.tocoo()
-        filled = coo_matrix(
+        filled = coo_array(
             (
                 np.concatenate([stored.data, *fill_values]),
                 (
@@ -1279,7 +1279,7 @@ class FittedImputation(FittedStep):
             for row in added:
                 missing = missing_by_source[int(row["source_covariate_id"])]
                 blocks.append(
-                    coo_matrix(
+                    coo_array(
                         (np.ones(missing.size), (missing, np.zeros(missing.size, dtype=np.int64))),
                         shape=(n_rows, 1),
                     )
@@ -1291,7 +1291,7 @@ class FittedImputation(FittedStep):
         if events is not None and added:
             events = events.append_static_columns(len(added))
         return Features.from_csr(
-            csr_matrix(filled), reference, row_ids=features.row_ids, events=events
+            csr_array(filled), reference, row_ids=features.row_ids, events=events
         )
 
     def state(self) -> Mapping[str, Any]:
@@ -1451,7 +1451,7 @@ class FittedPresenceIndicators(FittedStep):
         if not self._indicators:
             return features
         import pyarrow as pa
-        from scipy.sparse import coo_matrix, csr_matrix, hstack
+        from scipy.sparse import coo_array, csr_array, hstack
 
         ids = _covariate_ids(features)
         position = {int(i): j for j, i in enumerate(ids.tolist())}
@@ -1478,7 +1478,7 @@ class FittedPresenceIndicators(FittedStep):
             events = events.append_static_columns(len(added))
 
         if n_rows == 0 or matrix.nnz == 0:
-            empty = csr_matrix(
+            empty = csr_array(
                 (matrix.data.copy(), matrix.indices.copy(), matrix.indptr.copy()),
                 shape=(n_rows, n_out_cols),
             )
@@ -1526,7 +1526,7 @@ class FittedPresenceIndicators(FittedStep):
                 col_rows = col_rows[mask]
             col_rows_i64 = col_rows.astype(np.int64, copy=False)
             blocks.append(
-                coo_matrix(
+                coo_array(
                     (
                         np.ones(col_rows_i64.size, dtype=dtype),
                         (col_rows_i64, np.zeros(col_rows_i64.size, dtype=np.int64)),
@@ -1535,7 +1535,7 @@ class FittedPresenceIndicators(FittedStep):
                     dtype=dtype,
                 )
             )
-        combined = csr_matrix(hstack([matrix, *blocks], format="csr", dtype=dtype))
+        combined = csr_array(hstack([matrix, *blocks], format="csr", dtype=dtype))
         combined.sort_indices()
         combined = canonical_csr(combined.indptr, combined.indices, combined.data, combined.shape)
         return Features._from_canonical_csr(
@@ -1772,7 +1772,7 @@ class FittedQuantileSplines(FittedStep):
         if not self._splines:
             return features
         import pyarrow as pa
-        from scipy.sparse import coo_matrix, csr_matrix, hstack
+        from scipy.sparse import coo_array, csr_array, hstack
 
         ids = _covariate_ids(features)
         position = {int(i): j for j, i in enumerate(ids.tolist())}
@@ -1841,7 +1841,7 @@ class FittedQuantileSplines(FittedStep):
             events = events.append_static_columns(n_added)
 
         if n_rows == 0:
-            empty = csr_matrix((0, n_out_cols), dtype=matrix.data.dtype)
+            empty = csr_array((0, n_out_cols), dtype=matrix.data.dtype)
             empty.has_sorted_indices = True
             empty.has_canonical_format = True
             return Features._from_canonical_csr(
@@ -1923,7 +1923,7 @@ class FittedQuantileSplines(FittedStep):
             bin_offset += n_bins
 
         if block_rows:
-            spline_block = coo_matrix(
+            spline_block = coo_array(
                 (
                     np.concatenate(block_vals),
                     (np.concatenate(block_rows), np.concatenate(block_cols)),
@@ -1932,8 +1932,8 @@ class FittedQuantileSplines(FittedStep):
                 dtype=dtype,
             ).tocsr()
         else:
-            spline_block = csr_matrix((n_rows, n_added), dtype=dtype)
-        combined = csr_matrix(hstack([base, spline_block], format="csr", dtype=dtype))
+            spline_block = csr_array((n_rows, n_added), dtype=dtype)
+        combined = csr_array(hstack([base, spline_block], format="csr", dtype=dtype))
         combined.sort_indices()
         combined = canonical_csr(combined.indptr, combined.indices, combined.data, combined.shape)
         return Features._from_canonical_csr(
@@ -2182,7 +2182,7 @@ class FittedScreenedInteractions(FittedStep):
         if not self._pairs:
             return features
         import pyarrow as pa
-        from scipy.sparse import coo_matrix, csr_matrix, hstack
+        from scipy.sparse import coo_array, csr_array, hstack
 
         ids = _covariate_ids(features)
         pos = {int(c): j for j, c in enumerate(ids.tolist())}
@@ -2211,7 +2211,7 @@ class FittedScreenedInteractions(FittedStep):
             events = events.append_static_columns(n_add)
 
         if n_rows == 0 or matrix.nnz == 0:
-            empty = csr_matrix(
+            empty = csr_array(
                 (matrix.data.copy(), matrix.indices.copy(), matrix.indptr.copy()),
                 shape=(n_rows, n_out_cols),
             )
@@ -2271,14 +2271,14 @@ class FittedScreenedInteractions(FittedStep):
                 cols_l.append(np.full(int(np.count_nonzero(nz)), out_k, dtype=np.int64))
                 vals_l.append(prod[nz])
         if rows_l:
-            inter_block = coo_matrix(
+            inter_block = coo_array(
                 (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
                 shape=(n_rows, n_add),
                 dtype=dtype,
             ).tocsr()
         else:
-            inter_block = csr_matrix((n_rows, n_add), dtype=dtype)
-        combined = csr_matrix(hstack([matrix, inter_block], format="csr", dtype=dtype))
+            inter_block = csr_array((n_rows, n_add), dtype=dtype)
+        combined = csr_array(hstack([matrix, inter_block], format="csr", dtype=dtype))
         combined.sort_indices()
         combined = canonical_csr(combined.indptr, combined.indices, combined.data, combined.shape)
         return Features._from_canonical_csr(

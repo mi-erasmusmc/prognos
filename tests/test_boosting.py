@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._data import PredictionData
@@ -247,7 +247,7 @@ def test_native_missing_values_preserve_explicit_zero_for_measurements() -> None
     ref = model._input_reference
     cols = ref.column("covariate_id").to_pylist()
     meas_col = cols.index(103)
-    matrix = csr_matrix(
+    matrix = csr_array(
         (
             np.array([0.0, 10.0], dtype=np.float64),
             np.array([meas_col, meas_col], dtype=np.int32),
@@ -263,7 +263,7 @@ def test_native_missing_values_preserve_explicit_zero_for_measurements() -> None
 
     # Explicit 0.0 on a missing_means_zero=True column matches unstored (0.0).
     bin_col = cols.index(101)
-    m_bin = csr_matrix(
+    m_bin = csr_array(
         (
             np.array([0.0], dtype=np.float64),
             np.array([bin_col], dtype=np.int32),
@@ -319,18 +319,18 @@ def test_boosting_edge_cases_and_persistence(tmp_path: Path) -> None:
     # Zero-row and wrong-width feature predictions + infinite value guard.
     ref = model._input_reference
     empty_feat = Features.from_csr(
-        csr_matrix((0, ref.num_rows)), ref, row_ids=np.empty(0, dtype=np.int64)
+        csr_array((0, ref.num_rows)), ref, row_ids=np.empty(0, dtype=np.int64)
     )
     assert model.fitted_estimator.predict_risk(empty_feat).shape == (0,)
 
     wrong_ref = ref.take([0])
     wrong_feat = Features.from_csr(
-        csr_matrix((2, 1)), wrong_ref, row_ids=np.array([0, 1], dtype=np.int64)
+        csr_array((2, 1)), wrong_ref, row_ids=np.array([0, 1], dtype=np.int64)
     )
     with pytest.raises(DataError, match=r"expected .* covariates"):
         model.fitted_estimator.predict_risk(wrong_feat)
 
-    inf_csr = csr_matrix(([np.inf], ([0], [0])), shape=(2, ref.num_rows))
+    inf_csr = csr_array(([np.inf], ([0], [0])), shape=(2, ref.num_rows))
     inf_feat = Features.from_csr(inf_csr, ref, row_ids=np.array([0, 1], dtype=np.int64))
     with pytest.raises(DataError, match="infinite"):
         model.fitted_estimator.predict_risk(inf_feat)
@@ -345,7 +345,7 @@ def test_boosting_edge_cases_and_persistence(tmp_path: Path) -> None:
 
     # Single-class training raises DataError.
     n = 20
-    single_csr = csr_matrix((np.ones(n), (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1))
+    single_csr = csr_array((np.ones(n), (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1))
     single = Features.from_csr(single_csr, ref.take([0]))
     from prognos.extend import TrainingData
 
@@ -376,7 +376,7 @@ def test_missing_xgboost_dependency_gives_install_command(
 
     ref = data.covariate_data.reference.take([0])
     feats = Features.from_csr(
-        csr_matrix((np.ones(4), (np.arange(4), np.zeros(4, dtype=np.int32))), shape=(4, 1)),
+        csr_array((np.ones(4), (np.arange(4), np.zeros(4, dtype=np.int32))), shape=(4, 1)),
         ref,
     )
     training = TrainingData(
@@ -494,7 +494,7 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
     vals = np.where(np.arange(n) < 60, 1.0, 5.0)
     y = np.arange(n) >= 60  # low count -> False, high count -> True
     train_feat = Features.from_csr(
-        csr_matrix((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
+        csr_array((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
         ref,
         row_ids=np.arange(n, dtype=np.int64),
     )
@@ -509,7 +509,7 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
         )
     )
     # Row 0: unstored (absent -> 0.0), Row 1: stored 0.0, Row 2: stored 1.0, Row 3: stored 5.0
-    probe_csr = csr_matrix(
+    probe_csr = csr_array(
         (
             np.array([0.0, 1.0, 5.0], dtype=np.float64),
             np.array([0, 0, 0], dtype=np.int32),
@@ -526,7 +526,7 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
 
     # 2. NaN and -inf in CSR data raise DataError.
     for bad_val in (np.nan, -np.inf):
-        bad_csr = csr_matrix(([bad_val], ([0], [0])), shape=(2, 1))
+        bad_csr = csr_array(([bad_val], ([0], [0])), shape=(2, 1))
         bad_feat = Features.from_csr(bad_csr, ref, row_ids=np.array([0, 1], dtype=np.int64))
         with pytest.raises(DataError, match="infinite or NaN"):
             fitted.predict_risk(bad_feat)
@@ -539,7 +539,7 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
 
     # 4. Early stopping slices discarded trees from self._booster.
     val_feat = Features.from_csr(
-        csr_matrix((vals[:20], (np.arange(20), np.zeros(20, dtype=np.int32))), shape=(20, 1)),
+        csr_array((vals[:20], (np.arange(20), np.zeros(20, dtype=np.int32))), shape=(20, 1)),
         ref,
         row_ids=np.arange(20, dtype=np.int64),
     )
@@ -679,10 +679,10 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
     # 9. Zero-feature boosting with a 0-row validation set leaves best_rounds=None.
     empty_ref = train_feat.reference.slice(0, 0)
     empty_train = Features.from_csr(
-        csr_matrix((n, 0), dtype=np.float32), empty_ref, row_ids=np.arange(n, dtype=np.int64)
+        csr_array((n, 0), dtype=np.float32), empty_ref, row_ids=np.arange(n, dtype=np.int64)
     )
     empty_val = Features.from_csr(
-        csr_matrix((0, 0), dtype=np.float32), empty_ref, row_ids=np.arange(0, dtype=np.int64)
+        csr_array((0, 0), dtype=np.float32), empty_ref, row_ids=np.arange(0, dtype=np.int64)
     )
     zero_fit = pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1).fit(
         TrainingData(
@@ -837,7 +837,7 @@ def test_prepare_csr_chunked_merge_and_predict_cache_reuse(
         schema=reference_schema(),
     )
     # Row 1 is empty in raw CSR -> dense_zero col 20 must materialize explicit 0.0!
-    raw = csr_matrix(
+    raw = csr_array(
         (
             np.array([0.0, 2.5, 0.0, 1.0, 0.0], dtype=np.float64),
             (np.array([0, 0, 2, 3, 3]), np.array([0, 2, 1, 0, 2])),
@@ -882,7 +882,7 @@ def test_prepare_csr_chunked_merge_and_predict_cache_reuse(
     calls = 0
     orig_prep = boost_mod._prepare_csr
 
-    def count_prep(f: Features) -> csr_matrix:
+    def count_prep(f: Features) -> csr_array:
         nonlocal calls
         calls += 1
         return orig_prep(f)

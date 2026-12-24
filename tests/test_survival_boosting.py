@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._backends import survival_boosting as sb_mod
@@ -314,7 +314,7 @@ def test_zero_covariate_survival_boosting_fallback_saves_and_loads(
     outcome = rng.random(n) < 0.3
     empty_ref = pa.Table.from_pylist([], schema=reference_schema())
     empty_feats = Features.from_csr(
-        csr_matrix((n, 0), dtype=np.float32), empty_ref, row_ids=np.arange(n, dtype=np.int64)
+        csr_array((n, 0), dtype=np.float32), empty_ref, row_ids=np.arange(n, dtype=np.int64)
     )
     td = TrainingData(
         features=empty_feats,
@@ -371,7 +371,7 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
         ],
         schema=reference_schema(),
     )
-    feats = Features.from_csr(csr_matrix(x), ref, row_ids=np.arange(n, dtype=np.int64))
+    feats = Features.from_csr(csr_array(x), ref, row_ids=np.arange(n, dtype=np.int64))
     td = TrainingData(
         features=feats, outcome=outcome, days_at_risk=days, validation=None, seed=3, threads=2
     )
@@ -511,8 +511,8 @@ def test_survival_lightgbm_streamed_validation_with_constant_and_empty_cols(
         for j in range(n_sp + n_lab)
     ]
     ref = pa.Table.from_pylist(ref_rows, schema=reference_schema())
-    f_tr = Features.from_csr(csr_matrix(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
-    f_va = Features.from_csr(csr_matrix(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
+    f_tr = Features.from_csr(csr_array(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
+    f_va = Features.from_csr(csr_array(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
 
     days_tr = rng.integers(10, 366, size=n_tr, dtype=np.int64)
     days_va = rng.integers(10, 366, size=n_va, dtype=np.int64)

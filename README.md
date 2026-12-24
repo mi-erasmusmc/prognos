@@ -3,7 +3,7 @@
 [![CI](https://github.com/mi-erasmusmc/prognos/actions/workflows/ci.yml/badge.svg)](https://github.com/mi-erasmusmc/prognos/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-mi--erasmusmc.github.io%2Fprognos-009688)](https://mi-erasmusmc.github.io/prognos/)
 [![PyPI](https://img.shields.io/pypi/v/prognos.svg)](https://pypi.org/project/prognos/)
-[![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://pypi.org/project/prognos/)
+[![Python 3.12–3.14](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://pypi.org/project/prognos/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/mi-erasmusmc/prognos/blob/main/LICENSE)
 
 Patient-level prediction on the OMOP Common Data Model, in Python.
@@ -58,7 +58,7 @@ preds_arrow = pa.table(result.predictions["test"])
 
 ## Installation
 
-`prognos` requires **Python 3.11+** (core dependencies: `numpy`, `scipy`, `pyarrow`, `duckdb`).
+`prognos` requires **Python 3.12+** (core dependencies: `numpy`, `scipy`, `pyarrow`, `duckdb`).
 
 Always quote extras in double quotes so commands work in `bash`, `zsh`, PowerShell, and Windows
 `cmd.exe`:

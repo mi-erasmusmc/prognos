@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 bytes = "1"
-pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"] }
 numpy = "0.30"
 parquet = { version = "55", default-features = false, features = ["snap", "flate2", "lz4", "zstd"] }
 rayon = "1.12"

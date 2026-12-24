@@ -9,7 +9,7 @@ import duckdb
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._backends import boosting as boosting_mod
@@ -516,7 +516,7 @@ def test_log_transform_native_vs_numpy_and_round_trip(
         ],
         schema=reference_schema(),
     )
-    mat = csr_matrix(
+    mat = csr_array(
         (
             np.array([1.0, 9.0, -3.0, 4.0], dtype=np.float32),
             np.array([0, 1, 2, 1], dtype=np.int32),
@@ -790,7 +790,7 @@ def test_large_scale_gbdt_streaming_and_hybrid_parity(
 
     # Check XGBoost keeps Concepts(value='count') sparse (not in fill_mask!).
     feats = Features.from_csr(
-        csr_matrix((n, 5), dtype=np.float32), ref, row_ids=np.arange(n, dtype=np.int64)
+        csr_array((n, 5), dtype=np.float32), ref, row_ids=np.arange(n, dtype=np.int64)
     )
     fill_mask, _ = boosting_mod._xgboost_fill_masks(feats)
     assert fill_mask.tolist() == [False, False, True, False, False]
@@ -873,8 +873,8 @@ def test_lightgbm_streamed_validation_with_constant_and_empty_cols(
         for j in range(n_sp + n_lab)
     ]
     ref = pa.Table.from_pylist(ref_rows, schema=reference_schema())
-    f_tr = Features.from_csr(csr_matrix(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
-    f_va = Features.from_csr(csr_matrix(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
+    f_tr = Features.from_csr(csr_array(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
+    f_va = Features.from_csr(csr_array(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
     y_tr = rng.random(n_tr) < (0.15 + 0.3 * x_tr[:, 2])
     y_va = rng.random(n_va) < (0.15 + 0.3 * x_va[:, 2])
     td_va = TrainingData(

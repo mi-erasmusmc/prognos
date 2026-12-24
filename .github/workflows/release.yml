@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - uses: PyO3/maturin-action@v1
         with:
           target: x64
@@ -154,13 +154,13 @@ jobs:
           path: dist-sdist
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v7
-      - name: Smoke-test built abi3 wheel on Python 3.11, 3.13, and 3.14
+      - name: Smoke-test built abi3 wheel on Python 3.12, 3.13, and 3.14
         run: |
           shopt -s nullglob
           wheels=(dist/prognos-*.whl)
           test "${#wheels[@]}" -eq 1
           WHEEL="${wheels[0]}"
-          for py in 3.11 3.13 3.14; do
+          for py in 3.12 3.13 3.14; do
             uv run --python "${py}" --no-project --with "${WHEEL}" python -c \
               "from pathlib import Path; import prognos as pg; from prognos._engine.native import native_module; assert native_module() is not None; assert (Path(pg.__file__).parent / 'py.typed').is_file(); print('${py} OK:', pg.__version__)"
             uv run --python "${py}" --no-project --with "${WHEEL}" prognos --version

@@ -6,7 +6,7 @@ import json
 
 import numpy as np
 import pyarrow as pa
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 from prognos._db.covariates import reference_schema
 from prognos.extend import Features, TrainingData
@@ -47,7 +47,7 @@ def _features(lab: list[float], row_start: int = 0) -> Features:
     dense[:, 2] = lab
     dense[:, 3] = 40 + np.arange(n)
     return Features.from_csr(
-        csr_matrix(dense), _reference(), row_ids=np.arange(n, dtype=np.int64) + row_start
+        csr_array(dense), _reference(), row_ids=np.arange(n, dtype=np.int64) + row_start
     )
 
 
@@ -134,7 +134,7 @@ def _with_stored_zeros(lab: list[float | None]) -> Features:
     """Features whose creatinine is absent where ``None`` and stored where 0.0."""
     base = _features([0.0 if v is None else v for v in lab]).to_csr().tocoo()
     zeros = [i for i, v in enumerate(lab) if v == 0.0]
-    matrix = csr_matrix(
+    matrix = csr_array(
         (
             np.concatenate([base.data, np.zeros(len(zeros))]),
             (
@@ -149,7 +149,7 @@ def _with_stored_zeros(lab: list[float | None]) -> Features:
 
 def _stored_rows(features: Features, covariate_id: int) -> list[int]:
     ids = features.reference.column("covariate_id").to_pylist()
-    column = features.to_csr().tocsc()[:, ids.index(covariate_id)]
+    column = features.to_csr().tocsc()[:, [ids.index(covariate_id)]]
     return sorted(column.indices.tolist())
 
 

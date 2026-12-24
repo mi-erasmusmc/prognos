@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 from prognos._backends.torch_data import TokenDataset, collate_token_batch, iter_batches
 from prognos._engine.events import EventArrays, events_from_table
@@ -36,7 +36,7 @@ def _csr_with_explicit_zeros(
     cols: list[int],
     vals: list[float],
     shape: tuple[int, int],
-) -> csr_matrix:
+) -> csr_array:
     """Build a canonical CSR matrix preserving explicit stored 0.0 entries."""
     n_rows, n_cols = shape
     grouped: list[list[tuple[int, float]]] = [[] for _ in range(n_rows)]
@@ -51,7 +51,7 @@ def _csr_with_explicit_zeros(
             indices.append(c)
             data.append(v)
         indptr.append(len(indices))
-    matrix = csr_matrix(
+    matrix = csr_array(
         (
             np.array(data, dtype=np.float64),
             np.array(indices, dtype=np.int32),
@@ -188,7 +188,7 @@ def test_temporal_truncation_keeps_static_and_orders_most_recent_events() -> Non
 def test_temporal_mode_with_all_false_event_columns_disables_timing() -> None:
     pytest.importorskip("torch")
     ref = _make_reference([10, 20])
-    features = Features.from_csr(csr_matrix([[1.0, 2.0]]), ref)
+    features = Features.from_csr(csr_array([[1.0, 2.0]]), ref)
     events = EventArrays(
         indptr=np.array([0, 0], dtype=np.int64),
         indices=np.empty(0, dtype=np.int32),
@@ -208,7 +208,7 @@ def test_attached_events_attribute_picked_up_automatically() -> None:
     pytest.importorskip("torch")
     ref = _make_reference([101, 201], missing_means_zero=[True, True], is_binary=[True, True])
     features = Features.from_csr(
-        csr_matrix([[1.0, 1.0]]), ref, row_ids=np.array([10], dtype=np.int64)
+        csr_array([[1.0, 1.0]]), ref, row_ids=np.array([10], dtype=np.int64)
     )
     table = pa.table(
         {
@@ -237,7 +237,7 @@ def test_attached_events_attribute_picked_up_automatically() -> None:
         def reference(self) -> pa.Table:
             return self._inner.reference
 
-        def to_csr(self) -> csr_matrix:
+        def to_csr(self) -> csr_array:
             return self._inner.to_csr()
 
     wrapped = _FeaturesWithEvents(features, ev)
@@ -259,7 +259,7 @@ def test_empty_rows_and_zero_row_dataset() -> None:
     torch = pytest.importorskip("torch")
     ref = _make_reference([1, 2, 3])
     # Row 0: empty, Row 1: 2 tokens, Row 2: empty
-    csr = csr_matrix([[0.0, 0.0, 0.0], [1.0, 0.0, 2.0], [0.0, 0.0, 0.0]])
+    csr = csr_array([[0.0, 0.0, 0.0], [1.0, 0.0, 2.0], [0.0, 0.0, 0.0]])
     ds = TokenDataset(Features.from_csr(csr, ref))
     assert ds.lengths.tolist() == [0, 2, 0]
 
@@ -292,7 +292,7 @@ def test_empty_rows_and_zero_row_dataset() -> None:
     assert tb.lengths.tolist() == [0, 0]
 
     # 0-row dataset: iter_batches yields nothing, collate_token_batch rejects empty indices.
-    zero_csr = csr_matrix((0, 3), dtype=np.float64)
+    zero_csr = csr_array((0, 3), dtype=np.float64)
     zero_ds = TokenDataset(Features.from_csr(zero_csr, ref))
     assert len(zero_ds) == 0
     assert zero_ds.lengths.shape == (0,)
@@ -307,7 +307,7 @@ def test_empty_rows_and_zero_row_dataset() -> None:
     # 0-feature dataset works cleanly.
     zero_feat_ref = _make_reference([])
     zero_feat_ds = TokenDataset(
-        Features.from_csr(csr_matrix((2, 0), dtype=np.float64), zero_feat_ref)
+        Features.from_csr(csr_array((2, 0), dtype=np.float64), zero_feat_ref)
     )
     assert zero_feat_ds.n_features == 0
     zf_batch = collate_token_batch(zero_feat_ds, [0, 1])
@@ -325,7 +325,7 @@ def test_per_batch_padding_not_cohort_wide() -> None:
     dense[1, 1] = 1.0
     dense[2, :8] = 1.0
     dense[3, :2] = 1.0
-    ds = TokenDataset(Features.from_csr(csr_matrix(dense), ref))
+    ds = TokenDataset(Features.from_csr(csr_array(dense), ref))
 
     batches = list(iter_batches(ds, batch_size=2, shuffle=False))
     assert len(batches) == 2
@@ -342,14 +342,14 @@ def test_per_batch_padding_not_cohort_wide() -> None:
 def test_non_finite_and_invalid_inputs_rejected() -> None:
     pytest.importorskip("torch")
     ref = _make_reference([1, 2])
-    bad_nan = Features.from_csr(csr_matrix([[np.nan, 1.0]]), ref)
-    bad_inf = Features.from_csr(csr_matrix([[np.inf, 1.0]]), ref)
+    bad_nan = Features.from_csr(csr_array([[np.nan, 1.0]]), ref)
+    bad_inf = Features.from_csr(csr_array([[np.inf, 1.0]]), ref)
     with pytest.raises(DataError, match="infinite or NaN"):
         TokenDataset(bad_nan)
     with pytest.raises(DataError, match="infinite or NaN"):
         TokenDataset(bad_inf)
 
-    good = Features.from_csr(csr_matrix([[1.0, 2.0]]), ref)
+    good = Features.from_csr(csr_array([[1.0, 2.0]]), ref)
     bad_ev = EventArrays(
         indptr=np.array([0, 1], dtype=np.int64),
         indices=np.array([1], dtype=np.int32),
@@ -395,7 +395,7 @@ def test_deterministic_seeded_shuffle_and_targets() -> None:
     for i in range(n_rows):
         dense[i, i % 3] = float(i + 1)
     targets = np.array([i % 2 == 0 for i in range(n_rows)], dtype=np.bool_)
-    ds = TokenDataset(Features.from_csr(csr_matrix(dense), ref))
+    ds = TokenDataset(Features.from_csr(csr_array(dense), ref))
 
     run_a = list(iter_batches(ds, batch_size=6, targets=targets, shuffle=True, seed=42))
     run_b = list(iter_batches(ds, batch_size=6, targets=targets, shuffle=True, seed=42))

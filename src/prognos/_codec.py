@@ -18,7 +18,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from typing import Any, TypeVar
+from typing import Any
 
 from prognos._errors import MissingDependencyError, SpecError, message
 
@@ -32,8 +32,6 @@ __all__ = [
     "to_json",
     "type_name",
 ]
-
-T = TypeVar("T")
 
 SCHEMA_VERSION = (1, 0)
 """The major and minor version of the specification files this version writes."""
@@ -578,7 +576,7 @@ def _decode_object(data: Mapping[str, Any], default: type | None = None) -> obje
         ) from error
 
 
-def decode(data: Mapping[str, Any], expected: type[T]) -> T:
+def decode[T](data: Mapping[str, Any], expected: type[T]) -> T:
     """Rebuild a specification from `encode` output.
 
     Fields that are absent are given their default value.
@@ -630,7 +628,7 @@ def to_json(obj: object, *, kind: str) -> str:
     return json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False)
 
 
-def from_json(text: str, expected: type[T], *, kind: str) -> T:
+def from_json[T](text: str, expected: type[T], *, kind: str) -> T:
     """Rebuild a specification from `to_json` output.
 
     Files of every earlier or equal minor version of the current major are read, with

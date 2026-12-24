@@ -31,7 +31,7 @@ from prognos.extend import Features, FittedEstimator, FittedStep, LinearWeights,
 if TYPE_CHECKING:
     import pyarrow as pa
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     from prognos._backends.survival import CoxFitted
     from prognos.models import CoxRegression, LogisticRegression
@@ -210,7 +210,7 @@ def cyclops_fold_cache(
 
 
 def _fold_key(
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     days_raw: NDArray[Any] | None,
     model: Literal["lr", "cox"],
@@ -229,7 +229,7 @@ def _fold_key(
 
 def get_or_load_cyclops_data(
     entries: dict[Any, _CachedFold],
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",
@@ -273,7 +273,7 @@ def get_or_load_cyclops_data(
     return entry.data
 
 
-def prior_scale_start(matrix: csr_matrix, penalty: Literal["lasso", "ridge"]) -> float:
+def prior_scale_start(matrix: csr_array, penalty: Literal["lasso", "ridge"]) -> float:
     """Return the prior-scale starting variance ``c * n / sum(X_ij^2)``."""
     n_rows = matrix.shape[0]
     if n_rows == 0 or matrix.nnz == 0:
@@ -321,7 +321,7 @@ def _null_model_residual(
 
 
 def null_model_variance(
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",
@@ -382,7 +382,7 @@ CHUNK_NON_ZEROS = 8_000_000
 """About how many non-zeros `load_by_column_chunks` hands Cyclops at a time."""
 
 
-def column_chunks(matrix: csr_matrix, non_zeros: int = CHUNK_NON_ZEROS) -> list[tuple[int, int]]:
+def column_chunks(matrix: csr_array, non_zeros: int = CHUNK_NON_ZEROS) -> list[tuple[int, int]]:
     """Cut the columns into consecutive ranges of about ``non_zeros`` stored entries each.
 
     A column with more entries than that is a range of its own.
@@ -410,7 +410,7 @@ def _supports_fast_csr(data: Any) -> bool:
 
 def _load_csr_fast(
     data: Any,
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"],
@@ -470,7 +470,7 @@ def _load_csr_fast(
 
 def _load_cyclops_data(
     cyclops: Any,
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",
@@ -480,7 +480,7 @@ def _load_cyclops_data(
     all_ones: bool = False,
 ) -> tuple[Any, NDArray[np.int32] | None]:
     """Internal helper returning ``(CyclopsData, cox_inv_order)``."""
-    from scipy.sparse import csc_matrix
+    from scipy.sparse import csc_array
 
     data = cyclops.CyclopsData.create(model)
     if _supports_fast_csr(data):
@@ -520,7 +520,7 @@ def _load_cyclops_data(
                 last,
                 inv_order,
             )
-            chunk = csc_matrix(
+            chunk = csc_array(
                 (csc_data, csc_indices, csc_indptr),
                 shape=(n_rows, last - first),
                 copy=False,
@@ -537,14 +537,14 @@ def _load_cyclops_data(
         for first, last in chunks:
             kept_pos = np.flatnonzero((matrix.indices >= first) & (matrix.indices < last))
             if kept_pos.size == 0:
-                chunk = csc_matrix((n_rows, last - first), dtype=np.float64)
+                chunk = csc_array((n_rows, last - first), dtype=np.float64)
             else:
                 old_rows = (np.searchsorted(matrix.indptr, kept_pos, side="right") - 1).astype(
                     np.int32, copy=False
                 )
                 chunk_rows = old_rows if inv_order is None else inv_order[old_rows]
                 local_cols = (matrix.indices[kept_pos] - first).astype(np.int32, copy=False)
-                chunk = csc_matrix(
+                chunk = csc_array(
                     (matrix.data[kept_pos], (chunk_rows, local_cols)),
                     shape=(n_rows, last - first),
                 )
@@ -559,7 +559,7 @@ def _load_cyclops_data(
 
 def load_by_column_chunks(
     cyclops: Any,
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",
@@ -597,7 +597,7 @@ def load_by_column_chunks(
 
 def _load_with_inv_order(
     cyclops: Any,
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",
@@ -627,7 +627,7 @@ def _load_with_inv_order(
 
 
 def _scan_csr_for_cyclops(
-    matrix: csr_matrix, n_columns: int, is_indicator: NDArray[np.bool_] | None
+    matrix: csr_array, n_columns: int, is_indicator: NDArray[np.bool_] | None
 ) -> tuple[bool, bool, NDArray[np.bool_] | None]:
     if not matrix.nnz:
         return True, is_indicator is None, is_indicator
@@ -647,7 +647,7 @@ def _scan_csr_for_cyclops(
 
 def preload_cyclops_fold(
     entries: dict[Any, _CachedFold],
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",
@@ -1466,7 +1466,7 @@ def stream_linear_predictor_from_parquet(
 
 
 def fit_linear(
-    matrix: csr_matrix,
+    matrix: csr_array,
     outcome: NDArray[np.bool_],
     *,
     model: Literal["lr", "cox"] = "lr",

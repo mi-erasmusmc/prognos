@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
 __all__ = ["canonical_csr", "csr_matvec", "csr_rmatvec", "native_module"]
 
@@ -19,13 +19,13 @@ def canonical_csr(
     indices: NDArray[Any],
     data: NDArray[Any],
     shape: tuple[int, int],
-) -> csr_matrix:
+) -> csr_array:
     """Wrap read-only canonical CSR buffers without copying or sorting."""
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     for arr in (data, indices, indptr):
         arr.flags.writeable = False
-    matrix = csr_matrix((data, indices, indptr), shape=shape, copy=False)
+    matrix = csr_array((data, indices, indptr), shape=shape, copy=False)
     for arr in (matrix.data, matrix.indices, matrix.indptr):
         arr.flags.writeable = False
     matrix.has_sorted_indices = True
@@ -54,7 +54,7 @@ def native_module() -> Any | None:  # noqa: ANN401
 
 
 def csr_matvec(
-    matrix: csr_matrix,
+    matrix: csr_array,
     x: NDArray[Any],
     *,
     intercept: float = 0.0,
@@ -99,7 +99,7 @@ def csr_matvec(
     return eta
 
 
-def csr_rmatvec(matrix: csr_matrix, r: NDArray[Any]) -> NDArray[np.float64]:
+def csr_rmatvec(matrix: csr_array, r: NDArray[Any]) -> NDArray[np.float64]:
     """Compute ``matrix.T @ r`` in float64 without promoting float32 CSR data."""
     import numpy as np
 

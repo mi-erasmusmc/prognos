@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos import _codec
@@ -83,7 +83,7 @@ def test_screen_interactions_var_weights_prevents_rare_outcome_zero_event_inflat
     dense[50:200, 1] = 1.0  # 100 joint rows [50:150], non-subset overlap
     dense[150:300, 2] = 1.0
     dense[200:350, 3] = 1.0  # 100 joint rows [200:300], non-subset overlap
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
 
     resid = y - p
     var_w = p * (1.0 - p)
@@ -143,13 +143,13 @@ def test_apply_pairwise_products_f32_overflow_underflow_and_nonfinite_scale() ->
         ],
         dtype=np.float32,
     )
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     pa_arr = np.array([0], dtype=np.int64)
     pb_arr = np.array([1], dtype=np.int64)
     out_ip, out_idx, out_data = native.apply_pairwise_products_csr(
         mat.indptr, mat.indices, mat.data, 2, pa_arr, pb_arr, 1.0
     )
-    out = csr_matrix((out_data, out_idx, out_ip), shape=(3, 3))
+    out = csr_array((out_data, out_idx, out_ip), shape=(3, 3))
     assert out.data.dtype == np.float32
     assert np.all(np.isfinite(out.data))
     assert np.all(out.data != 0.0)
@@ -238,7 +238,7 @@ def test_preprocessing_presets_and_interactions_conflict_guards() -> None:
     )
 
     # fit() also guards against the same conflict.
-    X = csr_matrix(np.eye(20, 4, dtype=np.float64))
+    X = csr_array(np.eye(20, 4, dtype=np.float64))
     y = np.array([i % 2 == 0 for i in range(20)], dtype=np.bool_)
     data = pg.PredictionData.from_csr(X, outcome=y)
     with pytest.raises(SpecError, match="cannot be combined with a custom preprocessing"):
@@ -251,7 +251,7 @@ def test_prepared_split_missingness_guard_still_catches_xgb_split_for_logistic()
     # neither Impute nor Normalize("robust")) MUST still raise SpecError when measurements exist.
     rng = np.random.default_rng(7)
     n = 60
-    mat = csr_matrix(
+    mat = csr_array(
         np.column_stack(
             [
                 rng.binomial(1, 0.4, size=n).astype(np.float64),
@@ -262,7 +262,7 @@ def test_prepared_split_missingness_guard_still_catches_xgb_split_for_logistic()
     # Keep column 1 genuinely sparse (missing != 0)
     mat_c = mat.tocsc()
     c1_rows = np.flatnonzero(mat[:, 1].toarray().ravel() != 0.0)
-    mat_sparse = csr_matrix(
+    mat_sparse = csr_array(
         (
             np.concatenate([mat[:, 0].data, mat[:, 1].toarray().ravel()[c1_rows]]),
             (
@@ -345,7 +345,7 @@ def test_recency_skipped_by_log_counts_deduped_by_presence_and_sparse_for_xgboos
         ],
         dtype=np.float64,
     )
-    feats = Features.from_csr(csr_matrix(dense), ref, row_ids=np.arange(4, dtype=np.int64))
+    feats = Features.from_csr(csr_array(dense), ref, row_ids=np.arange(4, dtype=np.int64))
 
     # 1. LogTransform("counts") transforms count (10), skips both recency columns (11, 12).
     fitted_log = fit_log_transform(feats, columns="counts")
@@ -392,7 +392,7 @@ def test_fitted_screened_interactions_rust_vs_python_parity_and_load_validation(
             {"covariate_id": 200, "name": "b", "is_binary": True, "missing_means_zero": True},
         ]
     )
-    mat = csr_matrix(np.array([[2.0, 1.0], [3.0, 0.0], [0.0, 1.0], [4.0, 1.0]], dtype=np.float64))
+    mat = csr_array(np.array([[2.0, 1.0], [3.0, 0.0], [0.0, 1.0], [4.0, 1.0]], dtype=np.float64))
     feats = Features.from_csr(mat, ref, row_ids=np.arange(4, dtype=np.int64))
     fitted = FittedScreenedInteractions(
         [
@@ -447,7 +447,7 @@ def test_screened_interactions_recovers_planted_interaction_and_prunes_at_predic
     y = rng.random(n) < (1.0 / (1.0 + np.exp(-logits)))
 
     data = pg.PredictionData.from_csr(
-        csr_matrix(X_dense),
+        csr_array(X_dense),
         outcome=y,
         covariate_names=["age in years", "x1", "x2", *[f"n{k}" for k in range(6)]],
         is_binary=[False, True, True, *([True] * 6)],
@@ -511,7 +511,7 @@ def test_logistic_interactions_eunomia_report_and_plp_bridge_hint(
 def test_screened_interactions_handles_tiny_or_single_class_cohort() -> None:
     pytest.importorskip("cyclops")
     ref = _make_ref([{"covariate_id": 1, "name": "a"}, {"covariate_id": 2, "name": "b"}])
-    mat = csr_matrix(np.ones((10, 2), dtype=np.float64))
+    mat = csr_array(np.ones((10, 2), dtype=np.float64))
     feats = Features.from_csr(mat, ref, row_ids=np.arange(10, dtype=np.int64))
     td = TrainingData(
         features=feats,
@@ -554,14 +554,14 @@ def test_find_duplicate_columns_csr_rust_matches_python_across_dtypes(
         ],
         dtype=val_dtype,
     )
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     # Inject an explicit 0.0 into row 1 col 4 (mmz=True) to test implicit==explicit 0 handling.
     rows_l, cols_l = mat.nonzero()
     vals_l = mat.data
     rows_l = np.append(rows_l, 1)
     cols_l = np.append(cols_l, 4)
     vals_l = np.append(vals_l, val_dtype(0.0))
-    mat2 = csr_matrix((vals_l, (rows_l, cols_l)), shape=dense.shape, dtype=val_dtype)
+    mat2 = csr_array((vals_l, (rows_l, cols_l)), shape=dense.shape, dtype=val_dtype)
     mat2.sort_indices()
     ip = mat2.indptr.astype(idx_dtype)
     idx = mat2.indices.astype(idx_dtype)
@@ -661,7 +661,7 @@ def test_remove_redundant_duplicates_prefers_leaf_and_narrow_window_and_preserve
         ],
         dtype=np.float64,
     )
-    feats = Features.from_csr(csr_matrix(dense), ref, row_ids=np.arange(4, dtype=np.int64))
+    feats = Features.from_csr(csr_array(dense), ref, row_ids=np.arange(4, dtype=np.int64))
 
     fitted = fit_remove_redundant(feats, one_hot=False, duplicates=True)
     # Kept: 1001 (leaf -30d), 1004 (ancestor all-time), 2001 & 2002 (both sexes)
@@ -757,7 +757,7 @@ def test_screened_interactions_survival_martingale_detects_interaction_and_fallb
             {"covariate_id": 13, "name": "cond_d", "is_binary": True},
         ]
     )
-    mat = csr_matrix(np.column_stack([x0, x1, x2, x3]))
+    mat = csr_array(np.column_stack([x0, x1, x2, x3]))
     feats = Features.from_csr(mat, ref, row_ids=np.arange(n, dtype=np.int64))
     td_surv = TrainingData(
         features=feats,
@@ -906,7 +906,7 @@ def test_screen_interactions_csr_validation_subset_and_exclude_group() -> None:
     dense[40:140, 2] = 1.0
     dense[0:60, 3] = 2.5
     dense[40:140, 4] = 2.5
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
 
     resid = np.where(np.arange(n_rows) < 100, 0.8, -0.2)
     var_w = np.full(n_rows, 0.2, dtype=np.float64)
@@ -977,7 +977,7 @@ def test_screen_interactions_csr_validation_subset_and_exclude_group() -> None:
     ov = np.zeros((40, 2), dtype=np.float64)
     ov[0:35, 0] = 1e160
     ov[0:35, 1] = 2.0
-    ov_mat = csr_matrix(ov)
+    ov_mat = csr_array(ov)
     _, _, ora, orb, _ = native.screen_interactions_csr(
         ov_mat.indptr,
         ov_mat.indices,
@@ -995,7 +995,7 @@ def test_screen_interactions_csr_validation_subset_and_exclude_group() -> None:
     assert ora.size == 0 and orb.size == 0
 
     # find_duplicate_columns_csr skips columns with negative col_scope (-1)
-    dup_m = csr_matrix(np.array([[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float64))
+    dup_m = csr_array(np.array([[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float64))
     is_dup = native.find_duplicate_columns_csr(
         dup_m.indptr,
         dup_m.indices,
@@ -1019,7 +1019,7 @@ def test_remove_redundant_one_hot_duplicates_parity_nan_and_ranking() -> None:
         ]
     )
     # Case A: dup inside 1-hot group (cols 1 == 2, and 1 + 3 == 1 in every row)
-    mat_a = csr_matrix(np.array([[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 1, 1]], dtype=np.float64))
+    mat_a = csr_array(np.array([[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 1, 1]], dtype=np.float64))
     f_a = Features.from_csr(mat_a, ref, row_ids=np.arange(3, dtype=np.int64))
     assert f_a.to_csr().has_canonical_format is True
     rust_a = set(
@@ -1041,7 +1041,7 @@ def test_remove_redundant_one_hot_duplicates_parity_nan_and_ranking() -> None:
             {"covariate_id": 11, "name": "grp_b", "analysis": "Grp", "is_binary": True},
         ]
     )
-    mat_b = csr_matrix(np.array([[0, 1, 0], [1, 0, 1], [1, 0, 1]], dtype=np.float64))
+    mat_b = csr_array(np.array([[0, 1, 0], [1, 0, 1], [1, 0, 1]], dtype=np.float64))
     f_b = Features.from_csr(mat_b, ref_b, row_ids=np.arange(3, dtype=np.int64))
     rust_b = set(
         fit_remove_redundant(f_b, one_hot=True, duplicates=True).state()["removed_covariate_ids"]
@@ -1057,7 +1057,7 @@ def test_remove_redundant_one_hot_duplicates_parity_nan_and_ranking() -> None:
     # 2. NaN sign/payload canonicalization parity in _find_duplicate_columns_python
     pos_nan = np.frombuffer(b"\x00\x00\x00\x00\x00\x00\xf8\x7f", dtype="<f8")[0]
     neg_nan = np.frombuffer(b"\x00\x00\x00\x00\x00\x00\xf8\xff", dtype="<f8")[0]
-    nan_mat = csr_matrix(np.array([[pos_nan, neg_nan], [1.0, 1.0]], dtype=np.float64))
+    nan_mat = csr_array(np.array([[pos_nan, neg_nan], [1.0, 1.0]], dtype=np.float64))
     ranks = np.array([0, 1], dtype=np.int64)
     py_nan = _find_duplicate_columns_python(nan_mat, ranks, None)
     assert py_nan.tolist() == [False, True]
@@ -1117,7 +1117,7 @@ def test_remove_redundant_one_hot_duplicates_parity_nan_and_ranking() -> None:
             },
         ]
     )
-    mat_r = csr_matrix(
+    mat_r = csr_array(
         np.array(
             [
                 [1.0, 1.0, 1.0, 5.0, 5.0],
@@ -1165,7 +1165,7 @@ def test_presence_indicators_deduplicates_measurement_aggregates() -> None:
         dtype=np.float64,
     )
     # Row 1 absent in CSR (only rows 0 and 2 have measurements)
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     feats = Features.from_csr(mat, ref, row_ids=np.arange(3, dtype=np.int64))
     fitted = fit_presence_indicators(feats, columns="all")
     inds = fitted.state()["indicators"]
@@ -1267,7 +1267,7 @@ def test_prepared_split_study_diagnose_report_and_bridge_review_fixes(tmp_path: 
     )
     td_uncens = TrainingData(
         features=Features.from_csr(
-            csr_matrix(np.column_stack([x0, x1])), ref_u, row_ids=np.arange(n, dtype=np.int64)
+            csr_array(np.column_stack([x0, x1])), ref_u, row_ids=np.arange(n, dtype=np.int64)
         ),
         outcome=np.ones(n, dtype=np.bool_),  # 0 censored rows!
         days_at_risk=days,

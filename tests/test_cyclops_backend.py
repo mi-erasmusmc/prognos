@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 from prognos._backends.cyclops import fit_linear
 from prognos._errors import DataError
@@ -28,7 +28,7 @@ def _column(name: str, column: str) -> NDArray[np.float64]:
     return values
 
 
-def _r_training_data() -> tuple[csr_matrix, NDArray[np.bool_], list[int], NDArray[np.float64]]:
+def _r_training_data() -> tuple[csr_array, NDArray[np.bool_], list[int], NDArray[np.float64]]:
     """R's training rows, its preprocessed covariates, and its coefficients."""
     population = pq.read_table(FIXTURES / "population_binary.parquet").to_pydict()
     split = dict(
@@ -61,7 +61,7 @@ def _r_training_data() -> tuple[csr_matrix, NDArray[np.bool_], list[int], NDArra
             i.append(row_index[row])
             j.append(column_index[covariate])
             v.append(float(value))
-    matrix = csr_matrix((v, (i, j)), shape=(len(rows), len(columns)))
+    matrix = csr_array((v, (i, j)), shape=(len(rows), len(columns)))
     return matrix, outcome, columns, r_coefficients
 
 
@@ -201,7 +201,7 @@ def test_column_chunks_cover_every_column_once_with_bounded_non_zeros() -> None:
     per_column = np.bincount(matrix.indices, minlength=matrix.shape[1])
     for first, last in chunks:
         assert last - first == 1 or per_column[first:last].sum() <= 500
-    assert column_chunks(csr_matrix((3, 0)), 10) == []
+    assert column_chunks(csr_array((3, 0)), 10) == []
 
 
 def test_logistic_regression_is_loaded_by_column_chunks_with_the_same_fit(
@@ -248,7 +248,7 @@ def test_gap_solver_handles_collinear_cox_and_honors_tolerance() -> None:
     age_onehot = np.eye(8, dtype=np.float64)[age_band]
     age_onehot[rng.random(n) < 0.02, :] = 0.0  # rare band dropped -> nearly-complete sum
     extra = (rng.random((n, 10)) < 0.15).astype(np.float64)
-    x_cox = csr_matrix(np.hstack([age_onehot, extra]))
+    x_cox = csr_array(np.hstack([age_onehot, extra]))
     beta_true = np.array([0.4, 0.2, 0.0, -0.2, -0.4, -0.3, 0.1, 0.3] + [0.25] * 3 + [0.0] * 7)
     eta = x_cox @ beta_true
     event_time = np.ceil(200.0 * np.exp(-eta) * rng.weibull(1.4, n)).astype(np.int64)
@@ -426,7 +426,7 @@ def test_cyclops_fold_cache_warm_starts_and_parallel_folds(
     # Recovery after a failing candidate inside cyclops_fold_cache (e.g. max_iterations=1).
     from prognos.extend import Features
 
-    feat = Features.from_csr(csr_matrix(covs), ref_table, row_ids=row_ids)
+    feat = Features.from_csr(csr_array(covs), ref_table, row_ids=row_ids)
     folds = [np.arange(0, n // 2, dtype=np.int64), np.arange(n // 2, n, dtype=np.int64)]
     opts = [
         Candidate(pg.CoxRegression(penalty="ridge", variance=0.05, max_iterations=1), {"v": 0.05}),
@@ -455,7 +455,7 @@ def test_null_model_variance_exact_kkt_threshold_for_logistic_and_cox() -> None:
 
     rng = np.random.default_rng(42)
     n, p = 320, 20
-    matrix = csr_matrix((rng.random((n, p)) < 0.2).astype(np.float64))
+    matrix = csr_array((rng.random((n, p)) < 0.2).astype(np.float64))
     outcome = rng.random(n) < 0.22
     days = rng.integers(1, 366, size=n, dtype=np.int64)
 
@@ -688,12 +688,12 @@ def test_load_by_column_chunks_multi_chunk_matches_single_chunk_lr_and_cox(
 
     rng = np.random.default_rng(11)
     n_rows, n_cols = 120, 30
-    mat = csr_matrix((rng.random((n_rows, n_cols)) < 0.25).astype(np.float64))
+    mat = csr_array((rng.random((n_rows, n_cols)) < 0.25).astype(np.float64))
     # Leave an empty column (col 5) and an empty row (row 0) to test chunk boundary edge cases.
     dense = mat.toarray()
     dense[0, :] = 0.0
     dense[:, 5] = 0.0
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     outcome = (rng.random(n_rows) < 0.3).astype(np.bool_)
     outcome[1] = True
     days = rng.integers(1, 365, size=n_rows, dtype=np.int64)
@@ -760,7 +760,7 @@ def test_fast_csr_matches_legacy_chunked_fallback_lr_and_cox(
             dense[:, j] = vals
     dense[0, :] = 0.0
 
-    mixed_f64 = csr_matrix(dense)
+    mixed_f64 = csr_array(dense)
     lil = mixed_f64.tolil()
     lil[5, 2] = 1.0
     mixed_with_explicit_zero = lil.tocsr()
@@ -779,7 +779,7 @@ def test_fast_csr_matches_legacy_chunked_fallback_lr_and_cox(
         arr.flags.writeable = False
     mixed_f32 = mixed_with_explicit_zero.astype(np.float32)
 
-    pure_bin = csr_matrix((rng.random((n_rows, n_cols)) < 0.2).astype(np.float64))
+    pure_bin = csr_array((rng.random((n_rows, n_cols)) < 0.2).astype(np.float64))
 
     outcome = (rng.random(n_rows) < 0.3).astype(np.bool_)
     outcome[1] = True
@@ -887,7 +887,7 @@ def test_preload_cyclops_training_releases_csr_and_matches_direct_fit() -> None:
     import sys
 
     import pyarrow as pa
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     import prognos as pg
     from prognos._fitting import fit_preloaded, preload_cyclops_training
@@ -918,7 +918,7 @@ def test_preload_cyclops_training_releases_csr_and_matches_direct_fit() -> None:
         pg.LogisticRegression(penalty="lasso", variance=0.1),
         pg.CoxRegression(penalty="lasso", variance=0.1),
     ):
-        feats_direct = Features.from_csr(csr_matrix(dense), ref)
+        feats_direct = Features.from_csr(csr_array(dense), ref)
         td_direct = TrainingData(
             features=feats_direct,
             outcome=y,
@@ -929,7 +929,7 @@ def test_preload_cyclops_training_releases_csr_and_matches_direct_fit() -> None:
         )
         direct = est.fit(td_direct)
 
-        feats_pre = Features.from_csr(csr_matrix(dense), ref)
+        feats_pre = Features.from_csr(csr_array(dense), ref)
         raw_data_arr = feats_pre._data
         rc_with_features = sys.getrefcount(raw_data_arr)
         td_pre = TrainingData(

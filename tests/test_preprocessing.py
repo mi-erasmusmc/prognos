@@ -8,8 +8,7 @@ import pyarrow as pa
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from scipy.sparse import csr_matrix
-from scipy.sparse import random as sparse_random
+from scipy.sparse import csr_array, random_array
 
 from prognos._errors import DataError, SpecError
 from prognos.extend import Features, TrainingData
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
 
 def _features(seed: int, n_rows: int = 40, n_cols: int = 12) -> Features:
     rng = np.random.default_rng(seed)
-    matrix = sparse_random(n_rows, n_cols, density=0.2, format="csr", random_state=rng)
+    matrix = random_array((n_rows, n_cols), density=0.2, format="csr", rng=rng)
     matrix.data = np.round(matrix.data * 10 - 3, 1)
     reference = pa.table({"covariate_id": pa.array(np.arange(n_cols) * 1000 + 1, pa.int64())})
     return Features.from_csr(matrix, reference, row_ids=np.arange(n_rows, dtype=np.int64) + 500)
@@ -68,7 +67,7 @@ def test_step_is_fitted_on_training_rows_only(step: PreprocessingStep, seed: int
     # Change every non-training row: the fitted state must not change.
     changed = features.to_csr().toarray()
     changed[1::2] = changed[1::2] * 7.0 + 1.0
-    other = Features.from_csr(csr_matrix(changed), features.reference, row_ids=features.row_ids)
+    other = Features.from_csr(csr_array(changed), features.reference, row_ids=features.row_ids)
     assert step.fit(_training(_rows(other, train))).state() == state
 
 
@@ -101,7 +100,7 @@ def test_remove_rare_keeps_covariates_with_at_least_the_share() -> None:
     matrix[:, 2] = 1
     reference = pa.table({"covariate_id": [1, 2, 3]})
 
-    features = Features.from_csr(csr_matrix(matrix), reference)
+    features = Features.from_csr(csr_array(matrix), reference)
     fitted = RemoveRareCovariates(min_fraction=0.2).fit(_training(features))
     assert fitted.state() == {"removed_covariate_ids": [1]}
     assert fitted.transform(features).reference["covariate_id"].to_pylist() == [2, 3]
@@ -109,7 +108,7 @@ def test_remove_rare_keeps_covariates_with_at_least_the_share() -> None:
 
 def test_normalize_max_divides_by_the_largest_absolute_training_value() -> None:
 
-    matrix = csr_matrix(np.array([[2.0, 0.0, -4.0], [1.0, 0.0, 2.0]]))
+    matrix = csr_array(np.array([[2.0, 0.0, -4.0], [1.0, 0.0, 2.0]]))
     features = Features.from_csr(matrix, pa.table({"covariate_id": [1, 2, 3]}))
     fitted = Normalize().fit(_training(features))
     assert fitted.state() == {"covariate_ids": [1, 3], "factors": [2.0, 4.0]}
@@ -121,7 +120,7 @@ def test_normalize_max_divides_by_the_largest_absolute_training_value() -> None:
 def test_remove_redundant_drops_constants_and_the_most_frequent_exclusive_level() -> None:
 
     # Columns: constant 1, female, male, age 0-4, age 5-9, a numeric value, an unused one.
-    matrix = csr_matrix(
+    matrix = csr_array(
         np.array(
             [
                 [1, 1, 0, 1, 0, 3.0, 0],
@@ -180,7 +179,7 @@ def test_robust_normalisation_missing_is_unknown_preserves_absent_entries() -> N
             "missing_means_zero": [False, True, False],
         }
     )
-    features = Features.from_csr(csr_matrix(matrix), reference)
+    features = Features.from_csr(csr_array(matrix), reference)
     fitted = Normalize(method="robust").fit(_training(features))
     # Column 1: median 3, quartiles 2 and 4. Column 3: every stored value is 5, so the
     # interquartile range is 0 and counts as 1.
@@ -240,7 +239,7 @@ def test_robust_normalisation_includes_implicit_zeros_when_missing_means_zero() 
     )
     # Build CSR with an explicit stored 0.0 in col 4 row 0 (a recorded 0.0 measurement),
     # while col 4 rows 4, 7, 9 are truly absent (missing).
-    from scipy.sparse import coo_matrix
+    from scipy.sparse import coo_array
 
     rows_l, cols_l, data_l = [], [], []
     for r in range(dense.shape[0]):
@@ -249,7 +248,7 @@ def test_robust_normalisation_includes_implicit_zeros_when_missing_means_zero() 
                 rows_l.append(r)
                 cols_l.append(c)
                 data_l.append(dense[r, c])
-    sparse = coo_matrix((data_l, (rows_l, cols_l)), shape=dense.shape).tocsr()
+    sparse = coo_array((data_l, (rows_l, cols_l)), shape=dense.shape).tocsr()
     reference = pa.table(
         {
             "covariate_id": [10, 20, 30, 40, 50, 60],
@@ -295,7 +294,7 @@ def test_robust_normalisation_includes_implicit_zeros_when_missing_means_zero() 
 
     # Replay after JSON round-trip on new rows where col 2 is all absent zeros (e.g. score=0).
     reloaded = Normalize(method="robust").load_fitted(json.loads(json.dumps(fitted.state())))
-    new_feat = Features.from_csr(csr_matrix((3, 6), dtype=np.float64), reference)
+    new_feat = Features.from_csr(csr_array((3, 6), dtype=np.float64), reference)
     new_arr = reloaded.transform(new_feat).to_csr().toarray()
     # Cols 0, 1 (median 0) -> 0; cols 2, 3 (median != 0) -> squash(-median / iqr);
     # col 4 (unknown) -> 0.
@@ -328,7 +327,7 @@ def test_percentiles_with_zeros_matches_numpy_percentile() -> None:
 
 
 def test_robust_normalisation_without_is_binary_leaves_columns_of_ones() -> None:
-    matrix = csr_matrix(np.array([[1.0, 2.0], [1.0, 4.0], [0.0, 9.0]]))
+    matrix = csr_array(np.array([[1.0, 2.0], [1.0, 4.0], [0.0, 9.0]]))
     features = Features.from_csr(matrix, pa.table({"covariate_id": [1, 2]}))
     fitted = Normalize(method="robust").fit(_training(features))
     assert fitted.state()["covariate_ids"] == [2]
@@ -350,7 +349,7 @@ def test_filter_columns_chunked_scaling_and_impute_fast_paths(
             [0.0, 0.0, 0.0, 0.0, 0.0],
         ]
     )
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     monkeypatch.setattr(steps_mod, "_CHUNK_NNZ", 2)
     keep = np.array([1, 3, 4], dtype=np.intp)
     filtered = _filter_csr_columns(mat, keep)
@@ -371,7 +370,7 @@ def test_filter_columns_chunked_scaling_and_impute_fast_paths(
     assert unit is feat
     disjoint = FittedScaling([30], [2.0]).transform(
         Features.from_csr(
-            csr_matrix(np.array([[1.0, 0.0, 0.0, 0.0, 0.0]])),
+            csr_array(np.array([[1.0, 0.0, 0.0, 0.0, 0.0]])),
             ref,
         )
     )
@@ -407,7 +406,7 @@ def test_robust_normalisation_with_impute_and_model_save_load(tmp_path: Path) ->
     score = np.where(rng.random(n) < 0.3, 0.0, rng.integers(1, 8, size=n).astype(float))
     sparse_cnt = np.where(rng.random(n) < 0.7, 0.0, rng.integers(1, 5, size=n).astype(float))
     lab = np.where(rng.random(n) < 0.25, 0.0, rng.normal(6.5, 1.2, size=n))
-    X = csr_matrix(np.column_stack([score, sparse_cnt, lab]))
+    X = csr_array(np.column_stack([score, sparse_cnt, lab]))
     y = (0.4 * score + 0.3 * sparse_cnt + 0.2 * lab + rng.normal(0, 1.5, size=n) > 2.0).astype(int)
     data = pg.PredictionData.from_csr(
         X,
@@ -431,7 +430,7 @@ def test_robust_normalisation_with_impute_and_model_save_load(tmp_path: Path) ->
     loaded = pg.Model.load(model_path)
 
     # New cohort where row 0 has score=0 (implicit zero), row 1 has score=5, both missing lab.
-    X_new = csr_matrix(np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 3.0, 8.0]]))
+    X_new = csr_array(np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 3.0, 8.0]]))
     new_data = pg.PredictionData.from_csr(
         X_new,
         outcome=[0, 0, 0],
@@ -512,9 +511,9 @@ def test_native_vs_python_parity_for_redundant_robust_and_impute(
         cols_l.append(11)
         vals_l.append(np.nan if r == 7 else 2.0)
 
-    from scipy.sparse import coo_matrix
+    from scipy.sparse import coo_array
 
-    mat = coo_matrix(
+    mat = coo_array(
         (np.array(vals_l, dtype=dtype), (rows_l, cols_l)), shape=(n_rows, n_cols)
     ).tocsr()
     analyses = [

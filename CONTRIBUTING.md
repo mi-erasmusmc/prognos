@@ -5,7 +5,7 @@ fork-and-pull workflow.
 
 ## Prerequisites
 
-- **Python 3.11+**
+- **Python 3.12+**
 - **[uv](https://docs.astral.sh/uv/)** for environment and dependency management
 - **Rust >= 1.85** (required to build the native Parquet/CSR extension in `rust/`)
 - **Optional (Linux / macOS):** CMake and a C++17 compiler if developing against the `cyclops` extra

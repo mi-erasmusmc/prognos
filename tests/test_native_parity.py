@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._backends.boosting import _prepare_csr
@@ -38,8 +38,6 @@ from prognos._metrics import (
 from prognos.covariates import ConceptCounts, Concepts, Covariates, Demographics, Events, Window
 from prognos.extend import Features
 
-_T = TypeVar("_T")
-
 PROBLEM = pg.Problem(target=pg.Cohort(1), outcome=pg.Cohort(3), time_at_risk=pg.TimeAtRisk(1, 365))
 SITE = pg.DataSource(
     name="synthetic",
@@ -51,7 +49,7 @@ SITE = pg.DataSource(
 )
 
 
-def _both(monkeypatch: pytest.MonkeyPatch, fn: Callable[[], _T]) -> tuple[_T, _T]:
+def _both[T](monkeypatch: pytest.MonkeyPatch, fn: Callable[[], T]) -> tuple[T, T]:
     """Run ``fn`` with native kernels enabled and again with ``PROGNOS_DISABLE_NATIVE=1``."""
     monkeypatch.delenv("PROGNOS_DISABLE_NATIVE", raising=False)
     assert native_module() is not None
@@ -64,7 +62,7 @@ def _both(monkeypatch: pytest.MonkeyPatch, fn: Callable[[], _T]) -> tuple[_T, _T
     return native_out, python_out
 
 
-def _assert_csr_equal(a: csr_matrix, b: csr_matrix) -> None:
+def _assert_csr_equal(a: csr_array, b: csr_array) -> None:
     assert a.shape == b.shape
     assert np.array_equal(a.indptr, b.indptr)
     assert np.array_equal(a.indices, b.indices)
@@ -216,7 +214,7 @@ def test_filter_take_scale_normalize_parity(monkeypatch: pytest.MonkeyPatch) -> 
     dense = rng.normal(size=(250, 40))
     dense[np.abs(dense) < 0.7] = 0.0
     dense[0, 3] = 0.0
-    sparse = csr_matrix(dense)
+    sparse = csr_array(dense)
     sparse.sort_indices()
     sparse.has_canonical_format = True
 
@@ -247,7 +245,7 @@ def test_filter_take_scale_normalize_parity(monkeypatch: pytest.MonkeyPatch) -> 
     assert np.array_equal(nat_norm._ids, py_norm._ids)
 
     all_ones = Features.from_csr(
-        csr_matrix(
+        csr_array(
             (np.ones(10, dtype=np.float64), np.arange(10, dtype=np.int32), np.arange(0, 11, 1)),
             shape=(10, 40),
         ),
@@ -338,20 +336,20 @@ def test_csr_to_csc_chunk_kernel_parity() -> None:
     assert native is not None
     rng = np.random.default_rng(17)
     n_rows, n_cols = 220, 35
-    x = csr_matrix((rng.random((n_rows, n_cols)) < 0.25).astype(np.float64))
+    x = csr_array((rng.random((n_rows, n_cols)) < 0.25).astype(np.float64))
     x.sort_indices()
     x.has_canonical_format = True
     inv_order = rng.permutation(n_rows).astype(np.int32)
     order = np.argsort(inv_order, kind="stable")
 
-    from scipy.sparse import csc_matrix
+    from scipy.sparse import csc_array
 
     for use_inv in (None, inv_order):
         for first, last in ((0, 12), (12, 35), (0, n_cols)):
             c_indptr, c_indices, c_data = native.csr_to_csc_chunk(
                 x.indptr, x.indices, x.data, first, last, use_inv
             )
-            got = csc_matrix((c_data, c_indices, c_indptr), shape=(n_rows, last - first))
+            got = csc_array((c_data, c_indices, c_indptr), shape=(n_rows, last - first))
             base = (x if use_inv is None else x[order])[:, first:last].tocsc()
             assert np.allclose(got.toarray(), base.toarray(), atol=1e-12)
             assert got.has_sorted_indices
@@ -362,7 +360,7 @@ def test_cyclops_chunk_csc_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("cyclops")
     rng = np.random.default_rng(19)
     n_rows, n_cols = 400, 30
-    x = csr_matrix((rng.random((n_rows, n_cols)) < 0.25).astype(np.float64))
+    x = csr_array((rng.random((n_rows, n_cols)) < 0.25).astype(np.float64))
     y = rng.random(n_rows) < 0.3
     days = rng.integers(5, 400, size=n_rows, dtype=np.int64)
 
@@ -640,7 +638,7 @@ def test_present_counts_and_lightgbm_prepare_csr_parity(monkeypatch: pytest.Monk
         is_binary=[True, False, False, False],
         missing_means_zero=[True, True, False, False],
     )
-    raw = csr_matrix(
+    raw = csr_array(
         (
             np.array([0.0, 1.0, 0.0, 3.5, 0.0, -2.0], dtype=np.float32),
             (
@@ -652,10 +650,10 @@ def test_present_counts_and_lightgbm_prepare_csr_parity(monkeypatch: pytest.Monk
     )
     feat = Features.from_csr(raw, ref, row_ids=np.arange(5, dtype=np.int64))
     empty_feat = Features.from_csr(
-        csr_matrix((0, 4), dtype=np.float32), ref, row_ids=np.empty(0, dtype=np.int64)
+        csr_array((0, 4), dtype=np.float32), ref, row_ids=np.empty(0, dtype=np.int64)
     )
 
-    def run_ops() -> tuple[NDArray[np.int64], NDArray[np.int64], csr_matrix, csr_matrix]:
+    def run_ops() -> tuple[NDArray[np.int64], NDArray[np.int64], csr_array, csr_array]:
         return (
             _present_counts(feat),
             _present_counts(empty_feat),
@@ -1500,7 +1498,7 @@ def test_native_csr_float32_kernels_and_stream_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Native f32 CSR kernels and builders match f64 paths and Python fallbacks."""
-    from scipy.sparse import csc_matrix
+    from scipy.sparse import csc_array
 
     monkeypatch.delenv("PROGNOS_DISABLE_NATIVE", raising=False)
     nat = native_module()
@@ -1509,10 +1507,10 @@ def test_native_csr_float32_kernels_and_stream_parity(
     rng = np.random.default_rng(123)
     dense = rng.normal(loc=0.5, scale=1.5, size=(120, 24))
     dense[np.abs(dense) < 0.8] = 0.0
-    m64 = csr_matrix(dense, dtype=np.float64)
+    m64 = csr_array(dense, dtype=np.float64)
     m64.sort_indices()
     m64.has_canonical_format = True
-    m32 = csr_matrix((m64.data.astype(np.float32), m64.indices, m64.indptr), shape=m64.shape)
+    m32 = csr_array((m64.data.astype(np.float32), m64.indices, m64.indptr), shape=m64.shape)
     m32.has_canonical_format = True
 
     keep = np.array([1, 4, 11, 18, 22], dtype=np.int64)
@@ -1552,8 +1550,8 @@ def test_native_csr_float32_kernels_and_stream_parity(
     inv_order = rng.permutation(120).astype(np.int32)
     cp64, ci64, cd64 = nat.csr_to_csc_chunk(m64.indptr, m64.indices, m64.data, 3, 19, inv_order)
     cp32, ci32, cd32 = nat.csr_to_csc_chunk(m32.indptr, m32.indices, m32.data, 3, 19, inv_order)
-    got64 = csc_matrix((cd64, ci64, cp64), shape=(120, 16))
-    got32 = csc_matrix((cd32, ci32, cp32), shape=(120, 16))
+    got64 = csc_array((cd64, ci64, cp64), shape=(120, 16))
+    got32 = csc_array((cd32, ci32, cp32), shape=(120, 16))
     assert np.array_equal(got32.indptr, got64.indptr)
     assert np.array_equal(got32.indices, got64.indices)
     assert np.allclose(got32.data, got64.data, atol=1e-6, rtol=1e-6)
@@ -2213,7 +2211,7 @@ def test_parallel_csr_table_stream_and_parquet_parity(
 def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Parallel csr_to_csc_chunk (full/sliced, with/without Cox inv_order) and mixed-precision
     SIMD SpMV (csr_matvec, csr_rmatvec, fused present_offset, PROGNOS_SIMD tiers) match SciPy."""
-    from scipy.sparse import csc_matrix
+    from scipy.sparse import csc_array
 
     from prognos._engine.native import csr_matvec, csr_rmatvec
 
@@ -2236,9 +2234,9 @@ def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch)
     data32 = rng.normal(size=nnz).astype(np.float32)
     data64 = data32.astype(np.float64)
 
-    x_f32 = csr_matrix((data32, indices32, indptr32), shape=(n_rows, n_cols))
-    x_f64 = csr_matrix((data64, indices32, indptr32), shape=(n_rows, n_cols))
-    x_i64 = csr_matrix(
+    x_f32 = csr_array((data32, indices32, indptr32), shape=(n_rows, n_cols))
+    x_f64 = csr_array((data64, indices32, indptr32), shape=(n_rows, n_cols))
+    x_i64 = csr_array(
         (data32, indices32.astype(np.int64), indptr32.astype(np.int64)), shape=(n_rows, n_cols)
     )
 
@@ -2250,7 +2248,7 @@ def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch)
     inv_order = rng.permutation(n_rows).astype(np.int32)
     for mat in (x_f32, x_f64, x_i64):
         for lo, hi in ((0, n_cols), (111, 387)):
-            sub_csc = csc_matrix(mat[:, lo:hi], dtype=np.float64)
+            sub_csc = csc_array(mat[:, lo:hi], dtype=np.float64)
             sub_csc.sort_indices()
             ip, ix, dt = native.csr_to_csc_chunk(mat.indptr, mat.indices, mat.data, lo, hi, None)
             assert np.array_equal(ip, sub_csc.indptr)
@@ -2260,7 +2258,7 @@ def test_parallel_csc_transpose_and_spmv_parity(monkeypatch: pytest.MonkeyPatch)
             # Cox permuted rows
             perm_rows = inv_order[mat.tocoo().row]
             coo = mat[:, lo:hi].tocoo()
-            perm_csc = csc_matrix(
+            perm_csc = csc_array(
                 (coo.data.astype(np.float64), (inv_order[coo.row], coo.col)),
                 shape=(n_rows, hi - lo),
             )

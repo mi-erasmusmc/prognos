@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 from prognos._errors import DataError
 from prognos.extend import Features
@@ -28,7 +28,7 @@ def test_features_from_arrow_orders_rows_by_row_id_and_columns_by_reference() ->
 
 
 def test_features_to_arrow_round_trips_through_from_arrow() -> None:
-    matrix = csr_matrix(np.array([[0.0, 1.5], [2.0, 0.0], [0.0, 0.0]]))
+    matrix = csr_array(np.array([[0.0, 1.5], [2.0, 0.0], [0.0, 0.0]]))
     reference = _reference([11, 12])
     features = Features.from_csr(matrix, reference, row_ids=np.array([5, 6, 9]))
     table = features.to_arrow()
@@ -40,7 +40,7 @@ def test_features_to_arrow_round_trips_through_from_arrow() -> None:
 
 
 def test_features_cannot_be_changed_through_returned_arrays() -> None:
-    matrix = csr_matrix(np.array([[1.0, 0.0], [0.0, 3.0]]))
+    matrix = csr_array(np.array([[1.0, 0.0], [0.0, 3.0]]))
     features = Features.from_csr(matrix, _reference([1, 2]), row_ids=np.array([0, 1]))
     matrix.data[:] = 99.0
     out = features.to_csr()
@@ -52,7 +52,7 @@ def test_features_cannot_be_changed_through_returned_arrays() -> None:
 
 
 def test_features_from_csr_defaults_row_ids_and_rejects_bad_shapes() -> None:
-    matrix = csr_matrix(np.eye(2))
+    matrix = csr_array(np.eye(2))
     np.testing.assert_array_equal(Features.from_csr(matrix, _reference([1, 2])).row_ids, [0, 1])
     with pytest.raises(DataError, match="numbers of covariates"):
         Features.from_csr(matrix, _reference([1]))
@@ -72,7 +72,7 @@ def test_features_from_arrow_rejects_unknown_covariates_and_missing_columns() ->
 
 def test_to_arrow_keeps_a_stored_zero_of_a_covariate_whose_absence_means_missing() -> None:
     # A measured value of exactly 0 is not the same as no measurement.
-    matrix = csr_matrix(
+    matrix = csr_array(
         (np.array([0.0, 0.0, 2.5]), np.array([0, 1, 1]), np.array([0, 2, 3])), shape=(2, 2)
     )
     reference = pa.table(

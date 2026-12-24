@@ -14,7 +14,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 from prognos._backends.survival import BaselineHazard, breslow, partial_log_likelihood
 
@@ -35,7 +35,7 @@ def _coefficients() -> tuple[list[int], NDArray[np.float64]]:
     return columns, np.asarray(table["betas"], dtype=np.float64)
 
 
-def _training() -> tuple[csr_matrix, NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]:
+def _training() -> tuple[csr_array, NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]:
     """R's training rows: preprocessed covariates, outcomes, survival times and folds."""
     split = _table("cox_split")
     fold = {
@@ -65,7 +65,7 @@ def _training() -> tuple[csr_matrix, NDArray[np.bool_], NDArray[np.int64], NDArr
             i.append(row_index[r])
             j.append(column_index[c])
             v.append(float(str(value)))
-    matrix = csr_matrix((v, (i, j)), shape=(len(rows), len(columns)))
+    matrix = csr_array((v, (i, j)), shape=(len(rows), len(columns)))
     return matrix, outcome, days, np.array([fold[r] for r in rows], dtype=np.int64)
 
 

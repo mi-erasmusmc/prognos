@@ -233,7 +233,7 @@ def test_guide_classic_studies_specs_run(tmp_path: Path) -> None:
 def test_guide_classic_studies_catalogue_runs(tmp_path: Path) -> None:
     pytest.importorskip("prediction_task_catalogue")
     import numpy as np
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     import prognos as pg
 
@@ -279,7 +279,7 @@ def test_guide_classic_studies_catalogue_runs(tmp_path: Path) -> None:
     ref_names = walters.input_reference.column("name").to_pylist()
     age_col = next(i for i, n in enumerate(ref_names) if "age" in str(n).lower())
     # 65-year-old male with unrecorded BMI (uses default=27.501)
-    x_row = csr_matrix(([65.0], ([0], [age_col])), shape=(1, len(ref_ids)), dtype=np.float64)
+    x_row = csr_array(([65.0], ([0], [age_col])), shape=(1, len(ref_ids)), dtype=np.float64)
     preds = pg.predict(walters, x_row, covariate_ids=ref_ids)
     risk_5y = float(preds.to_arrow().column("risk_1825")[0].as_py())
     assert 0.0005 < risk_5y < 0.2

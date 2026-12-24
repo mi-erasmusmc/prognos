@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._data import PredictionData
@@ -212,7 +212,7 @@ def test_lightgbm_missing_values_preserve_explicit_zero_vs_missing_and_dense_zer
     ref = model._input_reference
     cols = ref.column("covariate_id").to_pylist()
     meas_col = cols.index(103)
-    matrix = csr_matrix(
+    matrix = csr_array(
         (
             np.array([0.0, 10.0], dtype=np.float64),
             np.array([meas_col, meas_col], dtype=np.int32),
@@ -228,7 +228,7 @@ def test_lightgbm_missing_values_preserve_explicit_zero_vs_missing_and_dense_zer
 
     # Explicit 0.0 on missing_means_zero=True binary column matches unstored (0.0).
     bin_col = cols.index(101)
-    m_bin = csr_matrix(
+    m_bin = csr_array(
         (
             np.array([0.0], dtype=np.float64),
             np.array([bin_col], dtype=np.int32),
@@ -263,7 +263,7 @@ def test_lightgbm_missing_values_preserve_explicit_zero_vs_missing_and_dense_zer
     vals = np.where(np.arange(n) < 60, 1.0, 5.0)
     y = np.arange(n) >= 60
     train_feat = Features.from_csr(
-        csr_matrix((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
+        csr_array((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
         cnt_ref,
         row_ids=np.arange(n, dtype=np.int64),
     )
@@ -279,7 +279,7 @@ def test_lightgbm_missing_values_preserve_explicit_zero_vs_missing_and_dense_zer
             threads=1,
         )
     )
-    probe_csr = csr_matrix(
+    probe_csr = csr_array(
         (
             np.array([0.0, 1.0, 5.0], dtype=np.float64),
             np.array([0, 0, 0], dtype=np.int32),
@@ -345,12 +345,12 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
     # Zero-row and wrong-width prediction + non-finite + covariate mismatch guards.
     ref = model._input_reference
     empty_feat = Features.from_csr(
-        csr_matrix((0, ref.num_rows)), ref, row_ids=np.empty(0, dtype=np.int64)
+        csr_array((0, ref.num_rows)), ref, row_ids=np.empty(0, dtype=np.int64)
     )
     assert model.fitted_estimator.predict_risk(empty_feat).shape == (0,)
 
     wrong_feat = Features.from_csr(
-        csr_matrix((2, 1)), ref.take([0]), row_ids=np.array([0, 1], dtype=np.int64)
+        csr_array((2, 1)), ref.take([0]), row_ids=np.array([0, 1], dtype=np.int64)
     )
     with pytest.raises(DataError, match=r"expected .* covariates"):
         model.fitted_estimator.predict_risk(wrong_feat)
@@ -359,13 +359,13 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
         0, "covariate_id", pa.array(list(range(900, 900 + ref.num_rows)), type=pa.int64())
     )
     wrong_id_feat = Features.from_csr(
-        csr_matrix((2, ref.num_rows)), wrong_id_ref, row_ids=np.array([0, 1], dtype=np.int64)
+        csr_array((2, ref.num_rows)), wrong_id_ref, row_ids=np.array([0, 1], dtype=np.int64)
     )
     with pytest.raises(DataError, match="covariate"):
         model.fitted_estimator.predict_risk(wrong_id_feat)
 
     for bad_val in (np.inf, -np.inf, np.nan):
-        bad_csr = csr_matrix(([bad_val], ([0], [0])), shape=(2, ref.num_rows))
+        bad_csr = csr_array(([bad_val], ([0], [0])), shape=(2, ref.num_rows))
         bad_feat = Features.from_csr(bad_csr, ref, row_ids=np.array([0, 1], dtype=np.int64))
         with pytest.raises(DataError, match="infinite or NaN"):
             model.fitted_estimator.predict_risk(bad_feat)
@@ -419,12 +419,12 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
     y = np.arange(n) >= 30
     one_ref = ref.take([0])
     train_feat = Features.from_csr(
-        csr_matrix((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
+        csr_array((vals, (np.arange(n), np.zeros(n, dtype=np.int32))), shape=(n, 1)),
         one_ref,
         row_ids=np.arange(n, dtype=np.int64),
     )
     val_feat = Features.from_csr(
-        csr_matrix((vals[20:40], (np.arange(20), np.zeros(20, dtype=np.int32))), shape=(20, 1)),
+        csr_array((vals[20:40], (np.arange(20), np.zeros(20, dtype=np.int32))), shape=(20, 1)),
         one_ref,
         row_ids=np.arange(20, dtype=np.int64),
     )
@@ -468,7 +468,7 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
     zero_fit = pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1).fit(
         TrainingData(
             features=Features.from_csr(
-                csr_matrix((n, 0), dtype=np.float32),
+                csr_array((n, 0), dtype=np.float32),
                 empty_ref,
                 row_ids=np.arange(n, dtype=np.int64),
             ),
@@ -476,7 +476,7 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
             days_at_risk=np.full(n, 365, dtype=np.int64),
             validation=TrainingData(
                 features=Features.from_csr(
-                    csr_matrix((0, 0), dtype=np.float32),
+                    csr_array((0, 0), dtype=np.float32),
                     empty_ref,
                     row_ids=np.arange(0, dtype=np.int64),
                 ),
@@ -560,7 +560,7 @@ def test_missing_lightgbm_dependency_gives_install_command(
 
     ref = data.covariate_data.reference.take([0])
     feats = Features.from_csr(
-        csr_matrix((np.ones(4), (np.arange(4), np.zeros(4, dtype=np.int32))), shape=(4, 1)),
+        csr_array((np.ones(4), (np.arange(4), np.zeros(4, dtype=np.int32))), shape=(4, 1)),
         ref,
     )
     training = TrainingData(
@@ -613,7 +613,7 @@ def test_lightgbm_fold_cache_and_nan_candidate_skip(monkeypatch: pytest.MonkeyPa
         ds_calls += 1
         return orig_ds(*args, **kwargs)
 
-    def counting_prep(f: Features) -> csr_matrix:
+    def counting_prep(f: Features) -> csr_array:
         nonlocal prep_calls
         prep_calls += 1
         return orig_prep(f)
@@ -661,7 +661,7 @@ def test_lightgbm_fold_cache_and_nan_candidate_skip(monkeypatch: pytest.MonkeyPa
     )
     pred_prep_calls = 0
 
-    def count_pred_prep(f: Features) -> csr_matrix:
+    def count_pred_prep(f: Features) -> csr_array:
         nonlocal pred_prep_calls
         pred_prep_calls += 1
         return orig_prep(f)

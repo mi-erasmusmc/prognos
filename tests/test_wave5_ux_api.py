@@ -36,7 +36,7 @@ def _synthetic_problem() -> pg.Problem:
 
 def _synthetic_csr_data(n: int = 120, n_features: int = 4, seed: int = 42) -> pg.PredictionData:
     rng = np.random.default_rng(seed)
-    X = sparse.csr_matrix(rng.normal(size=(n, n_features)).astype(np.float64))
+    X = sparse.csr_array(rng.normal(size=(n, n_features)).astype(np.float64))
     logits = 1.2 * X[:, 0].toarray().ravel() - 0.8 * X[:, 1].toarray().ravel() - 0.5
     probs = 1.0 / (1.0 + np.exp(-logits))
     outcome = rng.random(n) < probs
@@ -252,7 +252,7 @@ def test_xgboost_fit_error_names_xgboost_not_gradient_boosting() -> None:
     from prognos._backends.boosting import fit_boosting
     from prognos.extend import Features, TrainingData
 
-    X = sparse.csr_matrix(np.ones((4, 2), dtype=np.float64))
+    X = sparse.csr_array(np.ones((4, 2), dtype=np.float64))
     ref = pa.table({"covariate_id": pa.array([1, 2], type=pa.int64())})
     td = TrainingData(
         features=Features.from_csr(X, ref),
@@ -313,7 +313,7 @@ def test_predict_warns_when_csr_covariate_ids_have_zero_overlap() -> None:
     data = _synthetic_csr_data()
     est = pg.LightGBM(n_trees=10, num_leaves=7, learning_rate=0.1, early_stopping_rounds=5)
     dev = pg.develop(data.problem, data, estimator=est, bootstrap_samples=0, seed=0)
-    X_new = sparse.csr_matrix(np.ones((5, 2), dtype=np.float64))
+    X_new = sparse.csr_array(np.ones((5, 2), dtype=np.float64))
 
     # Direct CSR matrix with completely disjoint covariate_ids
     with pytest.warns(UserWarning, match=r"input_reference"):

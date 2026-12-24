@@ -638,22 +638,22 @@ def _align_features_to_reference(raw: Features, target_reference: pa.Table) -> F
     )
     if np.array_equal(raw_ids, target_ids):
         return raw
-    from scipy.sparse import csc_matrix, csr_matrix
+    from scipy.sparse import csc_array, csr_array
 
     raw_csc = raw.to_csr().tocsc()
     n_rows = raw.n_rows
     raw_map = {int(c): j for j, c in enumerate(raw_ids.tolist())}
     cols = []
-    empty_col = csc_matrix((n_rows, 1), dtype=raw_csc.dtype)
+    empty_col = csc_array((n_rows, 1), dtype=raw_csc.dtype)
     for cid in target_ids.tolist():
         src = raw_map.get(int(cid))
-        cols.append(raw_csc[:, src] if src is not None else empty_col)
+        cols.append(raw_csc[:, [src]] if src is not None else empty_col)
     if cols:
         from scipy.sparse import hstack
 
-        aligned_csr = csr_matrix(hstack(cols, format="csr"))
+        aligned_csr = csr_array(hstack(cols, format="csr"))
     else:
-        aligned_csr = csr_matrix((n_rows, 0), dtype=np.float64)
+        aligned_csr = csr_array((n_rows, 0), dtype=np.float64)
     return Features.from_csr(aligned_csr, target_reference, row_ids=raw.row_ids)
 
 

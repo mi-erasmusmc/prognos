@@ -128,7 +128,7 @@ class _RecordingEstimator(Estimator):
 
 
 def test_preprocessing_estimator_and_set_aside_rows_get_their_own_seeds() -> None:
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     n = 40
     reference = pa.table(
@@ -142,7 +142,7 @@ def test_preprocessing_estimator_and_set_aside_rows_get_their_own_seeds() -> Non
         }
     )
     features = Features.from_csr(
-        csr_matrix(np.ones((n, 1))), reference, row_ids=np.arange(n, dtype=np.int64)
+        csr_array(np.ones((n, 1))), reference, row_ids=np.arange(n, dtype=np.int64)
     )
     outcome = np.arange(n) % 4 == 0
     persons = np.repeat(np.arange(n // 2, dtype=np.int64), 2)
@@ -191,12 +191,12 @@ class _Fragile(Estimator):
 
 
 def test_a_candidate_that_cannot_be_fitted_is_scored_as_the_worst() -> None:
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     n = 20
     reference = pa.table({"covariate_id": pa.array([1], pa.int64())})
     features = Features.from_csr(
-        csr_matrix(np.ones((n, 1))), reference, row_ids=np.arange(n, dtype=np.int64)
+        csr_array(np.ones((n, 1))), reference, row_ids=np.arange(n, dtype=np.int64)
     )
     outcome = np.arange(n) % 4 == 0
     arguments = (
@@ -221,7 +221,7 @@ def test_a_candidate_that_cannot_be_fitted_is_scored_as_the_worst() -> None:
 def test_prior_scale_start_and_uni_modal_step() -> None:
     import math
 
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     from prognos._backends.cyclops import prior_scale_start
     from prognos._fitting import _quadratic_log_fit, _uni_modal_step
@@ -229,14 +229,14 @@ def test_prior_scale_start_and_uni_modal_step() -> None:
     rng = np.random.default_rng(7)
     base = (rng.random((80, 5)) < 0.2).astype(np.float64)
     padded = np.hstack([base, np.zeros((80, 15), dtype=np.float64)])
-    m_base = csr_matrix(base)
-    m_pad = csr_matrix(padded)
+    m_base = csr_array(base)
+    m_pad = csr_array(padded)
 
     s_lasso = prior_scale_start(m_base, "lasso")
     s_ridge = prior_scale_start(m_base, "ridge")
     assert s_lasso == pytest.approx(3.0 * s_ridge)
     assert prior_scale_start(m_pad, "lasso") == pytest.approx(s_lasso)
-    assert prior_scale_start(csr_matrix((0, 4)), "ridge") == 1.0
+    assert prior_scale_start(csr_array((0, 4)), "ridge") == 1.0
 
     # Unimodal step: k=1 steps down unless already at floor, then steps up by sqrt(10).
     more1, nxt1, _ = _uni_modal_step(

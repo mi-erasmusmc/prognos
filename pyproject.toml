@@ -9,14 +9,13 @@ description = "Patient-level prediction on the OMOP Common Data Model"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 authors = [{ name = "The prognos authors" }]
 keywords = ["OHDSI", "OMOP", "prediction", "observational health data"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -27,8 +26,8 @@ classifiers = [
 # No upper bounds: compatibility is handled in code and by scheduled CI on the oldest and
 # newest supported versions.
 dependencies = [
-    "numpy>=1.26",
-    "scipy>=1.11",
+    "numpy>=2.0",
+    "scipy>=1.15",
     "pyarrow>=15",
     # DuckDB 1.1.0 crashes with an internal assertion on multi-reference CTE UNION queries (fixed in 1.1.1).
     "duckdb>=1.1.1",
@@ -45,14 +44,14 @@ Changelog = "https://github.com/mi-erasmusmc/prognos/blob/main/CHANGELOG.md"
 cohorts = ["ohdsi-circepy>=0.3.0"]
 # No lower bound: upstream's version metadata is 3.7.1.dev0 while the module reports 4.0.0.
 cyclops = ["ohdsi-cyclops"]
-xgboost = ["xgboost>=2.0"]
+xgboost = ["xgboost>=3.5"]
 lightgbm = ["lightgbm>=4.0"]
 torch = ["torch>=2.2", "safetensors>=0.4"]
 postgresql = ["adbc-driver-postgresql>=1.0", "adbc-driver-manager>=1.0"]
 adbc = ["adbc-driver-manager>=1.0"]
 databricks = ["databricks-sql-connector>=4.0"]
 plots = ["matplotlib>=3.8"]
-sklearn = ["scikit-learn>=1.4", "skops>=0.10"]
+sklearn = ["scikit-learn>=1.6", "skops>=0.10"]
 
 [project.scripts]
 prognos = "prognos._cli:main"
@@ -65,13 +64,13 @@ dev = [
     "pytest>=8",
     "pytest-xdist>=3.8",
     "hypothesis>=6.100",
-    "scipy-stubs>=1.14",
+    "scipy-stubs>=1.15",
     "pyarrow-stubs>=15",
     "import-linter>=2.1",
     "pre-commit>=3.7",
-    "scikit-learn>=1.4",
+    "scikit-learn>=1.6",
     "skops>=0.10",
-    "xgboost>=2.0",
+    "xgboost>=3.5",
     "lightgbm>=4.0",
 ]
 docs = [
@@ -91,7 +90,7 @@ module-name = "prognos._native"
 exclude = ["src/prognos/_native*.so", "src/prognos/_native*.pyd"]
 
 [tool.ty.environment]
-python-version = "3.11"
+python-version = "3.12"
 
 [tool.ty.src]
 include = ["src/prognos"]
@@ -120,7 +119,7 @@ import-not-found = "ignore"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 src = ["src"]
 # rust/ is the native crate.
 extend-exclude = ["rust"]

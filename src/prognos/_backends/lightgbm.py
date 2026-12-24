@@ -33,7 +33,7 @@ from prognos.extend import Features, FittedEstimator, TrainingData
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     from prognos.models import LightGBM
 
@@ -44,6 +44,8 @@ _FORMAT = "prognos.lightgbm/{}.{}".format(*_FORMAT_VERSION)
 _SPARSE_CELL_THRESHOLD = 5_000_000_000
 _C_API_DTYPE_FLOAT64 = 1
 _C_API_DTYPE_INT64 = 3
+_C_API_PREDICT_NORMAL = 0
+_C_API_PREDICT_RAW_SCORE = 1
 _SAMPLE_MAX_CELLS = 150_000_000
 _LIGHTGBM_CACHE = threading.local()
 
@@ -78,8 +80,8 @@ def lightgbm_fold_cache(
         _LIGHTGBM_CACHE.max_entries = previous_max
 
 
-def _prepare_csr_lightgbm(features: Features) -> csr_matrix:
-    """Return a sparse CSR matrix for LightGBM ``zero_as_missing=False``.
+def _prepare_csr_lightgbm(features: Features) -> csr_array:
+    """Return a sparse CSR array for LightGBM ``zero_as_missing=False``.
 
     - ``missing_means_zero=True`` columns keep implicit 0.0 sparse and strip explicit 0.0.
     - ``missing_means_zero=False`` columns materialize explicit ``NaN`` where absent.
@@ -96,9 +98,9 @@ def _prepare_csr_lightgbm(features: Features) -> csr_matrix:
     )
 
 
-def _prepare_csr_cached(features: Features) -> csr_matrix:
+def _prepare_csr_cached(features: Features) -> csr_array:
     """Return ``_prepare_csr_lightgbm(features)``, cached per thread in a CV fold."""
-    prepared_cache: dict[tuple[int, int, int], tuple[csr_matrix, Features]] | None = getattr(
+    prepared_cache: dict[tuple[int, int, int], tuple[csr_array, Features]] | None = getattr(
         _LIGHTGBM_CACHE, "prepared", None
     )
     if prepared_cache is None:
@@ -125,13 +127,133 @@ def _lgb_params_bytes(params: Mapping[str, Any]) -> bytes:
     return " ".join(parts).encode("utf-8")
 
 
+def _lgb_check_call(lib: Any, lgb_error: type[BaseException], ret: int) -> None:
+    """Raise ``lgb_error`` with LightGBM's last error message when a C API call fails."""
+    if ret != 0:
+        raw_msg = lib.LGBM_GetLastError()
+        text = (
+            raw_msg.decode("utf-8", errors="replace")
+            if isinstance(raw_msg, bytes)
+            else str(raw_msg)
+        )
+        raise lgb_error(text)
+
+
+def _lgb_dataset_from_csr(
+    lgb: Any,
+    csr: csr_array,
+    *,
+    label: NDArray[np.float32] | None,
+    weight: NDArray[np.float32] | None = None,
+    init_score: NDArray[np.float64] | None = None,
+    reference: Any | None = None,
+    dataset_params: Mapping[str, Any],
+) -> Any:
+    """Construct a LightGBM ``Dataset`` directly from CSR buffers without ``csr_matrix``."""
+    lib = lgb.basic._LIB
+    lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
+    ds = lgb.Dataset(
+        data=None,
+        label=label,
+        weight=weight,
+        init_score=init_score,
+        reference=reference,
+        params=dict(dataset_params),
+        free_raw_data=True,
+    )
+    indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
+    indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
+    data_arr = np.ascontiguousarray(csr.data, dtype=np.float64)
+    params_bytes = _lgb_params_bytes(dataset_params)
+    handle = ctypes.c_void_p()
+    _lgb_check_call(
+        lib,
+        lgb_error,
+        int(
+            lib.LGBM_DatasetCreateFromCSR(
+                indptr_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(_C_API_DTYPE_INT64),
+                indices_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                data_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(_C_API_DTYPE_FLOAT64),
+                ctypes.c_int64(indptr_arr.size),
+                ctypes.c_int64(data_arr.size),
+                ctypes.c_int64(csr.shape[1]),
+                ctypes.c_char_p(params_bytes),
+                None if reference is None else reference._handle,
+                ctypes.byref(handle),
+            )
+        ),
+    )
+    # Attach handle immediately so Dataset.__del__ always frees C resources on error.
+    ds._handle = handle
+    if label is not None:
+        ds.set_label(label)
+    if weight is not None:
+        ds.set_weight(weight)
+    if init_score is not None:
+        ds.set_init_score(init_score)
+    ds.set_feature_name("auto")
+    return ds
+
+
+def _lgb_predict_csr(
+    booster: Any,
+    csr: csr_array,
+    *,
+    num_iteration: int,
+    raw_score: bool = False,
+) -> NDArray[np.float64]:
+    """Run ``LGBM_BoosterPredictForCSR`` directly on CSR array buffers without ``csr_matrix``."""
+    n_rows = int(csr.shape[0])
+    if n_rows == 0:
+        return np.empty(0, dtype=np.float64)
+    lgb = _lightgbm()
+    lib = lgb.basic._LIB
+    lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
+    indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
+    indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
+    data_arr = np.ascontiguousarray(csr.data, dtype=np.float64)
+    predict_type = _C_API_PREDICT_RAW_SCORE if raw_score else _C_API_PREDICT_NORMAL
+    out_num_preds = ctypes.c_int64(0)
+    preds = np.empty(n_rows, dtype=np.float64)
+    _lgb_check_call(
+        lib,
+        lgb_error,
+        int(
+            lib.LGBM_BoosterPredictForCSR(
+                booster._handle,
+                indptr_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(_C_API_DTYPE_INT64),
+                indices_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                data_arr.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(_C_API_DTYPE_FLOAT64),
+                ctypes.c_int64(indptr_arr.size),
+                ctypes.c_int64(data_arr.size),
+                ctypes.c_int64(csr.shape[1]),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.c_char_p(b""),
+                ctypes.byref(out_num_preds),
+                preds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        ),
+    )
+    if int(out_num_preds.value) != n_rows:
+        raise ValueError(
+            f"LightGBM returned {int(out_num_preds.value)} predictions for {n_rows} rows."
+        )
+    return preds
+
+
 def _build_streamed_lgb_dataset(
     lgb: Any,
     *,
     n_rows: int,
     n_cols: int,
-    chunk_fn: Callable[[int, int], csr_matrix],
-    sample_fn: Callable[[NDArray[np.int64]], csr_matrix],
+    chunk_fn: Callable[[int, int], csr_array],
+    sample_fn: Callable[[NDArray[np.int64]], csr_array],
     label: NDArray[np.float32],
     weight: NDArray[np.float32] | None = None,
     init_score: NDArray[np.float64] | None = None,
@@ -153,14 +275,7 @@ def _build_streamed_lgb_dataset(
     lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
 
     def _check(ret: int) -> None:
-        if ret != 0:
-            raw_msg = lib.LGBM_GetLastError()
-            text = (
-                raw_msg.decode("utf-8", errors="replace")
-                if isinstance(raw_msg, bytes)
-                else str(raw_msg)
-            )
-            raise lgb_error(text)
+        _lgb_check_call(lib, lgb_error, ret)
 
     ds = lgb.Dataset(
         data=None,
@@ -329,24 +444,24 @@ def _build_lightgbm_datasets(
     train_dense = int(train_features.n_rows) * int(lab_cols.size)
     val_dense = int(val_features.n_rows) * int(lab_cols.size) if val_features is not None else 0
     if train_dense <= _MAX_DENSE_ZERO_ELEMENTS and val_dense <= _MAX_DENSE_ZERO_ELEMENTS:
-        dtrain = lgb.Dataset(
+        dtrain = _lgb_dataset_from_csr(
+            lgb,
             _prepare_csr_lightgbm(train_features),
             label=train_label,
             weight=train_weight,
             init_score=train_init_score,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
+            dataset_params=dataset_params,
+        )
         dval = (
-            lgb.Dataset(
+            _lgb_dataset_from_csr(
+                lgb,
                 _prepare_csr_lightgbm(val_features),
                 label=val_label,
                 weight=val_weight,
                 init_score=val_init_score,
                 reference=dtrain,
-                params=dict(dataset_params),
-                free_raw_data=True,
-            ).construct()
+                dataset_params=dataset_params,
+            )
             if val_features is not None
             else None
         )
@@ -359,7 +474,7 @@ def _build_lightgbm_datasets(
     chunk_rows = max(1, min(32_768, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
     train_mat = train_features.to_csr()
 
-    def _prep_slice(mat: csr_matrix, sel: slice | NDArray[np.int64]) -> csr_matrix:
+    def _prep_slice(mat: csr_array, sel: slice | NDArray[np.int64]) -> csr_array:
         return _prepare_csr_slice(
             mat[sel],
             fill_mask=unknown,
@@ -428,9 +543,11 @@ def _lightgbm_predict_rows(
         and int(features.n_rows) * int(fill_cols.size) <= _MAX_DENSE_ZERO_ELEMENTS
     ):
         prepared = _prepare_csr_cached(features)
-        return np.asarray(
-            booster.predict(prepared, num_iteration=n_trees, raw_score=raw_score),
-            dtype=np.float64,
+        return _lgb_predict_csr(
+            booster,
+            prepared,
+            num_iteration=n_trees,
+            raw_score=raw_score,
         )
     chunk_rows = max(1, min(65_536, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(fill_cols.size))))
     mat = features.to_csr()
@@ -447,7 +564,12 @@ def _lightgbm_predict_rows(
         )
         if feature_perm is not None:
             chunk = chunk[:, feature_perm]
-        out[start:end] = booster.predict(chunk, num_iteration=n_trees, raw_score=raw_score)
+        out[start:end] = _lgb_predict_csr(
+            booster,
+            chunk,
+            num_iteration=n_trees,
+            raw_score=raw_score,
+        )
     return out
 
 

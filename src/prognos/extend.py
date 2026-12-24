@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     import numpy as np
     import pyarrow as pa
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix, sparray, spmatrix
+    from scipy.sparse import csr_array, sparray
 
     from prognos._engine.events import EventArrays
 
@@ -112,14 +112,14 @@ class Features:
 
         return self._events is not None and bool(np.any(self._events.event_columns))
 
-    def to_csr(self) -> csr_matrix:
-        """Return the covariates as a SciPy CSR matrix, one row per cohort entry.
+    def to_csr(self) -> csr_array:
+        """Return the covariates as a SciPy CSR array, one row per cohort entry.
 
-        The matrix shares read-only arrays with the features; copy it to change it.
+        The array shares read-only buffers with the features; copy it to change it.
         """
-        from scipy.sparse import csr_matrix
+        from scipy.sparse import csr_array
 
-        matrix = csr_matrix((self._data, self._indices, self._indptr), shape=self.shape, copy=False)
+        matrix = csr_array((self._data, self._indices, self._indptr), shape=self.shape, copy=False)
         matrix.has_sorted_indices = True
         matrix.has_canonical_format = True
         return matrix
@@ -183,7 +183,7 @@ class Features:
 
     def with_matrix(
         self,
-        matrix: spmatrix | sparray,
+        matrix: sparray,
         *,
         reference: pa.Table | None = None,
     ) -> Features:
@@ -195,7 +195,7 @@ class Features:
         automatically.
 
         Args:
-            matrix: A 2D SciPy sparse matrix with the same number of rows as ``self``.
+            matrix: A 2D SciPy sparse array with the same number of rows as ``self``.
             reference: Optional replacement covariate reference when columns were added,
                 removed, or reordered. Defaults to ``self.reference``. If ``reference``
                 changes the number of columns, dated events are dropped unless kept
@@ -221,13 +221,13 @@ class Features:
     @classmethod
     def from_csr(
         cls,
-        matrix: spmatrix | sparray,
+        matrix: sparray,
         reference: pa.Table,
         *,
         row_ids: Sequence[int] | NDArray[np.integer[Any]] | None = None,
         events: EventArrays | None = None,
     ) -> Features:
-        """Build features from a CSR matrix, for example in a preprocessing step.
+        """Build features from a CSR array, for example in a preprocessing step.
 
         Args:
             matrix: One row per cohort entry and one column per row of ``reference``.
@@ -251,16 +251,16 @@ class Features:
             row ids explicitly.
         """
         import numpy as np
-        from scipy.sparse import csr_matrix, issparse
+        from scipy.sparse import csr_array, issparse
 
         from prognos._errors import DataError, message
 
         if not issparse(matrix):
             raise DataError(
                 message(
-                    "Features need a SciPy sparse matrix.",
+                    "Features need a SciPy sparse array.",
                     "Covariates are kept sparse so that zeros cost nothing.",
-                    "Pass a scipy.sparse.csr_matrix.",
+                    "Pass a scipy.sparse.csr_array.",
                     type(matrix).__name__,
                 )
             )
@@ -269,9 +269,9 @@ class Features:
         if not isinstance(shape, tuple) or len(shape) != 2:
             raise DataError(
                 message(
-                    "Features need a two-dimensional SciPy sparse matrix.",
+                    "Features need a two-dimensional SciPy sparse array.",
                     "Rows are cohort entries and columns are covariates.",
-                    "Pass a 2D sparse matrix of shape (n_rows, n_covariates).",
+                    "Pass a 2D sparse array of shape (n_rows, n_covariates).",
                     shape,
                 )
             )
@@ -304,11 +304,20 @@ class Features:
                     ((n_rows, n_cols), (events.n_rows, events.n_cols)),
                 )
             )
-        shared = isinstance(matrix, csr_matrix) and not any(
-            a.flags.writeable for a in (matrix.data, matrix.indices, matrix.indptr)
+        raw_mat: Any = matrix
+        shared = getattr(raw_mat, "format", None) == "csr" and not any(
+            a.flags.writeable for a in (raw_mat.data, raw_mat.indices, raw_mat.indptr)
         )
         csr: Any = (
-            matrix if shared else csr_matrix(cast("Any", matrix), dtype=np.float64, copy=True)
+            raw_mat
+            if shared
+            else csr_array(
+                (raw_mat.data.copy(), raw_mat.indices.copy(), raw_mat.indptr.copy()),
+                shape=(n_rows, n_cols),
+                dtype=np.float64,
+            )
+            if getattr(raw_mat, "format", None) == "csr"
+            else csr_array(raw_mat, dtype=np.float64, copy=True)
         )
         if csr.dtype != np.float64:
             csr = csr.astype(np.float64)
@@ -327,7 +336,7 @@ class Features:
     @classmethod
     def _from_canonical_csr(
         cls,
-        matrix: csr_matrix,
+        matrix: csr_array,
         reference: pa.Table,
         *,
         row_ids: NDArray[np.int64],
@@ -335,10 +344,10 @@ class Features:
     ) -> Features:
         """Internal wrapper keeping pre-canonical ``float32`` or ``float64`` CSR buffers."""
         import numpy as np
-        from scipy.sparse import csr_matrix
+        from scipy.sparse import csr_array
 
         if (
-            isinstance(matrix, csr_matrix)
+            isinstance(matrix, csr_array)
             and matrix.has_canonical_format
             and matrix.data.dtype in (np.float32, np.float64)
             and matrix.shape == (int(row_ids.size), int(reference.num_rows))
@@ -352,6 +361,27 @@ class Features:
                 events=events,
             )
         return cls.from_csr(matrix, reference, row_ids=row_ids, events=events)
+
+    @classmethod
+    def _empty(
+        cls,
+        reference: pa.Table,
+        *,
+        row_ids: NDArray[np.int64] | None = None,
+    ) -> Features:
+        """Build an all-zero Features container directly from canonical empty CSR buffers."""
+        import numpy as np
+
+        ids = (
+            np.empty(0, dtype=np.int64) if row_ids is None else np.asarray(row_ids, dtype=np.int64)
+        )
+        return cls._create(
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int32),
+            np.zeros(ids.size + 1, dtype=np.int32),
+            reference,
+            ids,
+        )
 
     @classmethod
     def _create(
