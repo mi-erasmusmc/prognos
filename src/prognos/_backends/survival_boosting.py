@@ -827,6 +827,16 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
     val = training.validation if has_val else None
     max_day = int(np.max(days))
     if val is not None and val.days_at_risk.size > 0:
+        val_min_day = int(np.min(val.days_at_risk))
+        if val_min_day < 1:
+            raise DataError(
+                message(
+                    "SurvivalXGBoost requires positive days_at_risk for every validation row.",
+                    "Every entry must have at least 1 day at risk.",
+                    "Ensure validation days_at_risk >= 1.",
+                    val_min_day,
+                )
+            )
         max_day = max(max_day, int(np.max(val.days_at_risk)))
     n_features = covariate_ids.size
     nthread = int(training.threads)
@@ -874,12 +884,17 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         ):
             dtrain, dval = cox_cached[0], cox_cached[1]
         else:
+            cox_cached = None
             cox_train_label = np.where(outcome, days, -days).astype(np.float32)
             cox_val_label = (
                 np.where(val.outcome, val.days_at_risk, -val.days_at_risk).astype(np.float32)
                 if val is not None
                 else None
             )
+            if cache is not None:
+                cache.pop(cox_key, None)
+                while len(cache) >= max_entries:
+                    cache.pop(next(iter(cache)))
             dtrain, dval = _build_xgboost_matrices(
                 xgb,
                 training.features,
@@ -889,8 +904,6 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 nthread=nthread,
             )
             if cache is not None:
-                while len(cache) >= max_entries:
-                    cache.pop(next(iter(cache)))
                 cache[cox_key] = (
                     dtrain,
                     dval,
@@ -952,7 +965,6 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
 
     # Discrete-time SurvPE ("discrete") or Piecewise-Exponential Poisson ("poisson")
     pp_method: Literal["discrete", "poisson"] = spec.method
-    xgb = _xgboost()
     pp_key = (
         "surv_xgb_pp",
         id(training.features),
@@ -974,8 +986,10 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         and pp_cached[8] is val_days
         and pp_cached[9] is val_out
     ):
-        edges, train_plan, dtrain, dval = pp_cached[0], pp_cached[1], pp_cached[2], pp_cached[3]
+        edges, base_offset, dtrain, dval = pp_cached[0], pp_cached[1], pp_cached[2], pp_cached[3]
+        xgb = _xgboost()
     else:
+        pp_cached = None
         edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
         train_plan = _build_person_period_plan(
             days,
@@ -985,6 +999,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             max_person_periods=spec.max_person_periods,
             seed=seed32,
         )
+        base_offset = float(train_plan.base_offset)
         if (
             n_features == 0
             or train_plan.patient_idx.size == 0
@@ -997,11 +1012,16 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 n_trees=1,
                 max_day=max_day,
                 edges=edges,
-                base_offset=train_plan.base_offset,
+                base_offset=base_offset,
                 best_rounds=1 if has_val else None,
                 constant_hazards=train_plan.empirical_hazards,
             )
 
+        xgb = _xgboost()
+        if cache is not None:
+            cache.pop(pp_key, None)
+            while len(cache) >= max_entries:
+                cache.pop(next(iter(cache)))
         dtrain = _build_pp_xgboost_matrix(
             xgb, training.features, train_plan, edges, nthread=nthread
         )
@@ -1014,18 +1034,18 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 method=pp_method,
                 max_person_periods=spec.max_person_periods,
                 seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
-                base_offset_override=train_plan.base_offset,
+                base_offset_override=base_offset,
             )
             if val_plan.patient_idx.size > 0:
                 dval = _build_pp_xgboost_matrix(
                     xgb, val.features, val_plan, edges, nthread=nthread, ref=dtrain
                 )
+            del val_plan
+        del train_plan
         if cache is not None:
-            while len(cache) >= max_entries:
-                cache.pop(next(iter(cache)))
             cache[pp_key] = (
                 edges,
-                train_plan,
+                base_offset,
                 dtrain,
                 dval,
                 training.features,
@@ -1075,7 +1095,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             n_trees=best_rounds,
             max_day=max_day,
             edges=edges,
-            base_offset=train_plan.base_offset,
+            base_offset=base_offset,
             best_rounds=best_rounds,
         )
 
@@ -1087,7 +1107,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         n_trees=num_rounds,
         max_day=max_day,
         edges=edges,
-        base_offset=train_plan.base_offset,
+        base_offset=base_offset,
         best_rounds=None,
     )
 
@@ -1725,12 +1745,22 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
     val = training.validation if has_val else None
     max_day = int(np.max(days))
     if val is not None and val.days_at_risk.size > 0:
+        val_min_day = int(np.min(val.days_at_risk))
+        if val_min_day < 1:
+            raise DataError(
+                message(
+                    "SurvivalLightGBM requires positive days_at_risk for every validation row.",
+                    "Every entry must have at least 1 day at risk.",
+                    "Ensure validation days_at_risk >= 1.",
+                    val_min_day,
+                )
+            )
         max_day = max(max_day, int(np.max(val.days_at_risk)))
     n_features = covariate_ids.size
     nthread = int(training.threads)
+    _warn_if_omp_throttled(nthread, check_omp_num_threads=False, backend="LightGBM")
     seed32 = int(training.seed % (2**31 - 1))
 
-    lgb = _lightgbm()
     val_feats = val.features if val is not None else None
     val_days = val.days_at_risk if val is not None else None
     val_out = val.outcome if val is not None else None
@@ -1759,14 +1789,16 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
     ):
         (
             edges,
-            train_plan,
+            base_offset,
             dataset_params,
             dtrain,
             dval,
             feature_perm,
             n_sparse_cols,
         ) = lgb_cached[:7]
+        lgb = _lightgbm()
     else:
+        lgb_cached = None
         edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
         train_plan = _build_person_period_plan(
             days,
@@ -1776,6 +1808,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             max_person_periods=spec.max_person_periods,
             seed=seed32,
         )
+        base_offset = float(train_plan.base_offset)
         if (
             n_features == 0
             or train_plan.patient_idx.size == 0
@@ -1788,11 +1821,12 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
                 n_trees=1,
                 max_day=max_day,
                 edges=edges,
-                base_offset=train_plan.base_offset,
+                base_offset=base_offset,
                 best_rounds=1 if has_val else None,
                 constant_hazards=train_plan.empirical_hazards,
             )
 
+        lgb = _lightgbm()
         val_plan = (
             _build_person_period_plan(
                 np.asarray(val.days_at_risk, dtype=np.int64),
@@ -1801,7 +1835,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
                 method=spec.method,
                 max_person_periods=spec.max_person_periods,
                 seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
-                base_offset_override=train_plan.base_offset,
+                base_offset_override=base_offset,
             )
             if val is not None
             else None
@@ -1817,6 +1851,10 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             "num_threads": nthread,
             "verbose": -1,
         }
+        if lgb_cache is not None:
+            lgb_cache.pop(lgb_key, None)
+            while len(lgb_cache) >= lgb_max_entries:
+                lgb_cache.pop(next(iter(lgb_cache)))
         dtrain, dval, feature_perm = _build_pp_lightgbm_dataset_pair(
             lgb,
             training.features,
@@ -1826,17 +1864,16 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             edges,
             dataset_params=dataset_params,
         )
+        del train_plan, val_plan
         n_sparse_cols = (
             int(np.count_nonzero(~_absence_is_unknown(training.features)))
             if feature_perm is not None
             else None
         )
         if lgb_cache is not None:
-            while len(lgb_cache) >= lgb_max_entries:
-                lgb_cache.pop(next(iter(lgb_cache)))
             lgb_cache[lgb_key] = (
                 edges,
-                train_plan,
+                base_offset,
                 dataset_params,
                 dtrain,
                 dval,
@@ -1893,7 +1930,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             n_trees=best_rounds,
             max_day=max_day,
             edges=edges,
-            base_offset=train_plan.base_offset,
+            base_offset=base_offset,
             best_rounds=best_rounds,
             feature_perm=feature_perm,
             n_sparse_cols=n_sparse_cols,
@@ -1907,7 +1944,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
         n_trees=num_rounds,
         max_day=max_day,
         edges=edges,
-        base_offset=train_plan.base_offset,
+        base_offset=base_offset,
         best_rounds=None,
         feature_perm=feature_perm,
         n_sparse_cols=n_sparse_cols,

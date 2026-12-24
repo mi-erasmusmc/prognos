@@ -957,7 +957,7 @@ class Model:
             keep = np.flatnonzero(np.isin(ids, needed_arr))
             kept_set = {int(cid) for cid in ids[keep].tolist()}
             if (
-                all(int(cid) in kept_set or int(cid) in produced_ids for cid in active_ids.tolist())
+                all(int(cid) in kept_set or int(cid) in produced_ids for cid in needed_ids)
                 and keep.size < ids.size
             ):
                 kept_ref = self._input_reference.take(keep)
@@ -1573,10 +1573,49 @@ def _prepared_fit_options(
 
 def _check_prepared_preprocessing(estimator: Estimator, prepared: PreparedSplit) -> None:
     """Guard against unsafe or unexpected preprocessing mismatches on a `PreparedSplit`."""
-    from prognos.preprocessing import Impute, Normalize
+    from prognos.models import CoxRegression, LogisticRegression
+    from prognos.preprocessing import Impute, Normalize, ScreenedInteractions
 
     est_default = tuple(estimator.default_preprocessing())
     prep_steps = tuple(prepared.preprocessing)
+    if (
+        isinstance(estimator, LogisticRegression | CoxRegression)
+        and estimator.interactions
+        and not any(isinstance(s, ScreenedInteractions) for s in prep_steps)
+    ):
+        est_cls = type(estimator).__name__
+        raise SpecError(
+            message(
+                f"{est_cls}(interactions=True) cannot be combined with a PreparedSplit "
+                "whose preprocessing omits ScreenedInteractions.",
+                "Fitting on a PreparedSplit uses its materialized preprocessing, which would "
+                "silently ignore interactions=True.",
+                f"Prepare the split with for_estimator={est_cls}(interactions=True), include "
+                "ScreenedInteractions() in preprocessing, or set interactions=False.",
+                prep_steps,
+            )
+        )
+    est_outcome_type = type(estimator).outcome_type
+    if (
+        any(isinstance(s, ScreenedInteractions) and s.outcome_type == "auto" for s in prep_steps)
+        and prepared.outcome_type != est_outcome_type
+    ):
+        est_cls = type(estimator).__name__
+        raise SpecError(
+            message(
+                f"ScreenedInteractions(outcome_type='auto') in this PreparedSplit was fitted "
+                f"for outcome_type={prepared.outcome_type!r} and cannot be used for {est_cls} "
+                f"(outcome_type={est_outcome_type!r}).",
+                "With outcome_type='auto', ScreenedInteractions runs Stage-1 screening for the "
+                "outcome type passed to pg.prepare() (logistic for 'binary', Cox for 'survival').",
+                f"Prepare the split with pg.prepare(..., for_estimator={est_cls}()) or "
+                f"pg.prepare(..., preprocessing=..., outcome_type={est_outcome_type!r}).",
+                {
+                    "prepared_outcome_type": prepared.outcome_type,
+                    "estimator_outcome_type": est_outcome_type,
+                },
+            )
+        )
     if prep_steps == est_default:
         return
     ref = prepared.data.covariate_data.reference
@@ -2172,6 +2211,7 @@ def fit(
                     validation=None,
                     seed=derive_seed(seed, "fit.final.estimator"),
                     threads=threads,
+                    outcome_type=type(final_estimator).outcome_type,
                 )
                 final_cache = streamed_final.cache
                 del streamed_final, raw
@@ -2837,7 +2877,7 @@ def _predict_new(
         model,
         population,
         rows,
-        model._features(people.covariate_data, rows),
+        model._features_for_predict(people.covariate_data, rows),
         used_horizons,
         "new",
         attrition=people.attrition,

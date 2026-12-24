@@ -110,13 +110,124 @@ def _population(result: DevelopmentResult) -> pa.Table | None:
         return None
 
 
+def _covariate_names(model: Model) -> dict[int, str]:
+    """Return display names for every input and feature covariate id on ``model``."""
+    reference = model._input_reference
+    names: dict[int, str] = {
+        int(cid): str(cname)
+        for cid, cname in zip(
+            reference.column("covariate_id").to_pylist(),
+            reference.column("name").to_pylist(),
+            strict=True,
+        )
+        if cid is not None
+    }
+    feat_ref = model._feature_reference
+    for cid, cname in zip(
+        feat_ref.column("covariate_id").to_pylist(),
+        feat_ref.column("name").to_pylist(),
+        strict=True,
+    ):
+        if cid is not None:
+            names.setdefault(int(cid), str(cname))
+    return names
+
+
+def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
+    """Format a sequence of per-covariate preprocessing operations as plain text."""
+    parts = []
+    for step in steps:
+        if step[0] == "scale":
+            parts.append(f"divide by {_plain_number(step[1])}")
+        elif step[0] == "log1p":
+            parts.append("sign(x) * log(1 + |x|)")
+        elif step[0] == "fill":
+            parts.append(f"when not recorded, use {_plain_number(step[1])}")
+        else:
+            median, iqr = _plain_number(step[1]), _plain_number(step[2])
+            mmz = bool(step[3]) if len(step) > 3 else False
+            if mmz:
+                parts.append(
+                    f"z = (x - {median}) / {iqr}, and the covariate is "
+                    "z / sqrt(1 + (z / 3)^2) (when not recorded, x = 0)"
+                )
+            else:
+                parts.append(
+                    f"when a value is stored (recorded or filled in): "
+                    f"z = (x - {median}) / {iqr}, and the covariate is "
+                    "z / sqrt(1 + (z / 3)^2); when no value is stored, the covariate is 0"
+                )
+    return "; then ".join(parts)
+
+
+def _format_interaction_text(
+    src_a: int,
+    recipe_a: str,
+    src_b: int,
+    recipe_b: str,
+    scale: float,
+    names: Mapping[int, str],
+) -> str:
+    """Format an interaction product with its operands' upstream preprocessing recipes."""
+    name_a = names.get(src_a, str(src_a))
+    name_b = names.get(src_b, str(src_b))
+    part_a = f"({name_a}: {recipe_a})" if recipe_a else name_a
+    part_b = f"({name_b}: {recipe_b})" if recipe_b else name_b
+    prod_text = f"product of {part_a} and {part_b}"
+    if scale != 1.0:
+        prod_text = f"{_plain_number(scale)} * ({prod_text})"
+    return prod_text
+
+
+def _operand_recipe_text(
+    cid: int,
+    names: Mapping[int, str],
+    operations: Mapping[int, Sequence[tuple[Any, ...]]],
+    indicators: Mapping[int, tuple[int, str]],
+    splines: Mapping[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]],
+    interactions: Mapping[int, tuple[int, str, int, str, float]],
+) -> str:
+    """Return the plain-text upstream preprocessing recipe of one interaction operand."""
+    steps = operations.get(cid, ())
+    if cid in indicators:
+        source_id, ind_kind = indicators[cid]
+        source = names.get(source_id, str(source_id))
+        if ind_kind == "present":
+            base = f"1 when {source} is non-zero, else 0"
+        elif ind_kind == "recorded":
+            base = f"1 when {source} has a recorded value, else 0"
+        else:
+            base = f"1 when {source} has no recorded value, else 0"
+        return f"{base}; then {_recipe_text(steps)}" if steps else base
+    if cid in splines:
+        source_id, lo, hi, center, src_steps = splines[cid]
+        source = names.get(source_id, str(source_id))
+        bin_text = (
+            f"piecewise-linear bin [{_plain_number(lo)}, {_plain_number(hi)}] "
+            f"of {source} centred at {_plain_number(center)}"
+        )
+        parts: list[str] = []
+        if src_steps:
+            parts.append(_recipe_text(src_steps))
+        parts.append(bin_text)
+        if steps:
+            parts.append(_recipe_text(steps))
+        return "; then ".join(parts)
+    if cid in interactions:
+        src_a, recipe_a, src_b, recipe_b, inter_scale = interactions[cid]
+        base = _format_interaction_text(src_a, recipe_a, src_b, recipe_b, inter_scale, names)
+        return f"{base}; then {_recipe_text(steps)}" if steps else base
+    return _recipe_text(steps)
+
+
 def _recipes(
     model: Model,
+    names: dict[int, str] | None = None,
 ) -> tuple[
     dict[int, list[tuple[Any, ...]]],
     dict[int, tuple[int, str]],
     dict[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]],
-    dict[int, tuple[int, int, float]],
+    dict[int, tuple[int, str, int, str, float]],
     list[str],
 ]:
     """What the fitted preprocessing does to each covariate, in order.
@@ -126,13 +237,16 @@ def _recipes(
         iqr, missing_means_zero)``, ``("log1p",)`` or ``("fill", value)``), the
         ``(source_id, kind)`` of each derived indicator (``"missing"``, ``"present"``, or
         ``"recorded"``), the ``(source_id, lo, hi, center, prior_ops)`` of each spline
-        bin, the ``(source_a_id, source_b_id, scale)`` of each screened interaction, and
-        the steps that are not built in (described only by their specification).
+        bin, the ``(source_a_id, recipe_a, source_b_id, recipe_b, scale)`` of each
+        screened interaction, and the steps that are not built in (described only by
+        their specification).
     """
+    if names is None:
+        names = _covariate_names(model)
     operations: dict[int, list[tuple[Any, ...]]] = {}
     indicators: dict[int, tuple[int, str]] = {}
     splines: dict[int, tuple[int, float, float, float, tuple[tuple[Any, ...], ...]]] = {}
-    interactions: dict[int, tuple[int, int, float]] = {}
+    interactions: dict[int, tuple[int, str, int, str, float]] = {}
     other: list[str] = []
     for spec, fitted in zip(model.preprocessing, model._fitted_steps, strict=True):
         state = fitted.state()
@@ -159,13 +273,19 @@ def _recipes(
             for covariate, value in zip(state["covariate_ids"], state["values"], strict=True):
                 operations.setdefault(int(covariate), []).append(("fill", float(value)))
             for row in state["indicators"]:
-                indicators[int(row["covariate_id"])] = (
+                ind_cid = int(row["covariate_id"])
+                if "name" in row:
+                    names.setdefault(ind_cid, str(row["name"]))
+                indicators[ind_cid] = (
                     int(row["source_covariate_id"]),
                     "missing",
                 )
         elif isinstance(spec, PresenceIndicators):
             for row in state["indicators"]:
-                indicators[int(row["covariate_id"])] = (
+                ind_cid = int(row["covariate_id"])
+                if "name" in row:
+                    names.setdefault(ind_cid, str(row["name"]))
+                indicators[ind_cid] = (
                     int(row["source_covariate_id"]),
                     str(row["kind"]),
                 )
@@ -176,7 +296,10 @@ def _recipes(
                 edges = entry["edges"]
                 center = float(entry["center"])
                 for idx, bin_row in enumerate(entry["bins"]):
-                    splines[int(bin_row["covariate_id"])] = (
+                    bin_cid = int(bin_row["covariate_id"])
+                    if "name" in bin_row:
+                        names.setdefault(bin_cid, str(bin_row["name"]))
+                    splines[bin_cid] = (
                         source_id,
                         float(edges[idx]),
                         float(edges[idx + 1]),
@@ -186,61 +309,27 @@ def _recipes(
         elif isinstance(spec, ScreenedInteractions):
             scale = float(state.get("scale", 1.0))
             for row in state["pairs"]:
-                interactions[int(row["covariate_id"])] = (
-                    int(row["source_a_covariate_id"]),
-                    int(row["source_b_covariate_id"]),
-                    scale,
+                inter_cid = int(row["covariate_id"])
+                if "name" in row:
+                    names.setdefault(inter_cid, str(row["name"]))
+                src_a = int(row["source_a_covariate_id"])
+                src_b = int(row["source_b_covariate_id"])
+                recipe_a = _operand_recipe_text(
+                    src_a, names, operations, indicators, splines, interactions
                 )
+                recipe_b = _operand_recipe_text(
+                    src_b, names, operations, indicators, splines, interactions
+                )
+                interactions[inter_cid] = (src_a, recipe_a, src_b, recipe_b, scale)
         elif not isinstance(spec, RemoveRareCovariates | RemoveRedundantCovariates):
             other.append(repr(spec))
     return operations, indicators, splines, interactions, other
 
 
-def _recipe_text(steps: Sequence[tuple[Any, ...]]) -> str:
-    parts = []
-    for step in steps:
-        if step[0] == "scale":
-            parts.append(f"divide by {_plain_number(step[1])}")
-        elif step[0] == "log1p":
-            parts.append("sign(x) * log(1 + |x|)")
-        elif step[0] == "fill":
-            parts.append(f"when not recorded, use {_plain_number(step[1])}")
-        else:
-            median, iqr = _plain_number(step[1]), _plain_number(step[2])
-            mmz = bool(step[3]) if len(step) > 3 else False
-            if mmz:
-                parts.append(
-                    f"z = (x - {median}) / {iqr}, and the covariate is "
-                    "z / sqrt(1 + (z / 3)^2) (when not recorded, x = 0)"
-                )
-            else:
-                parts.append(
-                    f"when a value is stored (recorded or filled in): "
-                    f"z = (x - {median}) / {iqr}, and the covariate is "
-                    "z / sqrt(1 + (z / 3)^2); when no value is stored, the covariate is 0"
-                )
-    return "; then ".join(parts)
-
-
 def _coefficient_table(model: Model, importance: pa.Table) -> str:
     """Build the linear-model coefficient and preprocessing recipe table."""
-    operations, indicators, splines, interactions, other = _recipes(model)
-    reference = model._input_reference
-    names = dict(
-        zip(
-            reference.column("covariate_id").to_pylist(),
-            reference.column("name").to_pylist(),
-            strict=True,
-        )
-    )
-    feat_ref = model._feature_reference
-    for cid, cname in zip(
-        feat_ref.column("covariate_id").to_pylist(),
-        feat_ref.column("name").to_pylist(),
-        strict=True,
-    ):
-        if cid is not None:
-            names.setdefault(int(cid), str(cname))
+    names = _covariate_names(model)
+    operations, indicators, splines, interactions, other = _recipes(model, names)
     rows: list[tuple[str, ...]] = []
     label = _analysis_labels(model)
     for r in importance.to_pylist():
@@ -273,12 +362,10 @@ def _coefficient_table(model: Model, importance: pa.Table) -> str:
             recipe = _e("; then ".join(parts))
             per_unit = '<span class="note">apply the preprocessing</span>'
         elif covariate in interactions:
-            src_a, src_b, inter_scale = interactions[covariate]
-            name_a = names.get(src_a, str(src_a))
-            name_b = names.get(src_b, str(src_b))
-            prod_text = f"product of {name_a} and {name_b}"
-            if inter_scale != 1.0:
-                prod_text = f"{_plain_number(inter_scale)} * ({prod_text})"
+            src_a, recipe_a, src_b, recipe_b, inter_scale = interactions[covariate]
+            prod_text = _format_interaction_text(
+                src_a, recipe_a, src_b, recipe_b, inter_scale, names
+            )
             parts = [prod_text]
             if steps:
                 parts.append(_recipe_text(steps))

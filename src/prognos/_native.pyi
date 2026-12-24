@@ -519,21 +519,23 @@ def remove_redundant_csr(
     indptr: NDArray[Any],
     indices: NDArray[Any],
     data: NDArray[Any],
+    unknown: NDArray[np.bool_] | None,
+    col_group: NDArray[np.int32] | None,
     n_rows: int,
     n_cols: int,
-    is_binary: NDArray[np.bool_],
-    missing_means_zero: NDArray[np.bool_],
-) -> tuple[NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]: ...
+    n_groups: int,
+) -> tuple[NDArray[np.bool_], NDArray[np.int64], NDArray[np.bool_]]: ...
 def robust_scale_csr(
     indptr: NDArray[Any],
     indices: NDArray[Any],
     data: NDArray[Any],
-    n_rows: int,
+    listed: NDArray[np.bool_],
+    median: NDArray[np.float64],
+    iqr: NDArray[np.float64],
+    fill_cols: NDArray[np.int64],
+    fill_vals: NDArray[np.float64],
     n_cols: int,
-    is_binary: NDArray[np.bool_],
-    missing_means_zero: NDArray[np.bool_],
-    skip_binary: bool,
-) -> tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]: ...
+) -> tuple[NDArray[Any] | None, NDArray[Any] | None, NDArray[np.float64]]: ...
 def impute_csr(
     indptr: NDArray[Any],
     indices: NDArray[Any],
@@ -614,6 +616,7 @@ def screen_interactions_csr(
     min_z: float,
     max_resid_pairs: int,
     var_weights: NDArray[np.float64] | None = None,
+    exclude_group: NDArray[np.int64] | None = None,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.int64],

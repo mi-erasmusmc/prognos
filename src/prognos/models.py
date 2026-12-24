@@ -226,10 +226,10 @@ class LogisticRegression(Estimator):
 
     Needs the ``prognos[cyclops]`` extra. Default preprocessing:
     ``prognos.preprocessing.linear(interactions=self.interactions)`` (rare-feature
-    removal, sparse presence indicators, log1p count transform, robust normalisation,
-    and continuous quantile splines, plus ``ScreenedInteractions()`` when
-    ``interactions=True``). Use ``prognos.preprocessing.plp()`` for classic R
-    PatientLevelPrediction preprocessing.
+    removal, sparse presence indicators, exact-duplicate column deduplication, log1p
+    count transform, robust normalisation, and continuous quantile splines, plus
+    ``ScreenedInteractions()`` when ``interactions=True``). Use
+    ``prognos.preprocessing.plp()`` for classic R PatientLevelPrediction preprocessing.
 
     Args:
         penalty: ``"lasso"`` (a Laplace prior, which sets most coefficients to zero) or
@@ -288,7 +288,7 @@ class CoxRegression(Estimator):
     Treats the outcome as time-to-event. Predicts the risk by any horizon inside the
     time-at-risk, using a Breslow baseline hazard. Needs the ``prognos[cyclops]`` extra.
     Default preprocessing: ``prognos.preprocessing.linear(interactions=self.interactions)``
-    (rare-feature removal, exact-duplicate column deduplication, presence indicators,
+    (rare-feature removal, presence indicators, exact-duplicate column deduplication,
     log-transformed counts, robust normalisation, and continuous quantile splines, plus
     survival-native ``ScreenedInteractions()`` when ``interactions=True``). Use
     ``prognos.preprocessing.plp()`` for classic R PatientLevelPrediction preprocessing.

@@ -833,3 +833,96 @@ def test_xgboost_warns_once_when_omp_num_threads_throttles(
         b_mod._warn_if_omp_throttled(8)
         assert len(caplog.records) == 1
         assert "OMP_NUM_THREADS=1" in caplog.records[0].message
+
+
+def test_survival_boosting_cache_memory_val_days_and_omp_thread_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify lightweight float base_offset caching, val days validation, and OMP_THREAD_LIMIT."""
+    import logging
+
+    from prognos._backends import boosting as b_mod
+    from prognos._backends.boosting import boosting_fold_cache
+
+    pdata = _synthetic_survival_data(n=120, seed=31)
+    pop = pdata.population
+    days = pop.column("days_at_risk").to_numpy(zero_copy_only=False).astype(np.int64)
+    out = pop.column("outcome").to_numpy(zero_copy_only=False).astype(np.bool_)
+    mat = pdata.covariate_data.to_csr()
+    ref = pdata.covariate_data.reference
+    tr_f = Features.from_csr(mat[:90], ref)
+    va_f = Features.from_csr(mat[90:], ref)
+
+    # 1. Invalid validation days_at_risk <= 0 raises DataError (prevents sign flip in Cox XGBoost)
+    bad_val_days = days[90:].copy()
+    bad_val_days[0] = 0
+    bad_td = TrainingData(
+        features=tr_f,
+        outcome=out[:90],
+        days_at_risk=days[:90],
+        validation=TrainingData(
+            features=va_f,
+            outcome=out[90:],
+            days_at_risk=bad_val_days,
+            validation=None,
+            seed=1,
+            threads=1,
+            outcome_type="survival",
+        ),
+        seed=1,
+        threads=1,
+        outcome_type="survival",
+    )
+    with pytest.raises(DataError, match="days_at_risk"):
+        sb_mod.fit_survival_xgboost(
+            pg.SurvivalXGBoost(method="cox", n_trees=5, max_depth=3, learning_rate=0.1), bad_td
+        )
+    with pytest.raises(DataError, match="days_at_risk"):
+        sb_mod.fit_survival_lightgbm(
+            pg.SurvivalLightGBM(method="discrete", n_trees=5, num_leaves=15, learning_rate=0.1),
+            bad_td,
+        )
+
+    # 2. Fold cache stores float base_offset (never pins _PersonPeriodPlan arrays)
+    entries: dict[Any, Any] = {}
+    good_td = TrainingData(
+        features=tr_f,
+        outcome=out[:90],
+        days_at_risk=days[:90],
+        validation=TrainingData(
+            features=va_f,
+            outcome=out[90:],
+            days_at_risk=days[90:],
+            validation=None,
+            seed=1,
+            threads=1,
+            outcome_type="survival",
+        ),
+        seed=1,
+        threads=1,
+        outcome_type="survival",
+    )
+    with boosting_fold_cache(entries=entries, max_entries=2):
+        sb_mod.fit_survival_xgboost(
+            pg.SurvivalXGBoost(
+                method="discrete", n_intervals=4, n_trees=5, max_depth=3, learning_rate=0.1
+            ),
+            good_td,
+        )
+        assert len(entries) == 1
+        cached_val = next(iter(entries.values()))
+        assert isinstance(cached_val[1], float)  # base_offset float, not _PersonPeriodPlan
+
+    # 3. OMP_THREAD_LIMIT warns independently for LightGBM (while OMP_NUM_THREADS does not)
+    monkeypatch.setattr(b_mod, "_OMP_THROTTLE_WARNED", False)
+    monkeypatch.setattr(b_mod, "_LGB_OMP_THROTTLE_WARNED", False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.delenv("OMP_THREAD_LIMIT", raising=False)
+    with caplog.at_level(logging.WARNING, logger="prognos"):
+        b_mod._warn_if_omp_throttled(4, check_omp_num_threads=False, backend="LightGBM")
+        assert not caplog.records
+        monkeypatch.setenv("OMP_THREAD_LIMIT", "1")
+        b_mod._warn_if_omp_throttled(4, check_omp_num_threads=False, backend="LightGBM")
+        b_mod._warn_if_omp_throttled(4, check_omp_num_threads=False, backend="LightGBM")
+        assert len(caplog.records) == 1
+        assert "OMP_THREAD_LIMIT=1" in caplog.records[0].message

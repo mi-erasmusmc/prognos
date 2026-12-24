@@ -95,10 +95,10 @@ Supported R FeatureExtraction covariate analyses on import include `Demographics
 
 ### Export a `prognos` regression model (`plp.export_model`)
 
-`plp.export_model` writes a fitted `LogisticRegression`, `CoxRegression`, logistic
-`Model.from_coefficients`, or folded logistic recalibrated model as an R PLP model folder when
-every covariate and preprocessing step has a FeatureExtraction / PLP equivalent (use
-`Covariates.plp()` and `pg.preprocessing.plp()` for R PLP export):
+`plp.export_model` writes a fitted `LogisticRegression`, `CoxRegression`, linear
+(`link="identity"`), logistic, or Cox `Model.from_coefficients`, or folded logistic recalibrated
+model as an R PLP model folder when every covariate and preprocessing step has a FeatureExtraction /
+PLP equivalent (use `Covariates.plp()` and `pg.preprocessing.plp()` for R PLP export):
 
 ```python
 import prognos as pg
@@ -266,7 +266,7 @@ every summary card renders, and lists unmapped metrics in `report.dropped`.
 | Function | Unsupported items | Behavior |
 |---|---|---|
 | `export_results` | Survival horizon metrics, decision curves, smoothed calibration curves, `observed_minus_expected`, `observed_expected_ratio`, `e50`, custom metrics | Listed in `report.dropped` (passing a `Recalibration` directly raises `SpecError` — pass `recalibration.validation`) |
-| `export_model` | `XGBoost`, `LightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier`, points/identity-link published scores, `from_coefficients(..., defaults=...)`, `Impute()`, `Normalize(method="robust")`, `Events`, `CohortPresence`, `ConceptCounts(domain="device")`, custom `prognos.extend` components | Raises `DataError` |
+| `export_model` | `XGBoost`, `LightGBM`, `SurvivalXGBoost`, `SurvivalLightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier`, points-score published models, `from_coefficients(..., defaults=...)`, active `Impute()`, `Normalize(method="robust")`, `LogTransform`, `PresenceIndicators`, `QuantileSplines`, `ScreenedInteractions` (i.e. default `linear()` / `linear_max()` pipelines), `Events`, `CohortPresence`, `ConceptCounts(domain="device")`, custom `prognos.extend` components | Raises `DataError` |
 | `import_model` | Models referencing R/Python code hooks; R scikit-learn or deep learning models | Raises `DataError` |
 | `import_data` | FeatureExtraction analyses with no `prognos` equivalent | Omitted from `CovariateData` and listed in `report.dropped` |
 | CSV import | PLP CSV export format (requires R-valid settings objects) | Unsupported — use Parquet (`import_data`) or SQLite (`export_results`) |

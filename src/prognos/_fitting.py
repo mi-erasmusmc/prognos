@@ -497,6 +497,7 @@ def _split_validation_rows(
             validation=None,
             seed=base_training.seed,
             threads=fold_threads,
+            outcome_type=base_training.outcome_type,
         ),
     )
 
@@ -869,6 +870,11 @@ def cross_validate(
                 max_threads=fold_threads,
             )
 
+        cv_outcome_type = (
+            type(options[0].estimator).outcome_type
+            if options
+            else ("survival" if horizons is not None else "binary")
+        )
         if streamed is not None:
             from scipy.sparse import csr_matrix
 
@@ -888,6 +894,7 @@ def cross_validate(
                 validation=None,
                 seed=estimator_seed,
                 threads=fold_threads,
+                outcome_type=cv_outcome_type,
             )
             fold_cache = streamed.cache
             del streamed
@@ -988,11 +995,6 @@ def cross_validate(
         fold_raw = row_loader(fitting) if row_loader is not None else take_rows(features, fitting)
         fold_raw_box = [fold_raw]
         del fold_raw
-        cv_outcome_type = (
-            type(options[0].estimator).outcome_type
-            if options
-            else ("survival" if horizons is not None else "binary")
-        )
         fitted_steps, fit_features = fit_steps(
             steps,
             TrainingData(
@@ -1505,6 +1507,7 @@ def auto_search_variance(
                 validation=None,
                 seed=derive_seed(seed, f"{step}.estimator"),
                 threads=fold_threads,
+                outcome_type=type(estimator).outcome_type,
             )
             cache = streamed.cache
             fold_start = streamed.start_variance

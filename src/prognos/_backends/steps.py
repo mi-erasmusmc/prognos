@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -807,6 +808,53 @@ def load_robust_scaling(state: Mapping[str, Any]) -> FittedRobustScaling:
     )
 
 
+_MEASUREMENT_AGG_RANK: dict[str, int] = {
+    "last": 0,
+    "mean": 1,
+    "min": 2,
+    "max": 3,
+    "count": 4,
+    "std": 5,
+}
+
+
+def _parse_measurement_analysis(ident: object) -> tuple[str, str, bool] | None:
+    """Return ``(domain, aggregate, as_range_groups)`` for a MeasurementValues analysis id."""
+    if not isinstance(ident, str) or not ident.startswith("MeasurementValues{"):
+        return None
+    try:
+        spec = json.loads(ident[len("MeasurementValues") :])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(spec, Mapping):
+        return None
+    return (
+        str(spec.get("domain", "measurement")),
+        str(spec.get("aggregate", "")),
+        bool(spec.get("as_range_groups", False)),
+    )
+
+
+def _analysis_family(ident: object) -> str:
+    """Return a coarse analysis family label for scoping cross-window concept support."""
+    if not isinstance(ident, str) or not ident:
+        return ""
+    if ident.startswith("Concepts{"):
+        try:
+            spec = json.loads(ident[len("Concepts") :])
+            if isinstance(spec, Mapping):
+                return f"Concepts:{spec.get('domain', '')}"
+        except (ValueError, TypeError):
+            pass
+        return "Concepts"
+    if ident.startswith("MeasurementValues{"):
+        parsed = _parse_measurement_analysis(ident)
+        if parsed is not None:
+            return f"MeasurementValues:{parsed[0]}"
+        return "MeasurementValues"
+    return ident.split("{", 1)[0]
+
+
 def _duplicate_column_ranks(
     features: Features,
     ids: NDArray[np.int64],
@@ -814,9 +862,11 @@ def _duplicate_column_ranks(
 ) -> NDArray[np.int64]:
     """Return dense leaf-first integer ranks (smaller wins) for duplicate-column tie-breaking.
 
-    Uses cross-window set inclusion (``leaf <= parent <= grandparent`` in every window)
-    so concepts with smaller maximum support across windows are preferred over broader
-    single-descendant ancestors without querying any external vocabulary table.
+    Prioritises ``Demographics`` ahead of clinical features and raw features ahead of
+    derived ``PresenceIndicators``, uses family-scoped cross-window set inclusion
+    (``leaf <= parent <= grandparent``) to prefer specific concepts and narrow windows,
+    and breaks ties among ``MeasurementValues`` summaries deterministically
+    (``last < mean < min < max < count < std < other``).
     """
     n_cols = ids.size
     if n_cols == 0:
@@ -837,33 +887,54 @@ def _duplicate_column_ranks(
         else [None] * n_cols
     )
 
-    max_nnz_by_concept: dict[int, int] = {}
+    family_cache: dict[str, str] = {}
+    mv_cache: dict[str, tuple[str, str, bool] | None] = {}
+    col_families: list[str] = [""] * n_cols
+    max_nnz_by_concept: dict[tuple[str, int], int] = {}
     for j in range(n_cols):
+        ident = str(analyses[j] or "")
+        fam = family_cache.get(ident)
+        if fam is None:
+            fam = _analysis_family(ident)
+            family_cache[ident] = fam
+        col_families[j] = fam
         cid = concept_ids[j]
         if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+            ckey = (fam, cid)
             cnt = int(counts[j])
-            prev = max_nnz_by_concept.get(cid, -1)
+            prev = max_nnz_by_concept.get(ckey, -1)
             if cnt > prev:
-                max_nnz_by_concept[cid] = cnt
+                max_nnz_by_concept[ckey] = cnt
 
-    keys: list[tuple[int, int, int, int, int, int]] = []
+    keys: list[tuple[int, int, int, int, int, int, int, int, int]] = []
     for j in range(n_cols):
+        ident = str(analyses[j] or "")
+        is_demo = 0 if ident == "Demographics" else 1
+        is_derived = 1 if ident == "PresenceIndicators" else 0
         cid = concept_ids[j]
         max_nnz = (
-            max_nnz_by_concept[cid]
+            max_nnz_by_concept[(col_families[j], cid)]
             if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0
             else int(counts[j])
         )
         ws = window_starts[j]
         win_w = abs(int(ws)) if isinstance(ws, int) and not isinstance(ws, bool) else 10**9
-        ident = str(analyses[j] or "")
+        if ident.startswith("MeasurementValues{"):
+            if ident not in mv_cache:
+                mv_cache[ident] = _parse_measurement_analysis(ident)
+            mv_parsed = mv_cache[ident]
+            mv_agg_rank = _MEASUREMENT_AGG_RANK.get(mv_parsed[1], 6) if mv_parsed is not None else 6
+        else:
+            mv_agg_rank = 0
         is_rec = 1 if '"value":"recency"' in ident else 0
         is_anc = 1 if '"ancestors":true' in ident else 0
-        keys.append((max_nnz, win_w, is_rec, is_anc, int(ids[j]), j))
+        keys.append(
+            (is_demo, is_derived, max_nnz, win_w, mv_agg_rank, is_rec, is_anc, int(ids[j]), j)
+        )
     keys.sort()
     ranks = np.empty(n_cols, dtype=np.int64)
     for rank, item in enumerate(keys):
-        ranks[item[5]] = rank
+        ranks[item[-1]] = rank
     return ranks
 
 
@@ -878,6 +949,9 @@ def _find_duplicate_columns_python(
     if n_rows == 0 or n_cols <= 1 or matrix.nnz == 0:
         return is_dup
     csc = matrix.tocsc()
+    if not csc.has_canonical_format:
+        csc = csc.copy()
+        csc.sum_duplicates()
     buckets: dict[tuple[bool, int], list[int]] = {}
     col_entries: dict[int, tuple[NDArray[Any], NDArray[np.float64]]] = {}
     for j in range(n_cols):
@@ -894,8 +968,10 @@ def _find_duplicate_columns_python(
                 dat_j = dat_j[nz]
         if idx_j.size == 0:
             continue
-        # Canonicalize -0.0 -> +0.0
+        # Canonicalize -0.0 -> +0.0 and NaN payloads so hashing matches Rust canonical_f64_bits
         dat_c = np.where(dat_j == 0.0, 0.0, dat_j)
+        if bool(np.any(np.isnan(dat_c))):
+            dat_c = np.where(np.isnan(dat_c), np.nan, dat_c)
         col_entries[j] = (idx_j, dat_c)
         buckets.setdefault((is_unk, int(idx_j.size)), []).append(j)
 
@@ -989,17 +1065,19 @@ def fit_remove_redundant(
                     n_groups = 0
             else:
                 n_groups = 0
+        run_post_one_hot = one_hot and duplicates and col_group is not None
         constant, counts, group_all_one = native.remove_redundant_csr(
             matrix.indptr,
             matrix.indices,
             matrix.data,
             unk,
-            col_group,
+            None if run_post_one_hot else col_group,
             n_rows,
             n_cols,
-            n_groups,
+            0 if run_post_one_hot else n_groups,
         )
         removed = set(ids[constant].tolist())
+        dup_mask = np.zeros(n_cols, dtype=np.bool_)
         if duplicates and n_rows > 0 and n_cols > 1 and matrix.nnz > 0:
             col_rank = _duplicate_column_ranks(features, ids, counts)
             if matrix.has_canonical_format and hasattr(native, "find_duplicate_columns_csr"):
@@ -1009,9 +1087,28 @@ def fit_remove_redundant(
             else:
                 dup_mask = _find_duplicate_columns_python(matrix, col_rank, unk)
             removed.update(ids[dup_mask & ~constant].tolist())
-        if one_hot and col_group is not None and bool(np.any(group_all_one)):
+        effective_col_group = col_group
+        if run_post_one_hot and col_group is not None:
+            post_col_group = np.where(constant | dup_mask, -1, col_group).astype(
+                np.int32, copy=False
+            )
+            if bool(np.any(post_col_group >= 0)):
+                _, _, group_all_one = native.remove_redundant_csr(
+                    matrix.indptr,
+                    matrix.indices,
+                    matrix.data,
+                    unk,
+                    post_col_group,
+                    n_rows,
+                    n_cols,
+                    n_groups,
+                )
+                effective_col_group = post_col_group
+            else:
+                group_all_one = np.zeros(0, dtype=np.bool_)
+        if one_hot and effective_col_group is not None and bool(np.any(group_all_one)):
             for g_idx in np.flatnonzero(group_all_one).tolist():
-                cols_g = np.flatnonzero((col_group == g_idx) & ~constant)
+                cols_g = np.flatnonzero((effective_col_group == g_idx) & ~constant)
                 cols_g = np.array([j for j in cols_g.tolist() if int(ids[j]) not in removed])
                 if cols_g.size:
                     best = max(cols_g.tolist(), key=lambda j: (int(counts[j]), -int(ids[j])))
@@ -1509,8 +1606,51 @@ def fit_presence_indicators(features: Features, columns: str = "all") -> FittedP
         return FittedPresenceIndicators(())
 
     rows = reference.to_pylist()
+    # Emit at most one indicator across MeasurementValues summary columns sharing the same
+    # (domain, concept_id, unit_concept_id, window_start, window_end), preferring
+    # last < mean < min < max < count < std < others.
+    mv_parse_cache: dict[str, tuple[str, str, bool] | None] = {}
+    mv_best: dict[tuple[Any, ...], tuple[tuple[int, int, int, int], int]] = {}
+    mv_group_of: dict[int, tuple[Any, ...]] = {}
+    for j in chosen_idx.tolist():
+        row = rows[j]
+        ident = row.get("analysis")
+        if not isinstance(ident, str) or not ident.startswith("MeasurementValues{"):
+            continue
+        if ident not in mv_parse_cache:
+            mv_parse_cache[ident] = _parse_measurement_analysis(ident)
+        parsed = mv_parse_cache[ident]
+        if parsed is None:
+            continue
+        domain, agg, as_range = parsed
+        if as_range:
+            continue
+        cid = row.get("concept_id")
+        if not (isinstance(cid, int) and not isinstance(cid, bool) and cid > 0):
+            continue
+        group_key = (
+            domain,
+            cid,
+            row.get("unit_concept_id"),
+            row.get("window_start"),
+            row.get("window_end"),
+        )
+        mv_group_of[j] = group_key
+        rank_key = (
+            _MEASUREMENT_AGG_RANK.get(agg, 6),
+            0 if int(selected[j]) == 2 else 1,
+            int(row["covariate_id"]),
+            j,
+        )
+        prev = mv_best.get(group_key)
+        if prev is None or rank_key < prev[0]:
+            mv_best[group_key] = (rank_key, j)
+
     indicators: list[dict[str, Any]] = []
     for j in chosen_idx.tolist():
+        gkey = mv_group_of.get(j)
+        if gkey is not None and mv_best[gkey][1] != j:
+            continue
         row = rows[j]
         source_id = int(row["covariate_id"])
         if int(selected[j]) == 2:
@@ -2162,7 +2302,7 @@ def _select_demographic_columns(rows: Sequence[Mapping[str, Any]]) -> list[int]:
     for j, r in enumerate(rows):
         if str(r.get("analysis")) != "Demographics":
             continue
-        is_bin = bool(r.get("is_binary", True))
+        is_bin = r.get("is_binary") is not False
         if not is_bin:
             demo_cols.append(j)
             continue
@@ -2176,6 +2316,98 @@ def _select_demographic_columns(rows: Sequence[Mapping[str, Any]]) -> list[int]:
         sex_candidates.sort()
         demo_cols.append(sex_candidates[0][1])
     return demo_cols
+
+
+def _is_demographic_or_derived(row: Mapping[str, Any]) -> bool:
+    """Return whether a feature is a demographic or derived directly from one."""
+    analysis = str(row.get("analysis") or "")
+    if analysis == "Demographics":
+        return True
+    if analysis in ("QuantileSplines", "PresenceIndicators", "Impute"):
+        cid = row.get("concept_id")
+        if isinstance(cid, int) and not isinstance(cid, bool) and (cid < 0 or cid in (8507, 8532)):
+            return True
+        vcid = row.get("value_concept_id")
+        if isinstance(vcid, int) and not isinstance(vcid, bool) and vcid in (-4, -5):
+            return True
+        name = str(row.get("name") or "").lower()
+        if (
+            name == "age in years"
+            or name.startswith("age in years ")
+            or name.startswith("present: age")
+            or name.startswith("recorded: age")
+            or name.startswith("missing: age")
+        ):
+            return True
+    return False
+
+
+def _strip_derived_name(name: str) -> str:
+    """Strip derived indicator prefixes and spline suffixes to recover the base feature name."""
+    out = name
+    while out.endswith("]"):
+        idx = out.rfind(" [spline ")
+        if idx < 0:
+            break
+        out = out[:idx]
+    for prefix in ("present: ", "recorded: ", "missing: "):
+        if out.startswith(prefix):
+            out = out[len(prefix) :]
+            break
+    return out
+
+
+def _interaction_exclude_groups(rows: Sequence[Mapping[str, Any]]) -> NDArray[np.int64]:
+    """Assign shared non-negative group ids to columns from the same concept or source.
+
+    Columns sharing a group id (``>= 0``) are never paired together during interaction
+    screening, preventing degenerate self-interactions such as ``lab * lab [spline]``,
+    ``count * present: count``, and ``age * age [spline]``. Singletons stay ``-1``.
+    """
+    n_cols = len(rows)
+    keys: list[tuple[Any, ...] | None] = [None] * n_cols
+    counts: dict[tuple[Any, ...], int] = {}
+    for j, r in enumerate(rows):
+        analysis = str(r.get("analysis") or "")
+        cid = r.get("concept_id")
+        has_cid = isinstance(cid, int) and not isinstance(cid, bool)
+        unit = r.get("unit_concept_id")
+        unit_k = int(unit) if isinstance(unit, int) and not isinstance(unit, bool) else None
+        vcid = r.get("value_concept_id")
+        has_vcid = isinstance(vcid, int) and not isinstance(vcid, bool)
+        key: tuple[Any, ...] | None = None
+        if has_cid and cid > 0:
+            if analysis == "CohortPresence":
+                key = ("cohort", cid)
+            elif has_vcid and vcid in (-4, -5):
+                key = ("attr", cid, vcid)
+            else:
+                key = ("concept", cid, unit_k)
+        elif has_cid and cid == -1:
+            key = ("age_years",)
+        else:
+            raw_name = str(r.get("name") or "")
+            base = (
+                _strip_derived_name(raw_name)
+                if analysis in ("QuantileSplines", "PresenceIndicators", "Impute")
+                else raw_name
+            )
+            if base:
+                key = ("age_years",) if base.lower() == "age in years" else ("name", base)
+        if key is not None:
+            keys[j] = key
+            counts[key] = counts.get(key, 0) + 1
+
+    group_ids: dict[tuple[Any, ...], int] = {}
+    out = np.full(n_cols, -1, dtype=np.int64)
+    for j, key in enumerate(keys):
+        if key is not None and counts[key] >= 2:
+            gid = group_ids.get(key)
+            if gid is None:
+                gid = len(group_ids)
+                group_ids[key] = gid
+            out[j] = gid
+    return out
 
 
 def fit_screened_interactions(
@@ -2217,13 +2449,20 @@ def fit_screened_interactions(
 
     outcome_bool = np.asarray(training.outcome, dtype=np.bool_)
     n_pos = int(np.count_nonzero(outcome_bool))
-    if n_pos < 5 or (n_rows - n_pos) < 5:
+    if n_pos < 5 or (not is_survival and (n_rows - n_pos) < 5):
         return FittedScreenedInteractions((), scale=scale)
 
     days: NDArray[np.int64] | None = None
     if is_survival:
-        days = np.asarray(training.days_at_risk, dtype=np.int64)
-        if days.size != n_rows or bool(np.any(days < 1)):
+        if training.days_at_risk is None:
+            return FittedScreenedInteractions((), scale=scale)
+        days_raw = np.asarray(training.days_at_risk)
+        if days_raw.ndim != 1 or days_raw.size != n_rows:
+            return FittedScreenedInteractions((), scale=scale)
+        if np.issubdtype(days_raw.dtype, np.floating) and not bool(np.all(np.isfinite(days_raw))):
+            return FittedScreenedInteractions((), scale=scale)
+        days = np.asarray(days_raw, dtype=np.int64)
+        if bool(np.any(days < 1)):
             return FittedScreenedInteractions((), scale=scale)
 
     ref = feats.reference
@@ -2234,30 +2473,46 @@ def fit_screened_interactions(
     all_finite, all_ones, is_ind = _scan_csr_for_cyclops(mat, n_cols, None)
     if not all_finite:
         return FittedScreenedInteractions((), scale=scale)
-    cd, _ = _load_cyclops_data(
-        cyclops,
-        mat,
-        outcome_bool,
-        model="cox" if is_survival else "lr",
-        days_at_risk=days if is_survival else None,
-        is_indicator=is_ind,
-        all_ones=all_ones,
-    )
-    prior = cyclops.Prior(
-        kind="laplace",
-        variance=float(stage1_variance),
-        exclude=None if is_survival else [0],
-    )
-    ctrl = cyclops.Control(
-        cv_search="auto",
-        convergence="gap",
-        tolerance=float(stage1_tolerance),
-        max_iterations=int(stage1_max_iterations),
-        threads=max(1, int(training.threads)),
-        seed=int(training.seed) & 0x7FFFFFFF,
-        noise="silent",
-    )
-    res = cyclops.CyclopsModel(cd, prior=prior, control=ctrl).fit()
+    try:
+        cd, _ = _load_cyclops_data(
+            cyclops,
+            mat,
+            outcome_bool,
+            model="cox" if is_survival else "lr",
+            days_at_risk=days if is_survival else None,
+            is_indicator=is_ind,
+            all_ones=all_ones,
+        )
+        prior = cyclops.Prior(
+            kind="laplace",
+            variance=float(stage1_variance),
+            exclude=None if is_survival else [0],
+        )
+        ctrl = cyclops.Control(
+            cv_search="auto",
+            convergence="gap",
+            tolerance=float(stage1_tolerance),
+            max_iterations=int(stage1_max_iterations),
+            threads=max(1, int(training.threads)),
+            seed=int(training.seed) & 0x7FFFFFFF,
+            noise="silent",
+        )
+        res = cyclops.CyclopsModel(cd, prior=prior, control=ctrl).fit()
+    except cyclops.CyclopsError as exc:
+        logging.getLogger("prognos").warning(
+            "ScreenedInteractions Stage-1 Cyclops fit failed (%s); skipping interactions.",
+            exc,
+        )
+        return FittedScreenedInteractions((), scale=scale)
+
+    flag = str(res.return_flag)
+    if not flag.endswith(("SUCCESS", "MAX_ITERATIONS", "POOR_BLR_STEP")):
+        logging.getLogger("prognos").warning(
+            "ScreenedInteractions Stage-1 Cyclops stopped with %s; skipping interactions.",
+            flag,
+        )
+        return FittedScreenedInteractions((), scale=scale)
+
     intercept = 0.0
     coefs: dict[int, float] = {}
     for cid_raw, beta_raw in zip(
@@ -2266,18 +2521,25 @@ def fit_screened_interactions(
         cid_i = int(cid_raw)
         beta_f = float(beta_raw)
         if not is_survival and cid_i == int(cyclops.INTERCEPT_ID):
-            intercept = beta_f
+            if math.isfinite(beta_f):
+                intercept = beta_f
         elif 1 <= cid_i <= ids.size and beta_f != 0.0 and math.isfinite(beta_f):
             coefs[int(ids[cid_i - 1])] = beta_f
     if not coefs:
         return FittedScreenedInteractions((), scale=scale)
 
     demo_cols = _select_demographic_columns(rows) if demographic_predictors > 0 else []
-    demo_cids = {int(ids[j]) for j in demo_cols}
+    excluded_demo_cids = {int(ids[j]) for j in demo_cols} | {
+        int(ids[j]) for j, r in enumerate(rows) if _is_demographic_or_derived(r)
+    }
     demo_targets: list[int] = []
     if demo_cols and demographic_predictors > 0:
         ranked_demo = sorted(
-            ((abs(v), cid) for cid, v in coefs.items() if cid not in demo_cids and cid in pos),
+            (
+                (abs(v), cid)
+                for cid, v in coefs.items()
+                if cid not in excluded_demo_cids and cid in pos
+            ),
             reverse=True,
         )[:demographic_predictors]
         demo_targets = [pos[cid] for _, cid in ranked_demo]
@@ -2309,11 +2571,18 @@ def fit_screened_interactions(
             )
         else:
             raw_eta = (0.0 if is_survival else intercept) + np.asarray(mat.dot(w), dtype=np.float64)
-        if is_survival:
+        if not bool(np.all(np.isfinite(raw_eta))):
+            resid_targets = []
+            resid = np.empty(0, dtype=np.float64)
+            var_weights = np.empty(0, dtype=np.float64)
+            if not (demo_cols and demo_targets):
+                return FittedScreenedInteractions((), scale=scale)
+        elif is_survival:
             from prognos._backends.survival import breslow
 
             assert days is not None
-            eta_clipped = np.clip(raw_eta, -50.0, 50.0)
+            eta_c = raw_eta - float(np.median(raw_eta))
+            eta_clipped = np.clip(eta_c, -20.0, 20.0)
             bh = breslow(days, outcome_bool, eta_clipped)
             idx_t = np.searchsorted(bh._days, days, side="right") - 1
             h0_t = np.where(idx_t >= 0, bh._cumulative[np.maximum(idx_t, 0)], 0.0)
@@ -2332,6 +2601,8 @@ def fit_screened_interactions(
         resid = np.empty(0, dtype=np.float64)
         var_weights = np.empty(0, dtype=np.float64)
 
+    exclude_group = _interaction_exclude_groups(rows)
+
     native = native_module()
     if native is not None and hasattr(native, "screen_interactions_csr"):
         demo_a, demo_b, resid_a, resid_b, _ = native.screen_interactions_csr(
@@ -2347,6 +2618,7 @@ def fit_screened_interactions(
             float(min_z),
             int(max_pairs),
             var_weights if var_weights.size else None,
+            exclude_group,
         )
         all_pair_cols = [
             *zip(demo_a.tolist(), demo_b.tolist(), strict=True),
@@ -2356,64 +2628,92 @@ def fit_screened_interactions(
         all_needed = sorted(set(demo_cols) | set(demo_targets) | set(resid_targets))
         remap = {c: k for k, c in enumerate(all_needed)}
         sub_csc = _filter_csr_columns(mat, np.asarray(all_needed, dtype=np.intp)).tocsc()
+        post_rows: dict[int, NDArray[Any]] = {}
+        post_vals: dict[int, NDArray[np.float64]] = {}
+        post_ones: dict[int, bool] = {}
+        for c in all_needed:
+            k = remap[c]
+            r_raw = sub_csc.indices[sub_csc.indptr[k] : sub_csc.indptr[k + 1]]
+            v_raw = sub_csc.data[sub_csc.indptr[k] : sub_csc.indptr[k + 1]].astype(
+                np.float64, copy=False
+            )
+            m_ok = (v_raw != 0.0) & np.isfinite(v_raw)
+            r_ok = r_raw[m_ok]
+            v_ok = v_raw[m_ok]
+            post_rows[c] = r_ok
+            post_vals[c] = v_ok
+            post_ones[c] = bool(v_ok.size > 0 and np.all(v_ok == 1.0))
+
+        min_j = max(1, int(min_joint_count))
         seen_keys: set[tuple[int, int]] = set()
         demo_pair_cols: list[tuple[int, int]] = []
         for dj in demo_cols:
-            da = remap[dj]
-            ra = sub_csc.indices[sub_csc.indptr[da] : sub_csc.indptr[da + 1]]
-            va = sub_csc.data[sub_csc.indptr[da] : sub_csc.indptr[da + 1]]
-            ra = ra[(va != 0.0) & np.isfinite(va)]
-            if ra.size < min_joint_count:
+            ra = post_rows[dj]
+            if ra.size < min_j:
                 continue
+            ones_a = post_ones[dj]
+            eg_a = int(exclude_group[dj])
             for tj in demo_targets:
+                if dj == tj:
+                    continue
+                if eg_a >= 0 and eg_a == int(exclude_group[tj]):
+                    continue
                 key = (min(dj, tj), max(dj, tj))
-                if key in seen_keys or dj == tj:
+                if key in seen_keys:
                     continue
-                tb = remap[tj]
-                rb = sub_csc.indices[sub_csc.indptr[tb] : sub_csc.indptr[tb + 1]]
-                vb = sub_csc.data[sub_csc.indptr[tb] : sub_csc.indptr[tb + 1]]
-                rb = rb[(vb != 0.0) & np.isfinite(vb)]
-                if np.intersect1d(ra, rb, assume_unique=True).size >= min_joint_count:
-                    seen_keys.add(key)
-                    demo_pair_cols.append((dj, tj))
+                rb = post_rows[tj]
+                if rb.size < min_j:
+                    continue
+                joint = int(np.intersect1d(ra, rb, assume_unique=True).size)
+                if joint < min_j:
+                    continue
+                if (ones_a and joint == rb.size) or (post_ones[tj] and joint == ra.size):
+                    continue
+                seen_keys.add(key)
+                demo_pair_cols.append((dj, tj))
         scored: list[tuple[float, int, int]] = []
-        m = len(resid_targets)
-        for ai in range(m):
-            ja = resid_targets[ai]
-            ca = remap[ja]
-            ra_raw = sub_csc.indices[sub_csc.indptr[ca] : sub_csc.indptr[ca + 1]]
-            va_raw = sub_csc.data[sub_csc.indptr[ca] : sub_csc.indptr[ca + 1]].astype(np.float64)
-            ma = (va_raw != 0.0) & np.isfinite(va_raw)
-            ra, va = ra_raw[ma], va_raw[ma]
-            if ra.size < min_joint_count:
-                continue
-            for bi in range(ai + 1, m):
-                jb = resid_targets[bi]
-                key = (min(ja, jb), max(ja, jb))
-                if key in seen_keys or ja == jb:
+        if resid.size > 0 and len(resid_targets) >= 2 and max_pairs > 0:
+            m = len(resid_targets)
+            for ai in range(m):
+                ja = resid_targets[ai]
+                ra = post_rows[ja]
+                if ra.size < min_j:
                     continue
-                cb = remap[jb]
-                rb_raw = sub_csc.indices[sub_csc.indptr[cb] : sub_csc.indptr[cb + 1]]
-                vb_raw = sub_csc.data[sub_csc.indptr[cb] : sub_csc.indptr[cb + 1]].astype(
-                    np.float64
-                )
-                mb = (vb_raw != 0.0) & np.isfinite(vb_raw)
-                rb, vb = rb_raw[mb], vb_raw[mb]
-                if rb.size < min_joint_count:
-                    continue
-                common, ia, ib = np.intersect1d(ra, rb, assume_unique=True, return_indices=True)
-                if common.size < min_joint_count:
-                    continue
-                prod = va[ia] * vb[ib]
-                num = float(np.dot(resid[common], prod))
-                den_sq = float(np.dot(var_weights[common], prod * prod))
-                if den_sq <= 1e-18:
-                    continue
-                z = abs(num) / math.sqrt(den_sq)
-                if math.isfinite(z) and z >= min_z:
-                    scored.append((z, ja, jb))
-        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-        resid_pair_cols = [(ja, jb) for _, ja, jb in scored[:max_pairs]]
+                va = post_vals[ja]
+                ones_a = post_ones[ja]
+                eg_a = int(exclude_group[ja])
+                for bi in range(ai + 1, m):
+                    jb = resid_targets[bi]
+                    if ja == jb:
+                        continue
+                    if eg_a >= 0 and eg_a == int(exclude_group[jb]):
+                        continue
+                    key = (min(ja, jb), max(ja, jb))
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    rb = post_rows[jb]
+                    if rb.size < min_j:
+                        continue
+                    common, ia, ib = np.intersect1d(ra, rb, assume_unique=True, return_indices=True)
+                    joint = int(common.size)
+                    if joint < min_j:
+                        continue
+                    if (ones_a and joint == rb.size) or (post_ones[jb] and joint == ra.size):
+                        continue
+                    vb = post_vals[jb]
+                    prod = va[ia] * vb[ib]
+                    num = float(np.dot(resid[common], prod))
+                    den_sq = float(np.dot(var_weights[common], prod * prod))
+                    if not math.isfinite(den_sq) or den_sq <= 1e-18:
+                        continue
+                    z = abs(num) / math.sqrt(den_sq)
+                    if math.isfinite(z) and z >= min_z:
+                        scored.append((z, ja, jb))
+            scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+            resid_pair_cols = [(ja, jb) for _, ja, jb in scored[:max_pairs]]
+        else:
+            resid_pair_cols = []
         all_pair_cols = [*demo_pair_cols, *resid_pair_cols]
 
     pairs: list[dict[str, Any]] = []

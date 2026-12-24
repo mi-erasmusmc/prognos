@@ -2906,7 +2906,7 @@ type ScreenInteractionsOut<'py> = (
     Bound<'py, PyArray1<f64>>,
 );
 
-type BlockPostings = (Vec<Vec<u32>>, Vec<Vec<f64>>);
+type BlockPostings = (Vec<Vec<u32>>, Vec<Vec<f64>>, Vec<bool>);
 
 fn extract_candidate_postings_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
     indptr: &[P],
@@ -2933,6 +2933,7 @@ fn extract_candidate_postings_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
             .map(|(r0, r1)| {
                 let mut rows_b: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
                 let mut vals_b: Vec<Vec<f64>> = vec![Vec::new(); n_slots];
+                let mut ones_b: Vec<bool> = vec![true; n_slots];
                 for r in r0..r1 {
                     let p0 = indptr[r].as_usize();
                     let p1 = indptr[r + 1].as_usize();
@@ -2945,16 +2946,20 @@ fn extract_candidate_postings_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
                                 let su = s as usize;
                                 rows_b[su].push(ru);
                                 vals_b[su].push(v);
+                                if v != 1.0 {
+                                    ones_b[su] = false;
+                                }
                             }
                         }
                     }
                 }
-                (rows_b, vals_b)
+                (rows_b, vals_b, ones_b)
             })
             .collect()
     } else {
         let mut rows_b: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
         let mut vals_b: Vec<Vec<f64>> = vec![Vec::new(); n_slots];
+        let mut ones_b: Vec<bool> = vec![true; n_slots];
         for r in 0..n_rows {
             let p0 = indptr[r].as_usize();
             let p1 = indptr[r + 1].as_usize();
@@ -2967,65 +2972,84 @@ fn extract_candidate_postings_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
                         let su = s as usize;
                         rows_b[su].push(ru);
                         vals_b[su].push(v);
+                        if v != 1.0 {
+                            ones_b[su] = false;
+                        }
                     }
                 }
             }
         }
-        return (rows_b, vals_b);
+        return (rows_b, vals_b, ones_b);
     };
 
-    let merged: Vec<(Vec<u32>, Vec<f64>)> = (0..n_slots)
+    let merged: Vec<(Vec<u32>, Vec<f64>, bool)> = (0..n_slots)
         .into_par_iter()
         .map(|s| {
-            let total: usize = blocks.iter().map(|(rb, _)| rb[s].len()).sum();
+            let total: usize = blocks.iter().map(|(rb, _, _)| rb[s].len()).sum();
             let mut out_r = Vec::with_capacity(total);
             let mut out_v = Vec::with_capacity(total);
-            for (rb, vb) in &blocks {
+            let mut all_one = true;
+            for (rb, vb, ob) in &blocks {
                 out_r.extend_from_slice(&rb[s]);
                 out_v.extend_from_slice(&vb[s]);
+                all_one &= ob[s];
             }
-            (out_r, out_v)
+            (out_r, out_v, all_one)
         })
         .collect();
     let mut post_rows = Vec::with_capacity(n_slots);
     let mut post_vals = Vec::with_capacity(n_slots);
-    for (r, v) in merged {
+    let mut all_ones = Vec::with_capacity(n_slots);
+    for (r, v, ao) in merged {
         post_rows.push(r);
         post_vals.push(v);
+        all_ones.push(ao);
     }
-    (post_rows, post_vals)
+    (post_rows, post_vals, all_ones)
 }
 
 #[inline]
-fn has_at_least_joint(ra: &[u32], rb: &[u32], min_joint: usize) -> bool {
+fn demo_pair_valid(
+    ra: &[u32],
+    rb: &[u32],
+    min_joint: usize,
+    all_ones_a: bool,
+    all_ones_b: bool,
+) -> bool {
     if ra.len() < min_joint || rb.len() < min_joint {
         return false;
     }
+    let mut dup_if_b_sub_a = all_ones_a && rb.len() <= ra.len();
+    let mut dup_if_a_sub_b = all_ones_b && ra.len() <= rb.len();
     let (mut ia, mut ib) = (0usize, 0usize);
-    let mut cnt = 0usize;
+    let mut joint = 0usize;
     while ia < ra.len() && ib < rb.len() {
         let a = ra[ia];
         let b = rb[ib];
         if a == b {
-            cnt += 1;
-            if cnt >= min_joint {
-                return true;
-            }
+            joint += 1;
             ia += 1;
             ib += 1;
         } else if a < b {
+            dup_if_a_sub_b = false;
             ia += 1;
         } else {
+            dup_if_b_sub_a = false;
             ib += 1;
         }
+        if joint >= min_joint && !dup_if_b_sub_a && !dup_if_a_sub_b {
+            return true;
+        }
     }
-    false
+    joint >= min_joint
+        && !(all_ones_a && joint == rb.len())
+        && !(all_ones_b && joint == ra.len())
 }
 
 /// Screen demographic and residual-correlated pairwise interactions in parallel directly from CSR.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (indptr, indices, data, n_cols, demo_cols, demo_targets, resid_targets, resid, min_joint_nnz, min_z, max_resid_pairs, var_weights = None))]
+#[pyo3(signature = (indptr, indices, data, n_cols, demo_cols, demo_targets, resid_targets, resid, min_joint_nnz, min_z, max_resid_pairs, var_weights = None, exclude_group = None))]
 pub(crate) fn screen_interactions_csr<'py>(
     py: Python<'py>,
     indptr: Bound<'_, PyAny>,
@@ -3040,6 +3064,7 @@ pub(crate) fn screen_interactions_csr<'py>(
     min_z: f64,
     max_resid_pairs: usize,
     var_weights: Option<PyReadonlyArray1<'_, f64>>,
+    exclude_group: Option<PyReadonlyArray1<'_, i64>>,
 ) -> PyResult<ScreenInteractionsOut<'py>> {
     let indptr_h = IntArray::extract(&indptr, "indptr")?;
     let indices_h = IntArray::extract(&indices, "indices")?;
@@ -3062,11 +3087,23 @@ pub(crate) fn screen_interactions_csr<'py>(
             "indices and data must have the same length",
         ));
     }
+    if !min_z.is_finite() {
+        return Err(PyValueError::new_err("min_z must be finite"));
+    }
     let demo_c_s = cow_slice(&demo_cols);
     let demo_t_s = cow_slice(&demo_targets);
     let resid_t_s = cow_slice(&resid_targets);
     let resid_s = cow_slice(&resid);
     let var_w_s = var_weights.as_ref().map(cow_slice);
+    let excl_g_s = exclude_group.as_ref().map(cow_slice);
+
+    if let Some(ref eg) = excl_g_s {
+        if eg.len() != n_cols {
+            return Err(PyValueError::new_err(
+                "exclude_group length must equal n_cols",
+            ));
+        }
+    }
 
     if resid_t_s.len() >= 2 && max_resid_pairs > 0 {
         if resid_s.len() != n_rows {
@@ -3078,6 +3115,11 @@ pub(crate) fn screen_interactions_csr<'py>(
             if vw.len() != n_rows {
                 return Err(PyValueError::new_err(
                     "var_weights length must match number of CSR rows",
+                ));
+            }
+            if vw.iter().any(|&w| !w.is_finite() || w < 0.0) {
+                return Err(PyValueError::new_err(
+                    "var_weights must contain finite non-negative values",
                 ));
             }
         }
@@ -3123,7 +3165,7 @@ pub(crate) fn screen_interactions_csr<'py>(
             }
         }
 
-        let (post_rows, post_vals) = match (&indptr_v, &indices_v, &data_v) {
+        let (post_rows, post_vals, all_ones) = match (&indptr_v, &indices_v, &data_v) {
             (IntSlice::I32(ip), IntSlice::I32(idx), ValSlice::F32(d)) => {
                 extract_candidate_postings_typed(ip, idx, d, &col_to_slot, n_slots)
             }
@@ -3150,6 +3192,14 @@ pub(crate) fn screen_interactions_csr<'py>(
             }
         };
 
+        let excl_g_ref: Option<&[i64]> = excl_g_s.as_deref();
+        let same_excluded_group = |ca: usize, cb: usize| -> bool {
+            excl_g_ref.is_some_and(|eg| {
+                let ga = eg[ca];
+                ga >= 0 && ga == eg[cb]
+            })
+        };
+
         let mut seen_keys: std::collections::HashSet<(usize, usize)> =
             std::collections::HashSet::new();
         let mut demo_a: Vec<i64> = Vec::new();
@@ -3164,7 +3214,7 @@ pub(crate) fn screen_interactions_csr<'py>(
             }
             for &tc_raw in demo_t_s.iter() {
                 let tc = tc_raw as usize;
-                if dc == tc {
+                if dc == tc || same_excluded_group(dc, tc) {
                     continue;
                 }
                 let key = (dc.min(tc), dc.max(tc));
@@ -3172,7 +3222,13 @@ pub(crate) fn screen_interactions_csr<'py>(
                     continue;
                 }
                 let sb = col_to_slot[tc] as usize;
-                if has_at_least_joint(&post_rows[sa], &post_rows[sb], min_j) {
+                if demo_pair_valid(
+                    &post_rows[sa],
+                    &post_rows[sb],
+                    min_j,
+                    all_ones[sa],
+                    all_ones[sb],
+                ) {
                     seen_keys.insert(key);
                     demo_a.push(dc as i64);
                     demo_b.push(tc as i64);
@@ -3195,7 +3251,7 @@ pub(crate) fn screen_interactions_csr<'py>(
                 }
                 for bi in (ai + 1)..m {
                     let cb = resid_t_s[bi] as usize;
-                    if ca == cb {
+                    if ca == cb || same_excluded_group(ca, cb) {
                         continue;
                     }
                     let key = (ca.min(cb), ca.max(cb));
@@ -3245,7 +3301,12 @@ pub(crate) fn screen_interactions_csr<'py>(
                             ib += 1;
                         }
                     }
-                    if joint >= min_j && den_sq > 1e-18 {
+                    if (all_ones[sa] && joint == rb.len())
+                        || (all_ones[sb] && joint == ra.len())
+                    {
+                        return None;
+                    }
+                    if joint >= min_j && den_sq > 1e-18 && den_sq.is_finite() {
                         let z = num.abs() / den_sq.sqrt();
                         if z.is_finite() && z >= min_z {
                             return Some((z, ca, cb));
@@ -3836,74 +3897,77 @@ fn verify_duplicate_clusters_typed<P: IdxVal, I: IdxVal, V: ScalarVal>(
     let block_rows = 2048usize;
     let n_blocks = n_rows.div_ceil(block_rows);
 
-    let verify_block = |b: usize| {
-        let r0 = b * block_rows;
-        let r1 = (r0 + block_rows).min(n_rows);
-        let mut leader_stamp = vec![0_u32; n_clusters];
-        let mut leader_bits = vec![0_u64; n_clusters];
-        let mut stamp = 0_u32;
-        for r in r0..r1 {
-            let p0 = indptr[r].as_usize();
-            let p1 = indptr[r + 1].as_usize();
-            if p0 == p1 {
-                continue;
-            }
-            stamp = stamp.wrapping_add(1);
-            if stamp == 0 {
-                leader_stamp.fill(0);
-                stamp = 1;
-            }
-            let mut any_cand = false;
-            for p in p0..p1 {
-                let col = indices[p].as_usize();
-                let cid = cluster_id[col];
-                if cid < 0 {
+    let verify_block =
+        |(leader_stamp, leader_bits, stamp): &mut (Vec<u32>, Vec<u64>, u32), b: usize| {
+            let r0 = b * block_rows;
+            let r1 = (r0 + block_rows).min(n_rows);
+            for r in r0..r1 {
+                let p0 = indptr[r].as_usize();
+                let p1 = indptr[r + 1].as_usize();
+                if p0 == p1 {
                     continue;
                 }
-                let v = data[p].to_f64();
-                let is_unk = unknown.is_some_and(|u| u[col]);
-                if !is_unk && v == 0.0 {
+                *stamp = stamp.wrapping_add(1);
+                if *stamp == 0 {
+                    leader_stamp.fill(0);
+                    *stamp = 1;
+                }
+                let cur_stamp = *stamp;
+                let mut any_cand = false;
+                for p in p0..p1 {
+                    let col = indices[p].as_usize();
+                    let cid = cluster_id[col];
+                    if cid < 0 {
+                        continue;
+                    }
+                    let v = data[p].to_f64();
+                    let is_unk = unknown.is_some_and(|u| u[col]);
+                    if !is_unk && v == 0.0 {
+                        continue;
+                    }
+                    if is_leader[col] {
+                        let cu = cid as usize;
+                        leader_stamp[cu] = cur_stamp;
+                        leader_bits[cu] = canonical_f64_bits(v);
+                    } else {
+                        any_cand = true;
+                    }
+                }
+                if !any_cand {
                     continue;
                 }
-                if is_leader[col] {
+                for p in p0..p1 {
+                    let col = indices[p].as_usize();
+                    let cid = cluster_id[col];
+                    if cid < 0 || is_leader[col] {
+                        continue;
+                    }
+                    if mismatch[col].load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let v = data[p].to_f64();
+                    let is_unk = unknown.is_some_and(|u| u[col]);
+                    if !is_unk && v == 0.0 {
+                        continue;
+                    }
                     let cu = cid as usize;
-                    leader_stamp[cu] = stamp;
-                    leader_bits[cu] = canonical_f64_bits(v);
-                } else {
-                    any_cand = true;
+                    let bits = canonical_f64_bits(v);
+                    if leader_stamp[cu] != cur_stamp || leader_bits[cu] != bits {
+                        mismatch[col].store(true, Ordering::Relaxed);
+                    }
                 }
             }
-            if !any_cand {
-                continue;
-            }
-            for p in p0..p1 {
-                let col = indices[p].as_usize();
-                let cid = cluster_id[col];
-                if cid < 0 || is_leader[col] {
-                    continue;
-                }
-                if mismatch[col].load(Ordering::Relaxed) {
-                    continue;
-                }
-                let v = data[p].to_f64();
-                let is_unk = unknown.is_some_and(|u| u[col]);
-                if !is_unk && v == 0.0 {
-                    continue;
-                }
-                let cu = cid as usize;
-                let bits = canonical_f64_bits(v);
-                if leader_stamp[cu] != stamp || leader_bits[cu] != bits {
-                    mismatch[col].store(true, Ordering::Relaxed);
-                }
-            }
-        }
-    };
+        };
 
     if data.len() >= PARALLEL_THRESHOLD && n_blocks > 1 {
-        (0..n_blocks).into_par_iter().for_each(verify_block);
-    } else {
+        (0..n_blocks).into_par_iter().for_each_init(
+            || (vec![0_u32; n_clusters], vec![0_u64; n_clusters], 0_u32),
+            verify_block,
+        );
+    } else if n_blocks > 0 {
+        let mut scratch = (vec![0_u32; n_clusters], vec![0_u64; n_clusters], 0_u32);
         for b in 0..n_blocks {
-            verify_block(b);
+            verify_block(&mut scratch, b);
         }
     }
 }
@@ -4003,11 +4067,21 @@ pub(crate) fn find_duplicate_columns_csr<'py>(
 
         let mut groups: std::collections::HashMap<DupKey, Vec<usize>> =
             std::collections::HashMap::new();
+        let scope_ref: Option<&[i32]> = scope_s.as_deref();
         for (j, fp) in fps.iter().enumerate() {
             if fp.nnz == 0 {
                 continue;
             }
-            let sc = scope_s.as_deref().map_or(0, |s| s[j]);
+            let sc = match scope_ref {
+                Some(s) => {
+                    let v = s[j];
+                    if v < 0 {
+                        continue;
+                    }
+                    v
+                }
+                None => 0,
+            };
             let uk = unk_ref.is_some_and(|u| u[j]);
             groups
                 .entry(DupKey(sc, uk, fp.nnz, fp.h1, fp.h2, fp.x1))

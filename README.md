@@ -81,8 +81,8 @@ pip install "prognos[lightgbm,plots]"
 |---|---|---|
 | *(core)* | DuckDB, Eunomia, data model, evaluation, reports, exports, R PLP & MEDS bridges | `pip install prognos` |
 | `cyclops` | `LogisticRegression` (lasso/ridge) & `CoxRegression` | Linux/macOS — install `ohdsi-cyclops` from `OHDSI/Cyclops@develop` until PyPI wheels publish |
-| `xgboost` | `XGBoost` gradient-boosted trees | Cross-platform (Linux, macOS, Windows) |
-| `lightgbm` | `LightGBM` gradient-boosted trees | Cross-platform (Linux, macOS, Windows) |
+| `xgboost` | `XGBoost` & `SurvivalXGBoost` gradient-boosted trees | Cross-platform (Linux, macOS, Windows) |
+| `lightgbm` | `LightGBM` & `SurvivalLightGBM` gradient-boosted trees | Cross-platform (Linux, macOS, Windows) |
 | `torch` | `MLP`, `ResNet`, `Transformer` neural networks | CPU and CUDA GPU |
 | `sklearn` | `SklearnClassifier` adapter for local scikit-learn classifiers | Local use only (not serialized across sites) |
 | `plots` | Standard plots and figures embedded in HTML reports (`matplotlib`) | ROC, PR, calibration, decision curve, subgroups, forest |
@@ -125,7 +125,7 @@ small-cell-suppressed export (`export/`).
 | `setLassoLogisticRegression(...)` | `pg.LogisticRegression(penalty="lasso")` (or `interactions=True` for screened pairwise interactions) |
 | `setGradientBoostingMachine(...)` | `pg.XGBoost(...)` |
 | `setLightGBM(...)` | `pg.LightGBM(...)` |
-| `setCoxModel(...)` | `pg.CoxRegression(...)` |
+| `setCoxModel(...)` | `pg.CoxRegression(...)` (or `interactions=True` for survival-native screened interactions) |
 | `createDefaultSplitSetting(...)` | `pg.Split(test_fraction=0.25, folds=3)` *(always person-grouped & outcome-stratified)* |
 | `runPlp(...)` | `pg.develop(problem, cdm, ...)` |
 | `externalValidateDbPlp(...)` | `pg.validate(model, cdm, ...)` |
@@ -143,7 +143,7 @@ paired splits to `MEDS-Tab` / `MEDS-DEV` and importing MEDS predictions back for
 | Area | Highlights |
 |---|---|
 | **Databases & cohorts** | DuckDB, PostgreSQL, SQL Server, and Databricks; OMOP SQL optimization; pre-built cohorts and ATLAS Circe JSON (`Cohort.from_file`). |
-| **Models & published scores** | `LogisticRegression`, `CoxRegression`, `XGBoost`, `LightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier`, `Model.from_coefficients`, and `prognos.extend`. |
+| **Models & published scores** | `LogisticRegression`, `CoxRegression`, `XGBoost`, `LightGBM`, `SurvivalXGBoost`, `SurvivalLightGBM`, `MLP`, `ResNet`, `Transformer`, `SklearnClassifier`, `Model.from_coefficients`, and `prognos.extend`. |
 | **Evaluation & TRIPOD+AI reports** | Binary (including `log_loss`) and survival metrics, person-clustered bootstrap or fast analytical CIs (`ci="analytical"`), Riley/PROBAST design diagnostics, `matplotlib` plots, and self-contained HTML reports (including standalone `Evaluation.report`). |
 | **External validation & privacy** | `validate`, cross-fitted `recalibrate` (for `ValidationResult` or bare `Predictions`), zero-pickle shareable models, and small-cell suppression on every export. |
 | **Large-scale studies & HPC** | `count_population` screening, `Study.grid(..., seeds=..., validations=...)`, `Study.nested_cv`, `Study.learning_curve`, `pg.prepare` fold sharing, lock-free Parquet `StudyLedger`, parallel `workers=`, two-phase HPC CLI (`--extract-only` / `--cache-only --shard K/N`), and `prognos export`. |

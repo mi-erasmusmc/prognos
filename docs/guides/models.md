@@ -12,6 +12,8 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
 | `pg.CoxRegression` | Survival | `cyclops` | `pg.preprocessing.linear()` *(optional `interactions=True`)* | Yes |
 | `pg.XGBoost` | Binary | `xgboost` | Rare removal *(native `NaN` handling)* | Yes |
 | `pg.LightGBM` | Binary | `lightgbm` | Rare removal *(native `NaN` handling)* | Yes |
+| `pg.SurvivalXGBoost` | Survival | `xgboost` | Rare removal *(native `NaN` handling)* | Yes |
+| `pg.SurvivalLightGBM` | Survival | `lightgbm` | Rare removal *(native `NaN` handling)* | Yes |
 | `pg.MLP` / `pg.ResNet` | Binary | `torch` | Rare removal, Normalize, Impute | Yes |
 | `pg.Transformer` | Binary | `torch` | Rare removal, Normalize, Impute | Yes |
 | `pg.SklearnClassifier` | Binary | `sklearn` | None *(pass `preprocessing=...` if needed)* | **Local only** |
@@ -44,7 +46,9 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
 
     Both tree backends hold out 10% of each fold's training people (strictly by `person_id`) for
     early stopping, keep binary covariates sparse, preserve missing measurement values natively,
-    and save pure JSON/text models without pickle:
+    and save pure JSON/text models without pickle. For time-to-event survival outcomes, use
+    `pg.SurvivalXGBoost` (`method="discrete" | "poisson" | "cox"`) or `pg.SurvivalLightGBM`
+    (`method="discrete" | "poisson"`):
 
     ```python
     import prognos as pg
@@ -169,7 +173,7 @@ result = pg.develop(
 ```
 
 `Tuning.metric` accepts `"auto"` (log-likelihood), `"auroc"`, `"auprc"`, `"brier"`, `"log_loss"`,
-`"c_index"`, and `"c_index_uno"`. `RemoveRareCovariates` also accepts an absolute patient-count
+`"c_index"`, `"c_index_uno"`, and `"integrated_brier"`. `RemoveRareCovariates` also accepts an absolute patient-count
 threshold via `min_count=` (for example `RemoveRareCovariates(min_count=10)`, which defaults
 `min_fraction=0.0`). Pass `preprocessing=[]` to disable preprocessing completely.
 

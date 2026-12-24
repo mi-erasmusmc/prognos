@@ -63,6 +63,7 @@ from prognos.extend import (
     FittedEstimator,
     FittedStep,
     LinearWeights,
+    OutcomeType,
     PreparedFit,
     PreparedFold,
     PreparedTraining,
@@ -656,6 +657,26 @@ def _align_features_to_reference(raw: Features, target_reference: pa.Table) -> F
     return Features.from_csr(aligned_csr, target_reference, row_ids=raw.row_ids)
 
 
+def _with_fit_context(
+    training: TrainingData,
+    *,
+    seed: int,
+    threads: int,
+    outcome_type: OutcomeType,
+) -> TrainingData:
+    """Return ``training`` with updated fit seed, threads, and estimator ``outcome_type``."""
+    val = training.validation
+    if val is not None and val.outcome_type != outcome_type:
+        val = dataclasses.replace(val, outcome_type=outcome_type)
+    return dataclasses.replace(
+        training,
+        validation=val,
+        seed=seed,
+        threads=threads,
+        outcome_type=outcome_type,
+    )
+
+
 class PreparedSplit:
     """Pre-sliced, preprocessed folds and full training set reused across multiple estimators.
 
@@ -677,6 +698,7 @@ class PreparedSplit:
         "_input_reference",
         "_lightgbm_entries",
         "_lightgbm_prepared",
+        "_outcome_type",
         "_owns_test_set",
         "_partition",
         "_preprocessing",
@@ -713,10 +735,12 @@ class PreparedSplit:
         test_set: PreparedTestSet | None,
         owns_test_set: bool,
         cache_backends: bool,
+        outcome_type: OutcomeType = "binary",
     ) -> None:
         self._data = data
         self._partition = partition
         self._preprocessing = preprocessing
+        self._outcome_type: OutcomeType = outcome_type
         self._seed = seed
         self._threads = threads
         self._tier = tier
@@ -807,6 +831,11 @@ class PreparedSplit:
     def preprocessing(self) -> tuple[PreprocessingStep, ...]:
         """The preprocessing pipeline materialized by this prepared split."""
         return self._preprocessing
+
+    @property
+    def outcome_type(self) -> OutcomeType:
+        """The outcome type used when fitting preprocessing for this prepared split."""
+        return self._outcome_type
 
     @property
     def seed(self) -> int:
@@ -1048,10 +1077,11 @@ class PreparedSplit:
                 final_estimator = final_estimator._with_rounds(selected_rounds)
 
         # Final fit on pre-computed full_train (NEVER warm-started across fits — ADR 0018!)
-        final_td = dataclasses.replace(
+        final_td = _with_fit_context(
             training.full_train,
             seed=derive_seed(seed, "fit.final.estimator"),
             threads=threads,
+            outcome_type=type(final_estimator).outcome_type,
         )
         fitted_estimator = self._fit_on_full(final_estimator, final_td)
         if outcome_type == "survival" and model_horizons:
@@ -1125,18 +1155,21 @@ class PreparedSplit:
 
         try:
             preprepared: list[_PreparedFold] = []
+            est_outcome_type = type(estimator).outcome_type
             for fold in training.folds:
                 k = fold.fold_index
                 fit_seed = derive_seed(seed, f"fit.fold_{k}.estimator")
                 if fraction > 0:
                     val_seed = derive_seed(seed, f"fit.fold_{k}.validation_rows")
-                    td = dataclasses.replace(
-                        fold.validation_split(fraction, val_seed),
-                        seed=fit_seed,
-                        threads=threads,
-                    )
+                    base_td = fold.validation_split(fraction, val_seed)
                 else:
-                    td = dataclasses.replace(fold.train, seed=fit_seed, threads=threads)
+                    base_td = fold.train
+                td = _with_fit_context(
+                    base_td,
+                    seed=fit_seed,
+                    threads=threads,
+                    outcome_type=est_outcome_type,
+                )
                 f_mat = td.features.to_csr()
                 f_start = prior_scale_start(f_mat, penalty)
                 f_null = (
@@ -1265,14 +1298,17 @@ class PreparedSplit:
                     fit_seed = derive_seed(seed, f"fit.fold_{k}.estimator")
                     val_seed = derive_seed(seed, f"fit.fold_{k}.validation_rows")
                     with cm_cyclops, cm_boost, cm_lgb:
-                        if val_frac > 0:
-                            td = dataclasses.replace(
-                                fold.validation_split(val_frac, val_seed),
-                                seed=fit_seed,
-                                threads=threads,
-                            )
-                        else:
-                            td = dataclasses.replace(fold.train, seed=fit_seed, threads=threads)
+                        base_td = (
+                            fold.validation_split(val_frac, val_seed)
+                            if val_frac > 0
+                            else fold.train
+                        )
+                        td = _with_fit_context(
+                            base_td,
+                            seed=fit_seed,
+                            threads=threads,
+                            outcome_type=type(est).outcome_type,
+                        )
                         try:
                             fitted = est.fit(td)
                         except DataError as error:
@@ -1352,14 +1388,15 @@ class PreparedSplit:
                         continue
                     est = cand.estimator
                     val_frac = float(type(est).validation_fraction)
-                    if val_frac > 0:
-                        td = dataclasses.replace(
-                            fold.validation_split(val_frac, val_seed),
-                            seed=fit_seed,
-                            threads=threads,
-                        )
-                    else:
-                        td = dataclasses.replace(fold.train, seed=fit_seed, threads=threads)
+                    base_td = (
+                        fold.validation_split(val_frac, val_seed) if val_frac > 0 else fold.train
+                    )
+                    td = _with_fit_context(
+                        base_td,
+                        seed=fit_seed,
+                        threads=threads,
+                        outcome_type=type(est).outcome_type,
+                    )
                     try:
                         fitted = est.fit(td)
                     except DataError as error:
@@ -1536,6 +1573,7 @@ def prepare(
     *,
     preprocessing: Sequence[PreprocessingStep] | None = None,
     for_estimator: Estimator | None = None,
+    outcome_type: OutcomeType | None = None,
     test_set: PreparedTestSet | None = None,
     seed: int = 0,
     threads: int = 1,
@@ -1556,6 +1594,10 @@ def prepare(
             Mutually exclusive with ``for_estimator``.
         for_estimator: Estimator whose ``default_preprocessing()`` should be materialized.
             Mutually exclusive with ``preprocessing``.
+        outcome_type: Outcome type (``"binary"`` or ``"survival"``) passed to outcome-aware
+            preprocessing steps such as `ScreenedInteractions`. Defaults to
+            ``type(for_estimator).outcome_type`` when ``for_estimator`` is given, or
+            ``"binary"`` when ``preprocessing`` is given.
         test_set: Optional task-level `PreparedTestSet` shared across multiple learning-curve
             budgets or orderings (not closed when this `PreparedSplit` closes).
         seed: Base seed for deterministic preprocessing steps.
@@ -1572,7 +1614,8 @@ def prepare(
 
     Raises:
         SpecError: If neither or both of ``preprocessing`` and ``for_estimator`` are given,
-            or if any step is invalid.
+            if ``outcome_type`` is invalid or conflicts with ``for_estimator``, or if any
+            step is invalid.
         DataError: If ``partition`` does not belong to ``data`` or training has no outcomes.
     """
     from prognos._model import _check_partition
@@ -1584,22 +1627,46 @@ def prepare(
     if test_set is not None:
         expect(test_set, PreparedTestSet, function="prepare", argument="test_set")
         test_set._require_open()
+    if outcome_type is not None and outcome_type not in ("binary", "survival"):
+        raise SpecError(
+            message(
+                f"Unknown outcome_type: {outcome_type!r}.",
+                "prepare() supports 'binary' or 'survival' outcome_type.",
+                "Pass outcome_type='binary', outcome_type='survival', or omit it.",
+                outcome_type,
+            )
+        )
 
     if (preprocessing is None) == (for_estimator is None):
         raise SpecError(
             message(
                 "prepare() requires exactly one of preprocessing or for_estimator.",
                 "Different model families use different default preprocessing (for example "
-                "LogisticRegression uses Normalize and Impute, whereas XGBoost does not), "
-                "so leaving preprocessing unspecified would be ambiguous.",
+                "LogisticRegression uses prognos.preprocessing.linear(), whereas XGBoost does "
+                "not), so leaving preprocessing unspecified would be ambiguous.",
                 "Pass preprocessing=[...] (or preprocessing=() for none), or pass "
                 "for_estimator=pg.LogisticRegression().",
                 {"preprocessing": preprocessing, "for_estimator": for_estimator},
             )
         )
-    prep_outcome_type = type(for_estimator).outcome_type if for_estimator is not None else "binary"
+    prep_outcome_type: OutcomeType
     if for_estimator is not None:
         expect(for_estimator, Estimator, function="prepare", argument="for_estimator")
+        est_outcome_type: OutcomeType = type(for_estimator).outcome_type
+        if outcome_type is not None and est_outcome_type != outcome_type:
+            raise SpecError(
+                message(
+                    f"outcome_type={outcome_type!r} conflicts with "
+                    f"{type(for_estimator).__name__} (outcome_type={est_outcome_type!r}).",
+                    "prepare() uses the estimator's outcome type when for_estimator is given.",
+                    f"Omit outcome_type or pass outcome_type={est_outcome_type!r}.",
+                    {
+                        "for_estimator": type(for_estimator).__name__,
+                        "outcome_type": outcome_type,
+                    },
+                )
+            )
+        prep_outcome_type = est_outcome_type
         steps = tuple(for_estimator.default_preprocessing())
     else:
         assert preprocessing is not None
@@ -1614,6 +1681,7 @@ def prepare(
             )
         for step in preprocessing:
             expect(step, PreprocessingStep, function="prepare", argument="preprocessing")
+        prep_outcome_type = outcome_type if outcome_type is not None else "binary"
         steps = tuple(preprocessing)
 
     population = data.population
@@ -1779,4 +1847,5 @@ def prepare(
         test_set=test_set,
         owns_test_set=False,
         cache_backends=cache_backends,
+        outcome_type=prep_outcome_type,
     )

@@ -691,10 +691,10 @@ def linear(
     Steps:
 
     1. ``RemoveRareCovariates(min_fraction, min_count)``
-    2. ``RemoveRedundantCovariates(one_hot=False, duplicates=True)`` (drops constant
-       columns and exact-duplicate collinear ancestors while keeping symmetric one-hot
-       levels for L1 regularisation)
-    3. ``PresenceIndicators(columns="all")``
+    2. ``PresenceIndicators(columns="all")``
+    3. ``RemoveRedundantCovariates(one_hot=False, duplicates=True)`` (drops constant
+       columns, exact-duplicate collinear ancestors, and redundant presence/recorded
+       indicators while keeping symmetric one-hot levels for L1 regularisation)
     4. ``LogTransform(columns="counts")``
     5. ``Normalize(method="robust")`` (centres missing measurements at ``0`` without
        dense imputation)
@@ -718,8 +718,8 @@ def linear(
     """
     steps: list[PreprocessingStep] = [
         RemoveRareCovariates(min_fraction=min_fraction, min_count=min_count),
-        RemoveRedundantCovariates(one_hot=False, duplicates=True),
         PresenceIndicators(columns="all"),
+        RemoveRedundantCovariates(one_hot=False, duplicates=True),
         LogTransform(columns="counts"),
         Normalize(method="robust"),
         QuantileSplines(bins=spline_bins, columns="continuous"),
@@ -753,6 +753,7 @@ def linear_max(
     min_z: float = 2.8,
     min_joint_count: int = 30,
     scale: float = 1.0,
+    outcome_type: Literal["auto", "binary", "survival"] = "auto",
 ) -> tuple[PreprocessingStep, ...]:
     """Return `linear` with `ScreenedInteractions` enabled for maximum linear accuracy.
 
@@ -766,9 +767,10 @@ def linear_max(
         min_z: Passed to `ScreenedInteractions`. Default ``2.8``.
         min_joint_count: Passed to `ScreenedInteractions`. Default ``30``.
         scale: Passed to `ScreenedInteractions`. Default ``1.0``.
+        outcome_type: Passed to `ScreenedInteractions`. Default ``"auto"``.
 
     Returns:
-        The six-step linear preprocessing pipeline ending with `ScreenedInteractions`.
+        The seven-step linear preprocessing pipeline ending with `ScreenedInteractions`.
     """
     return linear(
         min_fraction=min_fraction,
@@ -781,6 +783,7 @@ def linear_max(
             min_z=min_z,
             min_joint_count=min_joint_count,
             scale=scale,
+            outcome_type=outcome_type,
         ),
     )
 

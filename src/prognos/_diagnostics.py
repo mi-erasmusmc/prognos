@@ -500,6 +500,7 @@ def diagnose_for_outcome(
             pop_row_ids=pop_row_ids,
             hide_counts=hide,
             preprocessing=preprocessing,
+            outcome_type=outcome_type,
             n_post_preprocessing=n_post_preprocessing,
         ),
         _overall_risk(outcome, train_pos, hide_counts=hide),
@@ -588,6 +589,7 @@ def _left_by_preprocessing(
     *,
     train_pos: NDArray[np.int64] | None = None,
     pop_row_ids: NDArray[np.int64] | None = None,
+    outcome_type: OutcomeType = "binary",
 ) -> int:
     """Count the covariates that the preprocessing leaves, fitted on the training rows."""
     from prognos._fitting import fit_steps
@@ -618,6 +620,7 @@ def _left_by_preprocessing(
         validation=None,
         seed=derive_seed(0, "fit.final.preprocessing"),
         threads=1,
+        outcome_type=outcome_type,
     )
     _, transformed = fit_steps(tuple(preprocessing), training)
     return int(transformed.shape[1])
@@ -672,6 +675,7 @@ def _events_per_parameter(
     pop_row_ids: NDArray[np.int64] | None = None,
     hide_counts: bool = False,
     preprocessing: Sequence[PreprocessingStep] | None = None,
+    outcome_type: OutcomeType = "binary",
     n_post_preprocessing: int | None = None,
 ) -> Check:
     check_id = "sample_size.events_per_parameter"
@@ -696,7 +700,13 @@ def _events_per_parameter(
         which = f"candidate covariates left by the preprocessing fitted {where}"
     elif preprocessing is not None:
         p = _left_by_preprocessing(
-            data, outcome, train, preprocessing, train_pos=train_pos, pop_row_ids=pop_row_ids
+            data,
+            outcome,
+            train,
+            preprocessing,
+            train_pos=train_pos,
+            pop_row_ids=pop_row_ids,
+            outcome_type=outcome_type,
         )
         which = f"candidate covariates left by the preprocessing fitted {where}"
     elif train is not None:

@@ -79,10 +79,10 @@ def test_screen_interactions_var_weights_prevents_rare_outcome_zero_event_inflat
     y[200:210] = 1.0  # 10 events inside pair (2, 3)
 
     dense = np.zeros((n_rows, 4), dtype=np.float64)
-    dense[0:100, 0] = 1.0
-    dense[0:100, 1] = 1.0
-    dense[200:300, 2] = 1.0
-    dense[200:300, 3] = 1.0
+    dense[0:150, 0] = 1.0
+    dense[50:200, 1] = 1.0  # 100 joint rows [50:150], non-subset overlap
+    dense[150:300, 2] = 1.0
+    dense[200:350, 3] = 1.0  # 100 joint rows [200:300], non-subset overlap
     mat = csr_matrix(dense)
 
     resid = y - p
@@ -196,8 +196,8 @@ def test_screened_interactions_spec_validation_and_codec_round_trip() -> None:
 def test_preprocessing_presets_and_interactions_conflict_guards() -> None:
     assert linear() == (
         RemoveRareCovariates(min_fraction=0.001),
-        RemoveRedundantCovariates(one_hot=False, duplicates=True),
         PresenceIndicators(columns="all"),
+        RemoveRedundantCovariates(one_hot=False, duplicates=True),
         LogTransform(columns="counts"),
         Normalize(method="robust"),
         QuantileSplines(bins=8, columns="continuous"),
@@ -205,6 +205,10 @@ def test_preprocessing_presets_and_interactions_conflict_guards() -> None:
     assert not any(isinstance(s, Impute) for s in linear())
     assert linear(interactions=True) == (*linear(), ScreenedInteractions())
     assert linear_max(max_pairs=25) == (*linear(), ScreenedInteractions(max_pairs=25))
+    assert linear_max(outcome_type="survival") == (
+        *linear(),
+        ScreenedInteractions(outcome_type="survival"),
+    )
     assert plp() == (RemoveRareCovariates(min_fraction=0.001), Normalize(method="max"))
     assert plp(remove_redundant=True) == (
         RemoveRareCovariates(min_fraction=0.001),
@@ -877,6 +881,421 @@ def test_cox_regression_interactions_e2e_save_load_report_and_prepare(tmp_path: 
     with pg.prepare(
         pdata, part, for_estimator=pg.CoxRegression(interactions=True), seed=7, threads=1
     ) as prep:
+        assert prep.outcome_type == "survival"
         m_prep = pg.fit(pg.CoxRegression(interactions=True, variance=0.1), prep, seed=7)
     assert isinstance(m_prep.estimator, pg.CoxRegression)
     assert m_prep.estimator.interactions is True
+
+
+# --- Review-round regression tests (Rust guards, parity, ranking, PreparedSplit, Study) ----
+
+
+def test_screen_interactions_csr_validation_subset_and_exclude_group() -> None:
+    native = native_module()
+    assert native is not None
+
+    n_rows = 200
+    empty = np.empty(0, dtype=np.int64)
+    # Col 0 (binary 0:120), Col 1 (binary subset 0:60 -> x0*x1 == x1!),
+    # Col 2 (binary non-subset 40:140 -> 80 overlap with col 0),
+    # Col 3 (continuous subset 0:60 with values 2.5 -> x0*x3 == x3!),
+    # Col 4 (continuous non-subset 40:140 with values 2.5).
+    dense = np.zeros((n_rows, 5), dtype=np.float64)
+    dense[0:120, 0] = 1.0
+    dense[0:60, 1] = 1.0
+    dense[40:140, 2] = 1.0
+    dense[0:60, 3] = 2.5
+    dense[40:140, 4] = 2.5
+    mat = csr_matrix(dense)
+
+    resid = np.where(np.arange(n_rows) < 100, 0.8, -0.2)
+    var_w = np.full(n_rows, 0.2, dtype=np.float64)
+    demo_c = np.array([0], dtype=np.int64)
+    demo_t = np.array([1, 2, 3, 4], dtype=np.int64)
+    resid_t = np.array([0, 1, 2, 3, 4], dtype=np.int64)
+
+    da, db, ra, rb, _ = native.screen_interactions_csr(
+        mat.indptr, mat.indices, mat.data, 5, demo_c, demo_t, resid_t, resid, 30, 0.0, 20, var_w
+    )
+    demo_pairs = set(zip(da.tolist(), db.tolist(), strict=True))
+    resid_pairs = set(zip(ra.tolist(), rb.tolist(), strict=True))
+    # Binary-subset exact duplicates (0, 1) and (0, 3) must be rejected in BOTH pools
+    assert (0, 1) not in demo_pairs and (0, 3) not in demo_pairs
+    assert (0, 1) not in resid_pairs and (0, 3) not in resid_pairs
+    assert (0, 2) in demo_pairs and (0, 4) in demo_pairs
+
+    # exclude_group skips pairs sharing the same non-negative group while keeping -1 ungrouped
+    eg = np.array([7, -1, 7, -1, -1], dtype=np.int64)
+    da2, db2, ra2, rb2, _ = native.screen_interactions_csr(
+        mat.indptr,
+        mat.indices,
+        mat.data,
+        5,
+        demo_c,
+        demo_t,
+        resid_t,
+        resid,
+        30,
+        0.0,
+        20,
+        var_w,
+        eg,
+    )
+    assert (0, 2) not in set(zip(da2.tolist(), db2.tolist(), strict=True))
+    assert (0, 4) in set(zip(da2.tolist(), db2.tolist(), strict=True))
+    assert (0, 2) not in set(zip(ra2.tolist(), rb2.tolist(), strict=True))
+
+    # Validation: non-finite min_z, negative/inf var_weights, and exclude_group length mismatch
+    with pytest.raises(ValueError, match="min_z"):
+        native.screen_interactions_csr(
+            mat.indptr, mat.indices, mat.data, 5, empty, empty, resid_t, resid, 30, float("nan"), 5
+        )
+    bad_vw = var_w.copy()
+    bad_vw[0] = -0.1
+    with pytest.raises(ValueError, match="var_weights"):
+        native.screen_interactions_csr(
+            mat.indptr, mat.indices, mat.data, 5, empty, empty, resid_t, resid, 30, 1.0, 5, bad_vw
+        )
+    with pytest.raises(ValueError, match="exclude_group"):
+        native.screen_interactions_csr(
+            mat.indptr,
+            mat.indices,
+            mat.data,
+            5,
+            empty,
+            empty,
+            resid_t,
+            resid,
+            30,
+            1.0,
+            5,
+            var_w,
+            np.zeros(3, dtype=np.int64),
+        )
+
+    # Overflowing den_sq (+inf) with min_z=0.0 must be rejected rather than returning z=0.0
+    ov = np.zeros((40, 2), dtype=np.float64)
+    ov[0:35, 0] = 1e160
+    ov[0:35, 1] = 2.0
+    ov_mat = csr_matrix(ov)
+    _, _, ora, orb, _ = native.screen_interactions_csr(
+        ov_mat.indptr,
+        ov_mat.indices,
+        ov_mat.data,
+        2,
+        empty,
+        empty,
+        np.array([0, 1], dtype=np.int64),
+        np.ones(40, dtype=np.float64),
+        30,
+        0.0,
+        5,
+        np.ones(40, dtype=np.float64),
+    )
+    assert ora.size == 0 and orb.size == 0
+
+    # find_duplicate_columns_csr skips columns with negative col_scope (-1)
+    dup_m = csr_matrix(np.array([[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float64))
+    is_dup = native.find_duplicate_columns_csr(
+        dup_m.indptr,
+        dup_m.indices,
+        dup_m.data,
+        4,
+        np.array([0, 1, 2, 3], dtype=np.int64),
+        None,
+        np.array([-1, -1, 0, 0], dtype=np.int32),
+    )
+    assert is_dup.tolist() == [False, False, False, True]
+
+
+def test_remove_redundant_one_hot_duplicates_parity_nan_and_ranking() -> None:
+    # 1. Exact Rust vs Python parity when one_hot=True AND duplicates=True
+    ref = _make_ref(
+        [
+            {"covariate_id": 1, "name": "grp_a", "analysis": "Grp", "is_binary": True},
+            {"covariate_id": 2, "name": "grp_a_dup", "analysis": "Grp", "is_binary": True},
+            {"covariate_id": 3, "name": "grp_b", "analysis": "Grp", "is_binary": True},
+            {"covariate_id": 10, "name": "other_b", "analysis": "Other", "is_binary": True},
+        ]
+    )
+    # Case A: dup inside 1-hot group (cols 1 == 2, and 1 + 3 == 1 in every row)
+    mat_a = csr_matrix(np.array([[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 1, 1]], dtype=np.float64))
+    f_a = Features.from_csr(mat_a, ref, row_ids=np.arange(3, dtype=np.int64))
+    assert f_a.to_csr().has_canonical_format is True
+    rust_a = set(
+        fit_remove_redundant(f_a, one_hot=True, duplicates=True).state()["removed_covariate_ids"]
+    )
+    with patch("prognos._backends.steps.native_module", return_value=None):
+        py_a = set(
+            fit_remove_redundant(f_a, one_hot=True, duplicates=True).state()[
+                "removed_covariate_ids"
+            ]
+        )
+    assert rust_a == py_a == {2, 3}
+
+    # Case B: dup across groups (col 10 duplicates col 3; col 10 wins by rank or loses cleanly)
+    ref_b = _make_ref(
+        [
+            {"covariate_id": 1, "name": "other_b", "analysis": "Other", "is_binary": True},
+            {"covariate_id": 10, "name": "grp_a", "analysis": "Grp", "is_binary": True},
+            {"covariate_id": 11, "name": "grp_b", "analysis": "Grp", "is_binary": True},
+        ]
+    )
+    mat_b = csr_matrix(np.array([[0, 1, 0], [1, 0, 1], [1, 0, 1]], dtype=np.float64))
+    f_b = Features.from_csr(mat_b, ref_b, row_ids=np.arange(3, dtype=np.int64))
+    rust_b = set(
+        fit_remove_redundant(f_b, one_hot=True, duplicates=True).state()["removed_covariate_ids"]
+    )
+    with patch("prognos._backends.steps.native_module", return_value=None):
+        py_b = set(
+            fit_remove_redundant(f_b, one_hot=True, duplicates=True).state()[
+                "removed_covariate_ids"
+            ]
+        )
+    assert rust_b == py_b == {11}
+
+    # 2. NaN sign/payload canonicalization parity in _find_duplicate_columns_python
+    pos_nan = np.frombuffer(b"\x00\x00\x00\x00\x00\x00\xf8\x7f", dtype="<f8")[0]
+    neg_nan = np.frombuffer(b"\x00\x00\x00\x00\x00\x00\xf8\xff", dtype="<f8")[0]
+    nan_mat = csr_matrix(np.array([[pos_nan, neg_nan], [1.0, 1.0]], dtype=np.float64))
+    ranks = np.array([0, 1], dtype=np.int64)
+    py_nan = _find_duplicate_columns_python(nan_mat, ranks, None)
+    assert py_nan.tolist() == [False, True]
+
+    # 3. Ranking: Demographics > windowed clinical, raw Concepts > PresenceIndicators,
+    #    MeasurementValues tie-break last < mean < min < max
+    mv_last = analysis_identity(
+        pg.covariates.MeasurementValues(window=Window(-30, -1), aggregate="last")
+    )
+    mv_min = analysis_identity(
+        pg.covariates.MeasurementValues(window=Window(-30, -1), aggregate="min")
+    )
+    cond_30 = analysis_identity(Concepts(domain="condition", window=Window(-30, -1), value="count"))
+    ref_r = _make_ref(
+        [
+            {
+                "covariate_id": 500,
+                "name": "sex: female",
+                "analysis": "Demographics",
+                "concept_id": 8532,
+            },
+            {
+                "covariate_id": 100,
+                "name": "cond -30d",
+                "analysis": cond_30,
+                "concept_id": 42,
+                "window_start": -30,
+                "window_end": -1,
+            },
+            {
+                "covariate_id": 10,
+                "name": "present: cond -30d",
+                "analysis": "PresenceIndicators",
+                "concept_id": 42,
+                "window_start": -30,
+                "window_end": -1,
+            },
+            {
+                "covariate_id": 20,
+                "name": "lab min",
+                "analysis": mv_min,
+                "concept_id": 99,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": False,
+            },
+            {
+                "covariate_id": 999,
+                "name": "lab last",
+                "analysis": mv_last,
+                "concept_id": 99,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": False,
+            },
+        ]
+    )
+    mat_r = csr_matrix(
+        np.array(
+            [
+                [1.0, 1.0, 1.0, 5.0, 5.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 7.0, 7.0],
+            ],
+            dtype=np.float64,
+        )
+    )
+    f_r = Features.from_csr(mat_r, ref_r, row_ids=np.arange(3, dtype=np.int64))
+    rem_r = set(
+        fit_remove_redundant(f_r, one_hot=False, duplicates=True).state()["removed_covariate_ids"]
+    )
+    # Demographics (500) beats cond_30 (100) and PresenceIndicators (10);
+    # lab last (999) beats lab min (20).
+    assert 500 not in rem_r and {100, 10}.issubset(rem_r)
+    assert 999 not in rem_r and 20 in rem_r
+
+
+def test_presence_indicators_deduplicates_measurement_aggregates() -> None:
+    aggs = ("count", "last", "min", "max", "mean", "std")
+    rows = []
+    for idx, agg in enumerate(aggs):
+        mv = pg.covariates.MeasurementValues(window=Window(-30, -1), aggregate=agg)
+        rows.append(
+            {
+                "covariate_id": 100 + idx,
+                "name": f"HbA1c ({agg})",
+                "analysis": analysis_identity(mv),
+                "concept_id": 3004410,
+                "unit_concept_id": 8554,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": agg == "count",
+            }
+        )
+    ref = _make_ref(rows)
+    dense = np.array(
+        [
+            [2.0, 7.1, 6.8, 7.4, 7.1, 0.3],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 6.2, 6.2, 6.2, 6.2, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    # Row 1 absent in CSR (only rows 0 and 2 have measurements)
+    mat = csr_matrix(dense)
+    feats = Features.from_csr(mat, ref, row_ids=np.arange(3, dtype=np.int64))
+    fitted = fit_presence_indicators(feats, columns="all")
+    inds = fitted.state()["indicators"]
+    assert len(inds) == 1
+    assert inds[0]["source_covariate_id"] == 101  # 'last' preferred deterministically
+
+
+@pytest.mark.cyclops
+def test_prepared_split_study_diagnose_report_and_bridge_review_fixes(tmp_path: Path) -> None:
+    pytest.importorskip("cyclops")
+    from prognos.bridge import plp as plp_bridge
+
+    with pg.eunomia() as db:
+        prob = pg.Problem(
+            target=pg.Cohort(1),
+            outcome=pg.Cohort(3),
+            time_at_risk=pg.TimeAtRisk(1, 365),
+            incomplete_follow_up="keep",
+        )
+        pdata = pg.extract(prob, db, covariates=pg.Covariates.default())
+
+    part = pg.split(pdata, pg.Split(test_fraction=0.25, folds=2), seed=5)
+
+    # 1. prepare() validation: class instead of instance -> SpecError (not AttributeError)
+    with pytest.raises(SpecError, match="Estimator"):
+        pg.prepare(pdata, part, for_estimator=pg.LogisticRegression)  # type: ignore[arg-type]
+    with pytest.raises(SpecError, match="outcome_type"):
+        pg.prepare(pdata, part, preprocessing=linear(), outcome_type="invalid")  # type: ignore[arg-type]
+    with pytest.raises(SpecError, match="outcome_type"):
+        pg.prepare(pdata, part, for_estimator=pg.CoxRegression(), outcome_type="binary")
+
+    # 2. Cross-outcome_type and missing-ScreenedInteractions PreparedSplit guards
+    with pg.prepare(
+        pdata, part, for_estimator=pg.LogisticRegression(interactions=True), seed=5, threads=1
+    ) as prep_lr:
+        assert prep_lr.outcome_type == "binary"
+        with pytest.raises(SpecError, match="outcome_type"):
+            pg.fit(pg.CoxRegression(interactions=True, variance=0.1), prep_lr, seed=5)
+    with pg.prepare(
+        pdata, part, for_estimator=pg.CoxRegression(interactions=False), seed=5, threads=1
+    ) as prep_no_inter:
+        with pytest.raises(SpecError, match="interactions=True"):
+            pg.fit(pg.CoxRegression(interactions=True, variance=0.1), prep_no_inter, seed=5)
+
+    # 3. Study mixing binary + survival with interactions=True splits them cleanly
+    study = pg.Study(
+        name="mixed_inter_study",
+        analyses=[
+            pg.Analysis(
+                name="lr_inter",
+                problem=prob,
+                covariates=pg.Covariates.default(),
+                estimator=pg.LogisticRegression(interactions=True, variance=0.1),
+                split=pg.Split(test_fraction=0.25, folds=2),
+            ),
+            pg.Analysis(
+                name="cox_inter",
+                problem=prob,
+                covariates=pg.Covariates.default(),
+                estimator=pg.CoxRegression(interactions=True, variance=0.1),
+                horizons=[180, 365],
+                split=pg.Split(test_fraction=0.25, folds=2),
+            ),
+        ],
+    )
+    with pg.eunomia() as db:
+        study_res = pg.run(study, db, threads=1)
+    assert study_res.failures.num_rows == 0
+    assert len(study_res.developments) == 2
+
+    # Also verify diagnose(..., outcome_type="survival") forwards survival outcome_type
+    diag_surv = pg.diagnose(pdata, part, preprocessing=linear_max(), outcome_type="survival")
+    assert diag_surv.checks is not None
+
+    # 4. TRIPOD report includes upstream transform details for ScreenedInteractions operands
+    cox_dev = next(
+        d for d in study_res.developments if isinstance(d.model.estimator, pg.CoxRegression)
+    )
+    html_fp = tmp_path / "cox_tripod.html"
+    cox_dev.report(html_fp)
+    html = html_fp.read_text(encoding="utf-8")
+    assert "product of" in html
+
+    # 5. Uncensored survival cohort succeeds in ScreenedInteractions (n_rows - n_pos < 5)
+    rng = np.random.default_rng(11)
+    n = 120
+    x0 = (rng.random(n) < 0.5).astype(np.float64)
+    x1 = (rng.random(n) < 0.5).astype(np.float64)
+    days = (
+        np.ceil(rng.exponential(scale=100.0 * np.exp(-0.8 * x0 - 0.8 * x1 - 1.5 * x0 * x1)))
+        .astype(np.int64)
+        .clip(1, 365)
+    )
+    ref_u = _make_ref(
+        [
+            {"covariate_id": 1, "name": "a", "is_binary": True},
+            {"covariate_id": 2, "name": "b", "is_binary": True},
+        ]
+    )
+    td_uncens = TrainingData(
+        features=Features.from_csr(
+            csr_matrix(np.column_stack([x0, x1])), ref_u, row_ids=np.arange(n, dtype=np.int64)
+        ),
+        outcome=np.ones(n, dtype=np.bool_),  # 0 censored rows!
+        days_at_risk=days,
+        validation=None,
+        seed=1,
+        threads=1,
+        outcome_type="survival",
+    )
+    fit_u = ScreenedInteractions(
+        demographic_predictors=0, candidate_predictors=2, max_pairs=2, min_z=1.0, min_joint_count=10
+    ).fit(td_uncens)
+    assert isinstance(fit_u, FittedScreenedInteractions)
+
+    # 6. R PLP bridge records dropped note for
+    #    RemoveRedundantCovariates(one_hot=False, duplicates=True)
+    with pg.eunomia() as db:
+        plp_data = pg.extract(prob, db, covariates=pg.Covariates.plp())
+    m_dup = pg.fit(
+        pg.LogisticRegression(variance=0.1),
+        plp_data,
+        pg.split(plp_data, pg.Split(test_fraction=0.25, folds=2), seed=3),
+        preprocessing=[
+            RemoveRareCovariates(),
+            RemoveRedundantCovariates(one_hot=False, duplicates=True),
+            Normalize(method="max"),
+        ],
+        seed=3,
+        threads=1,
+    )
+    export_report = plp_bridge.export_model(m_dup, tmp_path / "plp_dup_export")
+    assert any("RemoveRedundantCovariates" in note for note in export_report.dropped)

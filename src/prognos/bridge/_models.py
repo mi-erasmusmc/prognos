@@ -1129,6 +1129,13 @@ def export_plp_model(
             fitted_step, FittedRemoval
         ):
             do_remove_redund = True
+            if not step_spec.one_hot or step_spec.duplicates:
+                dropped.append(
+                    f"RemoveRedundantCovariates(one_hot={step_spec.one_hot}, "
+                    f"duplicates={step_spec.duplicates}) cannot be distinguished in R "
+                    "preprocessSettings, which only records removeRedundancy=True "
+                    "(one-hot only); the fitted removed covariate IDs were exported accurately"
+                )
             for pg_id in fitted_step.state()["removed_covariate_ids"]:
                 if int(pg_id) in pg_to_fe:
                     deleted_redund.append(pg_to_fe[int(pg_id)][0])

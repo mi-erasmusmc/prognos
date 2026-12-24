@@ -86,9 +86,20 @@ from prognos._split import Partition
 from prognos._split import split as make_partition
 from prognos._validation import ValidationResult
 from prognos.covariates import CohortPresence, Covariates
+from prognos.preprocessing import PreprocessingStep, ScreenedInteractions
 
 if TYPE_CHECKING:
     from prognos._evaluation import Evaluation
+    from prognos.extend import OutcomeType
+
+
+def _prep_depends_on_outcome_type(steps: Sequence[PreprocessingStep]) -> bool:
+    """Return True if any preprocessing step's fit can depend on ``training.outcome_type``."""
+    return any(
+        (isinstance(step, ScreenedInteractions) and step.outcome_type == "auto")
+        or type(step).__module__ != "prognos.preprocessing"
+        for step in steps
+    )
 
 
 _MODULE_NAME = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$")
@@ -310,16 +321,23 @@ def _execute_work_unit(payload: dict[str, Any]) -> dict[str, Any]:
 
     try:
         by_prep: dict[
-            tuple[str, str, int],
+            tuple[str, str, int, OutcomeType | None],
             list[tuple[int, str, Analysis, Any, Path | None, Path | None]],
         ] = defaultdict(list)
         for item in decoded_items:
             filled = item[2]
-            assert filled.split is not None and filled.preprocessing is not None
+            assert (
+                filled.split is not None
+                and filled.preprocessing is not None
+                and filled.estimator is not None
+            )
             pkey = (
                 spec_hash(filled.split),
                 _canonical_hash([spec_hash(s) for s in filled.preprocessing]),
                 filled.seed,
+                filled.estimator.outcome_type
+                if _prep_depends_on_outcome_type(filled.preprocessing)
+                else None,
             )
             by_prep[pkey].append(item)
 
@@ -335,9 +353,13 @@ def _execute_work_unit(payload: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 shared_test_set = None
 
-        for (split_h, _prep_h, prep_seed), prep_group in by_prep.items():
+        for (split_h, _prep_h, prep_seed, _prep_outcome_type), prep_group in by_prep.items():
             rep_filled = prep_group[0][2]
-            assert rep_filled.split is not None and rep_filled.preprocessing is not None
+            assert (
+                rep_filled.split is not None
+                and rep_filled.preprocessing is not None
+                and rep_filled.estimator is not None
+            )
             part_key = (split_h, prep_seed)
             try:
                 if part_key not in part_cache:
@@ -370,6 +392,7 @@ def _execute_work_unit(payload: dict[str, Any]) -> dict[str, Any]:
                         data,
                         part,
                         preprocessing=rep_filled.preprocessing,
+                        outcome_type=rep_filled.estimator.outcome_type,
                         test_set=active_test_set,
                         seed=prep_seed,
                         threads=threads,
@@ -744,9 +767,16 @@ def _run_advanced(
                             spec_hash(filled.split),
                             _canonical_hash([spec_hash(s) for s in filled.preprocessing]),
                             filled.seed,
+                            filled.estimator.outcome_type
+                            if _prep_depends_on_outcome_type(filled.preprocessing)
+                            else None,
                         )
-                        if filled.split is not None and filled.preprocessing is not None
-                        else ("", "", filled.seed),
+                        if (
+                            filled.split is not None
+                            and filled.preprocessing is not None
+                            and filled.estimator is not None
+                        )
+                        else ("", "", filled.seed, None),
                     }
                 )
             for outer_items in by_outer.values():
@@ -768,7 +798,9 @@ def _run_advanced(
         else:
             units_l3: list[tuple[int, str, list[dict[str, Any]]]] = []
             for _, cdir, uitems in all_units_l2:
-                by_p: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
+                by_p: dict[tuple[str, str, int, OutcomeType | None], list[dict[str, Any]]] = (
+                    defaultdict(list)
+                )
                 for it in uitems:
                     by_p[it["_prep_key"]].append(it)
                 for p_items in by_p.values():
@@ -1344,14 +1376,23 @@ def run(
                 part_cache: dict[tuple[str, int], Partition] = {}
                 shared_test_set: PreparedTestSet | None = None
                 try:
-                    by_prep: dict[tuple[str, str, int], list[_PendingItem]] = defaultdict(list)
+                    by_prep: dict[tuple[str, str, int, OutcomeType | None], list[_PendingItem]] = (
+                        defaultdict(list)
+                    )
                     for entry in outer_group:
                         filled = entry[2]
-                        assert filled.split is not None and filled.preprocessing is not None
+                        assert (
+                            filled.split is not None
+                            and filled.preprocessing is not None
+                            and filled.estimator is not None
+                        )
                         pkey = (
                             spec_hash(filled.split),
                             _canonical_hash([spec_hash(s) for s in filled.preprocessing]),
                             filled.seed,
+                            filled.estimator.outcome_type
+                            if _prep_depends_on_outcome_type(filled.preprocessing)
+                            else None,
                         )
                         by_prep[pkey].append(entry)
 
@@ -1368,9 +1409,18 @@ def run(
                         except Exception:
                             shared_test_set = None
 
-                    for (split_h, _prep_h, prep_seed), prep_group in by_prep.items():
+                    for (
+                        split_h,
+                        _prep_h,
+                        prep_seed,
+                        _prep_outcome_type,
+                    ), prep_group in by_prep.items():
                         rep_filled = prep_group[0][2]
-                        assert rep_filled.split is not None and rep_filled.preprocessing is not None
+                        assert (
+                            rep_filled.split is not None
+                            and rep_filled.preprocessing is not None
+                            and rep_filled.estimator is not None
+                        )
                         part_key = (split_h, prep_seed)
                         try:
                             if part_key not in part_cache:
@@ -1409,6 +1459,7 @@ def run(
                                     data,
                                     part,
                                     preprocessing=rep_filled.preprocessing,
+                                    outcome_type=rep_filled.estimator.outcome_type,
                                     test_set=active_test_set,
                                     seed=prep_seed,
                                     threads=threads,

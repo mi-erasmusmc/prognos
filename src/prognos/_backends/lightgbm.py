@@ -24,6 +24,7 @@ from prognos._backends.boosting import (
     _save_tree_covariates,
     _validate_tree_predict,
     _validate_tree_training,
+    _warn_if_omp_throttled,
 )
 from prognos._backends.steps import _absence_is_unknown
 from prognos._errors import DataError, MissingDependencyError, message
@@ -613,6 +614,7 @@ def fit_lightgbm(spec: LightGBM, training: TrainingData) -> LightGBMFitted:
 
     lgb = _lightgbm()
     nthread = int(training.threads)
+    _warn_if_omp_throttled(nthread, check_omp_num_threads=False, backend="LightGBM")
     has_val = training.validation is not None and training.validation.features.n_rows > 0
     val = training.validation if has_val else None
     seed32 = int(training.seed % (2**31 - 1))

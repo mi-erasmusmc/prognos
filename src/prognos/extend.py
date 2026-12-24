@@ -121,6 +121,7 @@ class Features:
 
         matrix = csr_matrix((self._data, self._indices, self._indptr), shape=self.shape, copy=False)
         matrix.has_sorted_indices = True
+        matrix.has_canonical_format = True
         return matrix
 
     def to_arrow(self) -> pa.Table:

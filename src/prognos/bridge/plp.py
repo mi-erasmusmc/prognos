@@ -102,9 +102,14 @@ def export_model(model: Model, path: str | os.PathLike[str]) -> BridgeReport:
     the intercept and coefficients). R FeatureExtraction can produce `Demographics`,
     `Concepts`, `ConceptCounts` (except `device`), `MeasurementValues(aggregate="last")`,
     and `RiskScore` (`charlson`, `chads2`, `cha2ds2_vasc`, `dcsi`), which covers
-    `Covariates.default()`. It cannot produce `Events`, `CohortPresence`, active
-    `Impute()` or `Normalize(method="robust")` preprocessing, points-score models, or
-    custom analyses.
+    `Covariates.plp()`. It cannot export non-regression models (`XGBoost`, `LightGBM`,
+    `SurvivalXGBoost`, `SurvivalLightGBM`, neural networks, `SklearnClassifier`),
+    points-score models, `from_coefficients(..., defaults=...)`, `Events`,
+    `CohortPresence`, custom analyses, or active `Impute()`,
+    `Normalize(method="robust")`, `LogTransform`, `PresenceIndicators`,
+    `QuantileSplines`, or `ScreenedInteractions` preprocessing (such as the default
+    `linear()` / `linear_max()` pipelines; use `Covariates.plp()` and
+    `prognos.preprocessing.plp()` for R PLP export).
 
     Args:
         model: A logistic or Cox regression model.
