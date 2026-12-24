@@ -676,3 +676,207 @@ def test_remove_redundant_duplicates_prefers_leaf_and_narrow_window_and_preserve
     assert _codec.decode(_codec.encode(dup_spec), RemoveRedundantCovariates) == dup_spec
     with pytest.raises(SpecError, match="duplicates must be True or False"):
         RemoveRedundantCovariates(duplicates="yes")  # type: ignore[arg-type]
+
+
+# --- Survival ScreenedInteractions & CoxRegression(interactions=True) -----------------------
+
+
+def test_cox_regression_interactions_spec_codec_and_guards() -> None:
+    cox_default = pg.CoxRegression()
+    assert cox_default.interactions is False
+    assert "interactions" not in _codec.encode(cox_default)
+    assert not any(isinstance(s, ScreenedInteractions) for s in cox_default.default_preprocessing())
+
+    cox_inter = pg.CoxRegression(interactions=True)
+    assert cox_inter.interactions is True
+    enc = _codec.encode(cox_inter)
+    assert enc["interactions"] is True
+    assert _codec.decode(enc, pg.CoxRegression) == cox_inter
+    assert isinstance(cox_inter.default_preprocessing()[-1], ScreenedInteractions)
+
+    with pytest.raises(SpecError, match="CoxRegression interactions must be True or False"):
+        pg.CoxRegression(interactions="yes")  # type: ignore[arg-type]
+
+    # ScreenedInteractions outcome_type validation & omit_if_default codec compatibility
+    assert "outcome_type" not in _codec.encode(ScreenedInteractions())
+    for ot in ("binary", "survival"):
+        step = ScreenedInteractions(outcome_type=ot)
+        enc_step = _codec.encode(step)
+        assert enc_step["outcome_type"] == ot
+        assert _codec.decode(enc_step, ScreenedInteractions) == step
+    with pytest.raises(SpecError, match="outcome_type must be 'auto', 'binary', or 'survival'"):
+        ScreenedInteractions(outcome_type="cox")  # type: ignore[arg-type]
+
+    # Analysis guard rejects CoxRegression(interactions=True) with custom preprocessing omitting it
+    problem = pg.Problem(
+        target=pg.Cohort(1),
+        outcome=pg.Cohort(3),
+        time_at_risk=pg.TimeAtRisk(1, 365),
+        incomplete_follow_up="keep",
+    )
+    with pytest.raises(SpecError, match=r"CoxRegression\(interactions=True\) cannot be combined"):
+        pg.Analysis(
+            problem=problem,
+            estimator=pg.CoxRegression(interactions=True),
+            preprocessing=[RemoveRareCovariates()],
+        )
+    # Explicit ScreenedInteractions in custom preprocessing is allowed
+    analysis_ok = pg.Analysis(
+        problem=problem,
+        estimator=pg.CoxRegression(interactions=True),
+        preprocessing=[RemoveRareCovariates(), ScreenedInteractions()],
+    )
+    assert analysis_ok.preprocessing is not None
+
+
+@pytest.mark.cyclops
+def test_screened_interactions_survival_martingale_detects_interaction_and_fallback() -> None:
+    pytest.importorskip("cyclops")
+    rng = np.random.default_rng(7)
+    n = 1200
+    x0 = (rng.random(n) < 0.45).astype(np.float64)
+    x1 = (rng.random(n) < 0.45).astype(np.float64)
+    x2 = (rng.random(n) < 0.45).astype(np.float64)
+    x3 = (rng.random(n) < 0.45).astype(np.float64)
+    # Strong main effects for x0, x1, x2, x3 plus a large synergistic hazard interaction x0 * x1
+    eta = 0.6 * x0 + 0.6 * x1 + 0.5 * x2 + 0.5 * x3 + 1.8 * (x0 * x1)
+    event_t = np.ceil(rng.exponential(scale=500.0 * np.exp(-eta))).astype(np.int64).clip(1, 5000)
+    censor_t = rng.integers(30, 366, size=n, dtype=np.int64)
+    days = np.minimum(event_t, censor_t).clip(1, 365)
+    outcome = event_t <= censor_t
+
+    ref = _make_ref(
+        [
+            {"covariate_id": 10, "name": "cond_a", "is_binary": True},
+            {"covariate_id": 11, "name": "cond_b", "is_binary": True},
+            {"covariate_id": 12, "name": "cond_c", "is_binary": True},
+            {"covariate_id": 13, "name": "cond_d", "is_binary": True},
+        ]
+    )
+    mat = csr_matrix(np.column_stack([x0, x1, x2, x3]))
+    feats = Features.from_csr(mat, ref, row_ids=np.arange(n, dtype=np.int64))
+    td_surv = TrainingData(
+        features=feats,
+        outcome=outcome,
+        days_at_risk=days,
+        validation=None,
+        seed=42,
+        threads=1,
+        outcome_type="survival",
+    )
+
+    # Auto mode follows TrainingData.outcome_type="survival"
+    step_auto = ScreenedInteractions(
+        demographic_predictors=0, candidate_predictors=4, max_pairs=5, min_z=2.8
+    )
+    fitted_auto = step_auto.fit(td_surv)
+    pairs_auto = {
+        (int(p["source_a_covariate_id"]), int(p["source_b_covariate_id"]))
+        for p in fitted_auto.state()["pairs"]
+    }
+    assert (10, 11) in pairs_auto
+    assert (12, 13) not in pairs_auto
+
+    # Explicit outcome_type="survival" works even on default TrainingData (outcome_type="binary")
+    td_default = TrainingData(
+        features=feats,
+        outcome=outcome,
+        days_at_risk=days,
+        validation=None,
+        seed=42,
+        threads=1,
+    )
+    fitted_explicit = ScreenedInteractions(
+        demographic_predictors=0,
+        candidate_predictors=4,
+        max_pairs=5,
+        min_z=2.8,
+        outcome_type="survival",
+    ).fit(td_default)
+    assert fitted_explicit.state() == fitted_auto.state()
+
+    # Non-aborting Stage-1: forcing stage1_max_iterations=2 still succeeds cleanly
+    fitted_short = ScreenedInteractions(
+        demographic_predictors=0,
+        candidate_predictors=4,
+        max_pairs=5,
+        min_z=2.0,
+        stage1_max_iterations=2,
+        outcome_type="survival",
+    ).fit(td_surv)
+    assert isinstance(fitted_short, FittedScreenedInteractions)
+
+    # Python fallback matches Rust kernel bit-for-bit on selected pairs
+    with patch("prognos._backends.steps.native_module", return_value=None):
+        fitted_py = step_auto.fit(td_surv)
+    assert fitted_py.state() == fitted_auto.state()
+
+
+@pytest.mark.cyclops
+def test_cox_regression_interactions_e2e_save_load_report_and_prepare(tmp_path: Path) -> None:
+    pytest.importorskip("cyclops")
+    with pg.eunomia() as db:
+        problem = pg.Problem(
+            target=pg.Cohort(1),
+            outcome=pg.Cohort(3),
+            time_at_risk=pg.TimeAtRisk(1, 365),
+            incomplete_follow_up="keep",
+        )
+        pdata = pg.extract(problem, db, covariates=pg.Covariates.default())
+
+    # Guard in pg.fit rejects custom preprocessing omitting ScreenedInteractions
+    part = pg.split(pdata, pg.Split(test_fraction=0.25, folds=2), seed=7)
+    with pytest.raises(SpecError, match=r"CoxRegression\(interactions=True\) cannot be combined"):
+        pg.fit(
+            pg.CoxRegression(interactions=True, variance=0.1),
+            pdata,
+            part,
+            preprocessing=[RemoveRareCovariates()],
+        )
+
+    # End-to-end develop with CoxRegression(interactions=True)
+    dev = pg.develop(
+        problem,
+        pdata,
+        estimator=pg.CoxRegression(interactions=True, variance=0.1),
+        horizons=[180, 365],
+        split=pg.Split(test_fraction=0.25, folds=2),
+        seed=7,
+        threads=1,
+        bootstrap_samples=0,
+        ci="none",
+        subgroups=(),
+    )
+    assert isinstance(dev.model.estimator, pg.CoxRegression)
+    assert dev.model.estimator.interactions is True
+    assert any(isinstance(s, ScreenedInteractions) for s in dev.model.preprocessing)
+    assert any(isinstance(s, FittedScreenedInteractions) for s in dev.model._fitted_steps)
+
+    # Save -> load round-trip reproduces exact survival predictions
+    saved = dev.model.save(tmp_path / "cox_inter_model")
+    loaded = pg.Model.load(saved)
+    assert isinstance(loaded.estimator, pg.CoxRegression)
+    assert loaded.estimator.interactions is True
+    tbl1 = pg.predict(dev.model, pdata, rows=dev.partition.test, horizons=[180, 365]).to_arrow()
+    tbl2 = pg.predict(loaded, pdata, rows=dev.partition.test, horizons=[180, 365]).to_arrow()
+    for h in (180, 365):
+        np.testing.assert_allclose(
+            tbl1.column(f"risk_{h}").to_numpy(),
+            tbl2.column(f"risk_{h}").to_numpy(),
+            atol=1e-12,
+        )
+    assert np.all(tbl1.column("risk_365").to_numpy() >= tbl1.column("risk_180").to_numpy() - 1e-12)
+
+    # TRIPOD report renders cleanly
+    html_path = tmp_path / "cox_inter_report.html"
+    dev.report(html_path)
+    html_report = html_path.read_text(encoding="utf-8")
+    assert "ScreenedInteractions" in html_report
+
+    # PreparedSplit with for_estimator=CoxRegression(interactions=True) works seamlessly
+    with pg.prepare(
+        pdata, part, for_estimator=pg.CoxRegression(interactions=True), seed=7, threads=1
+    ) as prep:
+        m_prep = pg.fit(pg.CoxRegression(interactions=True, variance=0.1), prep, seed=7)
+    assert isinstance(m_prep.estimator, pg.CoxRegression)
+    assert m_prep.estimator.interactions is True

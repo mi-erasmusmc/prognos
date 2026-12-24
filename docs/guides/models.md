@@ -8,8 +8,8 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
 
 | Estimator | Outcome | Extra | Default preprocessing | Shareable across sites? |
 |---|---|---|---|---|
-| `pg.LogisticRegression` | Binary | `cyclops` | Rare removal, Normalize, Impute | Yes |
-| `pg.CoxRegression` | Survival | `cyclops` | Rare removal, Normalize, Impute | Yes |
+| `pg.LogisticRegression` | Binary | `cyclops` | `pg.preprocessing.linear()` *(optional `interactions=True`)* | Yes |
+| `pg.CoxRegression` | Survival | `cyclops` | `pg.preprocessing.linear()` *(optional `interactions=True`)* | Yes |
 | `pg.XGBoost` | Binary | `xgboost` | Rare removal *(native `NaN` handling)* | Yes |
 | `pg.LightGBM` | Binary | `lightgbm` | Rare removal *(native `NaN` handling)* | Yes |
 | `pg.MLP` / `pg.ResNet` | Binary | `torch` | Rare removal, Normalize, Impute | Yes |
@@ -23,7 +23,9 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
 
     `LogisticRegression` (lasso / ridge) and `CoxRegression` default to
     `variance=pg.LogUniform(0.001, 10.0)` with `Tuning(strategy="auto")` (adaptive log-variance
-    search), or you can fix a single variance or pass `pg.Choice([...])`:
+    search), or you can fix a single variance or pass `pg.Choice([...])`. Pass
+    `interactions=True` on either model to add fold-safe `ScreenedInteractions` (Pearson
+    residuals for binary models, Breslow Martingale residuals for Cox models):
 
     ```python
     import prognos as pg
@@ -33,6 +35,9 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
     lasso = pg.develop(problem, cdm, estimator=pg.LogisticRegression(penalty="lasso"))
     ridge = pg.develop(problem, cdm, estimator=pg.LogisticRegression(penalty="ridge"))
     cox = pg.develop(problem, cdm, estimator=pg.CoxRegression(), horizons=[180, 365])
+    cox_inter = pg.develop(
+        problem, cdm, estimator=pg.CoxRegression(interactions=True), horizons=[180, 365]
+    )
     ```
 
 === "XGBoost & LightGBM"

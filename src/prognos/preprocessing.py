@@ -544,15 +544,19 @@ class QuantileSplines(PreprocessingStep):
 class ScreenedInteractions(PreprocessingStep):
     """Screen and add sparse pairwise interaction terms inside each training fold.
 
-    Fits a fast L1 logistic regression on the preprocessed training rows to shortlist
-    strong main effects, then adds two sparse interaction pools:
+    Fits a fast Stage-1 L1 regression on the preprocessed training rows to shortlist
+    strong main effects (logistic regression for binary outcomes; Cox proportional
+    hazards regression for survival outcomes), then adds two sparse interaction pools:
 
     1. **Demographic interactions:** continuous age and a single sex indicator crossed
        with the top ``demographic_predictors`` non-demographic main effects.
     2. **Residual-screened clinical pairs:** unordered pairs among the top
        ``candidate_predictors`` main effects whose model-based Rao score ``|z|``
-       against the Stage-1 logistic residuals is at least ``min_z`` (capped at
-       ``max_pairs``).
+       against the Stage-1 residuals is at least ``min_z`` (capped at ``max_pairs``).
+       Binary models use Pearson residuals ``y - p_hat`` with variance weights
+       ``p_hat * (1 - p_hat)``; survival models use Breslow Martingale residuals
+       ``delta - H_0(T) * exp(eta)`` with predictable variance weights
+       ``H_0(T) * exp(eta)``.
 
     Every pair requires at least ``min_joint_count`` training patients where both
     covariates are non-zero. Needs the ``prognos[cyclops]`` extra.
@@ -579,6 +583,10 @@ class ScreenedInteractions(PreprocessingStep):
             Default ``1e-3``.
         stage1_max_iterations: Iteration limit for the Stage-1 fit (>= 1).
             Default ``300``.
+        outcome_type: Stage-1 outcome model: ``"auto"`` (default, follows the
+            estimator's ``outcome_type`` on ``TrainingData``), ``"binary"``
+            (logistic L1 + Pearson residuals), or ``"survival"`` (Cox L1 + Breslow
+            Martingale residuals).
     """
 
     demographic_predictors: int = 40
@@ -590,8 +598,20 @@ class ScreenedInteractions(PreprocessingStep):
     stage1_variance: float = 0.05
     stage1_tolerance: float = 1e-3
     stage1_max_iterations: int = 300
+    outcome_type: Literal["auto", "binary", "survival"] = field(
+        default="auto", metadata={"omit_if_default": True}
+    )
 
     def __post_init__(self) -> None:
+        if self.outcome_type not in ("auto", "binary", "survival"):
+            raise SpecError(
+                message(
+                    "ScreenedInteractions outcome_type must be 'auto', 'binary', or 'survival'.",
+                    "It selects whether Stage-1 screening fits a logistic or Cox model.",
+                    "Pass 'auto', 'binary', or 'survival'.",
+                    self.outcome_type,
+                )
+            )
         for field_name, min_val in (
             ("demographic_predictors", 0),
             ("candidate_predictors", 0),
@@ -649,6 +669,7 @@ class ScreenedInteractions(PreprocessingStep):
             stage1_variance=self.stage1_variance,
             stage1_tolerance=self.stage1_tolerance,
             stage1_max_iterations=self.stage1_max_iterations,
+            outcome_type=self.outcome_type,
         )
 
     def load_fitted(self, state: Mapping[str, Any]) -> FittedStep:

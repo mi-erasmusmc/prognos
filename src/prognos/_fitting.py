@@ -988,6 +988,11 @@ def cross_validate(
         fold_raw = row_loader(fitting) if row_loader is not None else take_rows(features, fitting)
         fold_raw_box = [fold_raw]
         del fold_raw
+        cv_outcome_type = (
+            type(options[0].estimator).outcome_type
+            if options
+            else ("survival" if horizons is not None else "binary")
+        )
         fitted_steps, fit_features = fit_steps(
             steps,
             TrainingData(
@@ -997,6 +1002,7 @@ def cross_validate(
                 validation=None,
                 seed=derive_seed(seed, f"{step}.preprocessing"),
                 threads=fold_threads,
+                outcome_type=cv_outcome_type,
             ),
         )
         base_training = TrainingData(
@@ -1006,6 +1012,7 @@ def cross_validate(
             validation=None,
             seed=estimator_seed,
             threads=fold_threads,
+            outcome_type=cv_outcome_type,
         )
 
         if len(options) == 1:
@@ -1519,6 +1526,7 @@ def auto_search_variance(
         raw_fit = row_loader(fitting) if row_loader is not None else take_rows(features, fitting)
         raw_fit_box = [raw_fit]
         del raw_fit
+        est_outcome_type = type(estimator).outcome_type
         fitted_steps, fit_features = fit_steps(
             steps,
             TrainingData(
@@ -1528,6 +1536,7 @@ def auto_search_variance(
                 validation=None,
                 seed=derive_seed(seed, f"{step}.preprocessing"),
                 threads=fold_threads,
+                outcome_type=est_outcome_type,
             ),
         )
         base_training = TrainingData(
@@ -1537,6 +1546,7 @@ def auto_search_variance(
             validation=None,
             seed=derive_seed(seed, f"{step}.estimator"),
             threads=fold_threads,
+            outcome_type=est_outcome_type,
         )
         training = _split_validation_rows(
             base_training,

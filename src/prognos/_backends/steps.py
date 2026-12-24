@@ -12,7 +12,7 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
@@ -2190,6 +2190,7 @@ def fit_screened_interactions(
     stage1_variance: float = 0.05,
     stage1_tolerance: float = 1e-3,
     stage1_max_iterations: int = 300,
+    outcome_type: Literal["auto", "binary", "survival"] = "auto",
 ) -> FittedScreenedInteractions:
     """Screen demographic and residual-correlated pairwise interactions on training rows."""
     from prognos._backends.cyclops import _cyclops, _load_cyclops_data, _scan_csr_for_cyclops
@@ -2209,10 +2210,21 @@ def fit_screened_interactions(
     ):
         return FittedScreenedInteractions((), scale=scale)
 
+    resolved_mode: Literal["binary", "survival"] = (
+        training.outcome_type if outcome_type == "auto" else outcome_type
+    )
+    is_survival = resolved_mode == "survival"
+
     outcome_bool = np.asarray(training.outcome, dtype=np.bool_)
     n_pos = int(np.count_nonzero(outcome_bool))
     if n_pos < 5 or (n_rows - n_pos) < 5:
         return FittedScreenedInteractions((), scale=scale)
+
+    days: NDArray[np.int64] | None = None
+    if is_survival:
+        days = np.asarray(training.days_at_risk, dtype=np.int64)
+        if days.size != n_rows or bool(np.any(days < 1)):
+            return FittedScreenedInteractions((), scale=scale)
 
     ref = feats.reference
     rows = ref.to_pylist()
@@ -2226,11 +2238,16 @@ def fit_screened_interactions(
         cyclops,
         mat,
         outcome_bool,
-        model="lr",
+        model="cox" if is_survival else "lr",
+        days_at_risk=days if is_survival else None,
         is_indicator=is_ind,
         all_ones=all_ones,
     )
-    prior = cyclops.Prior(kind="laplace", variance=float(stage1_variance), exclude=[0])
+    prior = cyclops.Prior(
+        kind="laplace",
+        variance=float(stage1_variance),
+        exclude=None if is_survival else [0],
+    )
     ctrl = cyclops.Control(
         cv_search="auto",
         convergence="gap",
@@ -2248,7 +2265,7 @@ def fit_screened_interactions(
     ):
         cid_i = int(cid_raw)
         beta_f = float(beta_raw)
-        if cid_i == int(cyclops.INTERCEPT_ID):
+        if not is_survival and cid_i == int(cyclops.INTERCEPT_ID):
             intercept = beta_f
         elif 1 <= cid_i <= ids.size and beta_f != 0.0 and math.isfinite(beta_f):
             coefs[int(ids[cid_i - 1])] = beta_f
@@ -2276,7 +2293,6 @@ def fit_screened_interactions(
         return FittedScreenedInteractions((), scale=scale)
 
     if len(resid_targets) >= 2 and max_pairs > 0:
-        y_f64 = outcome_bool.astype(np.float64)
         w = np.zeros(ids.size, dtype=np.float64)
         for cid, val in coefs.items():
             j = pos.get(cid)
@@ -2284,16 +2300,34 @@ def fit_screened_interactions(
                 w[j] = val
         native = native_module()
         if native is not None and hasattr(native, "csr_matvec_f64"):
-            eta = np.clip(
-                native.csr_matvec_f64(mat.indptr, mat.indices, mat.data, w, intercept),
-                -500.0,
-                500.0,
+            raw_eta = native.csr_matvec_f64(
+                mat.indptr,
+                mat.indices,
+                mat.data,
+                w,
+                0.0 if is_survival else intercept,
             )
         else:
-            eta = np.clip(intercept + np.asarray(mat.dot(w), dtype=np.float64), -500.0, 500.0)
-        p_hat = 1.0 / (1.0 + np.exp(-eta))
-        resid = np.ascontiguousarray(y_f64 - p_hat, dtype=np.float64)
-        var_weights = np.ascontiguousarray(p_hat * (1.0 - p_hat), dtype=np.float64)
+            raw_eta = (0.0 if is_survival else intercept) + np.asarray(mat.dot(w), dtype=np.float64)
+        if is_survival:
+            from prognos._backends.survival import breslow
+
+            assert days is not None
+            eta_clipped = np.clip(raw_eta, -50.0, 50.0)
+            bh = breslow(days, outcome_bool, eta_clipped)
+            idx_t = np.searchsorted(bh._days, days, side="right") - 1
+            h0_t = np.where(idx_t >= 0, bh._cumulative[np.maximum(idx_t, 0)], 0.0)
+            expected = np.clip(h0_t * np.exp(eta_clipped), 0.0, 1e6)
+            resid = np.ascontiguousarray(
+                outcome_bool.astype(np.float64) - expected, dtype=np.float64
+            )
+            var_weights = np.ascontiguousarray(expected, dtype=np.float64)
+        else:
+            y_f64 = outcome_bool.astype(np.float64)
+            eta = np.clip(raw_eta, -500.0, 500.0)
+            p_hat = 1.0 / (1.0 + np.exp(-eta))
+            resid = np.ascontiguousarray(y_f64 - p_hat, dtype=np.float64)
+            var_weights = np.ascontiguousarray(p_hat * (1.0 - p_hat), dtype=np.float64)
     else:
         resid = np.empty(0, dtype=np.float64)
         var_weights = np.empty(0, dtype=np.float64)

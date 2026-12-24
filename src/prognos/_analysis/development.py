@@ -55,7 +55,7 @@ from prognos._split import split as make_partition
 from prognos._tuning import Tuning
 from prognos.covariates import Covariates
 from prognos.extend import Estimator, Metric
-from prognos.models import LogisticRegression
+from prognos.models import CoxRegression, LogisticRegression
 from prognos.preprocessing import PreprocessingStep, ScreenedInteractions
 
 if TYPE_CHECKING:
@@ -137,13 +137,14 @@ class Analysis:
             for step in steps:
                 expect(step, PreprocessingStep, function="Analysis", argument="preprocessing")
             if (
-                isinstance(self.estimator, LogisticRegression)
+                isinstance(self.estimator, LogisticRegression | CoxRegression)
                 and self.estimator.interactions
                 and not any(isinstance(step, ScreenedInteractions) for step in steps)
             ):
+                est_cls = type(self.estimator).__name__
                 raise SpecError(
                     message(
-                        "LogisticRegression(interactions=True) cannot be combined with a custom "
+                        f"{est_cls}(interactions=True) cannot be combined with a custom "
                         "preprocessing list that omits ScreenedInteractions.",
                         "Passing preprocessing replaces the estimator's default preprocessing, "
                         "which would silently ignore interactions=True.",

@@ -1597,6 +1597,7 @@ def prepare(
                 {"preprocessing": preprocessing, "for_estimator": for_estimator},
             )
         )
+    prep_outcome_type = type(for_estimator).outcome_type if for_estimator is not None else "binary"
     if for_estimator is not None:
         expect(for_estimator, Estimator, function="prepare", argument="for_estimator")
         steps = tuple(for_estimator.default_preprocessing())
@@ -1697,6 +1698,7 @@ def prepare(
                 validation=None,
                 seed=derive_seed(seed, f"fit.fold_{k}.preprocessing"),
                 threads=threads,
+                outcome_type=prep_outcome_type,
             )
             f_steps, f_train_feat = fit_steps(steps, prep_td)
             f_held_feat = apply_steps(f_steps, held_raw)
@@ -1707,6 +1709,7 @@ def prepare(
                 validation=None,
                 seed=derive_seed(seed, f"fit.fold_{k}"),
                 threads=threads,
+                outcome_type=prep_outcome_type,
             )
 
             def _make_splitter(
@@ -1744,6 +1747,7 @@ def prepare(
         validation=None,
         seed=derive_seed(seed, "fit.final.preprocessing"),
         threads=threads,
+        outcome_type=prep_outcome_type,
     )
     full_steps, full_feat = fit_steps(steps, full_prep_td)
     full_train_td = TrainingData(
@@ -1753,6 +1757,7 @@ def prepare(
         validation=None,
         seed=derive_seed(seed, "fit.final"),
         threads=threads,
+        outcome_type=prep_outcome_type,
     )
 
     return PreparedSplit(

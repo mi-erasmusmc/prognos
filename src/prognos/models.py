@@ -287,7 +287,11 @@ class CoxRegression(Estimator):
 
     Treats the outcome as time-to-event. Predicts the risk by any horizon inside the
     time-at-risk, using a Breslow baseline hazard. Needs the ``prognos[cyclops]`` extra.
-    Default preprocessing: ``prognos.preprocessing.linear()``.
+    Default preprocessing: ``prognos.preprocessing.linear(interactions=self.interactions)``
+    (rare-feature removal, exact-duplicate column deduplication, presence indicators,
+    log-transformed counts, robust normalisation, and continuous quantile splines, plus
+    survival-native ``ScreenedInteractions()`` when ``interactions=True``). Use
+    ``prognos.preprocessing.plp()`` for classic R PatientLevelPrediction preprocessing.
 
     Death ends follow-up and is treated as censoring, like any other end of follow-up.
     The predicted risk is therefore the risk in the absence of death, which is higher
@@ -300,6 +304,9 @@ class CoxRegression(Estimator):
             logarithmic scale by cross-validation.
         tolerance: Convergence tolerance on the duality gap.
         max_iterations: Upper limit on iterations.
+        interactions: When ``True``, append `ScreenedInteractions` to the default
+            preprocessing pipeline to model pairwise demographic and clinical
+            interactions using Stage-1 Cox L1 Martingale residuals. Default ``False``.
     """
 
     outcome_type: ClassVar[OutcomeType] = "survival"
@@ -310,9 +317,19 @@ class CoxRegression(Estimator):
     variance: float | Search[float] = LogUniform(0.001, 10.0)
     tolerance: float = 1e-6
     max_iterations: int = 5000
+    interactions: bool = field(default=False, metadata={"omit_if_default": True})
 
     def __post_init__(self) -> None:
         _check_regression(self)
+        if not isinstance(self.interactions, bool):
+            raise SpecError(
+                message(
+                    "CoxRegression interactions must be True or False.",
+                    "It controls whether ScreenedInteractions is added to default preprocessing.",
+                    "Pass a bool.",
+                    self.interactions,
+                )
+            )
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit with Cyclops and add a Breslow baseline hazard; see `Estimator.fit`."""
@@ -327,8 +344,8 @@ class CoxRegression(Estimator):
         return load_cox(directory)
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``prognos.preprocessing.linear()``."""
-        return _linear_preprocessing()
+        """Return ``prognos.preprocessing.linear(interactions=self.interactions)``."""
+        return _linear_preprocessing(interactions=self.interactions)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

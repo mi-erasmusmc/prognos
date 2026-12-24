@@ -523,6 +523,9 @@ class TrainingData:
             the search.
         seed: The seed to use for anything random.
         threads: The number of threads the estimator may use.
+        outcome_type: ``"binary"`` or ``"survival"``, indicating how outcome-aware
+            preprocessing steps (such as `ScreenedInteractions`) should model ``outcome``
+            and ``days_at_risk``. Defaults to ``"binary"``.
     """
 
     features: Features
@@ -531,6 +534,7 @@ class TrainingData:
     validation: TrainingData | None
     seed: int
     threads: int
+    outcome_type: OutcomeType = "binary"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

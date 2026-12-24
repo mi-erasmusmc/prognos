@@ -1761,17 +1761,18 @@ def fit(
             )
         for step in preprocessing:
             expect(step, PreprocessingStep, function="fit", argument="preprocessing")
-        from prognos.models import LogisticRegression
+        from prognos.models import CoxRegression, LogisticRegression
         from prognos.preprocessing import ScreenedInteractions
 
         if (
-            isinstance(estimator, LogisticRegression)
+            isinstance(estimator, LogisticRegression | CoxRegression)
             and estimator.interactions
             and not any(isinstance(step, ScreenedInteractions) for step in preprocessing)
         ):
+            est_cls = type(estimator).__name__
             raise SpecError(
                 message(
-                    "LogisticRegression(interactions=True) cannot be combined with a custom "
+                    f"{est_cls}(interactions=True) cannot be combined with a custom "
                     "preprocessing list that omits ScreenedInteractions.",
                     "Passing preprocessing replaces the estimator's default preprocessing, "
                     "which would silently ignore interactions=True.",
@@ -2192,6 +2193,7 @@ def fit(
                         validation=None,
                         seed=derive_seed(seed, "fit.final.preprocessing"),
                         threads=threads,
+                        outcome_type=type(final_estimator).outcome_type,
                     ),
                 )
                 if pruned_cov_ids.size > 0:
@@ -2207,6 +2209,7 @@ def fit(
                     validation=None,
                     seed=derive_seed(seed, "fit.final.estimator"),
                     threads=threads,
+                    outcome_type=type(final_estimator).outcome_type,
                 )
                 del features
                 final_cache, final_training = preload_cyclops_training(
