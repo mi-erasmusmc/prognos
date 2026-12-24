@@ -488,12 +488,12 @@ def test_from_coefficients_defaults_apply_when_measurement_absent_from_site() ->
 
 
 def test_remove_rare_covariates_min_count() -> None:
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     # 100 rows, 3 covariates present in 5, 10, and 25 rows
     rows = list(range(5)) + list(range(10)) + list(range(25))
     cols = [0] * 5 + [1] * 10 + [2] * 25
-    mat = csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(100, 3))
+    mat = csr_array((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(100, 3))
     ref = pa.table(
         {
             "covariate_id": pa.array([101, 102, 103], type=pa.int64()),

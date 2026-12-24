@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._analysis.development import _develop_on, _filled
@@ -416,11 +416,11 @@ def test_zero_covariates_batch_size_one_and_empty_rows(tmp_path: Path) -> None:
     pytest.importorskip("torch")
     n = 40
     empty_ref = pa.table({"covariate_id": pa.array([], pa.int64())})
-    empty_csr = csr_matrix((n, 0), dtype=np.float64)
+    empty_csr = csr_array((n, 0), dtype=np.float64)
     outcome = np.array([i % 4 == 0 for i in range(n)], dtype=np.bool_)
     features = Features.from_csr(empty_csr, empty_ref, row_ids=np.arange(n, dtype=np.int64))
     val_features = Features.from_csr(
-        csr_matrix((10, 0), dtype=np.float64), empty_ref, row_ids=np.arange(10, dtype=np.int64)
+        csr_array((10, 0), dtype=np.float64), empty_ref, row_ids=np.arange(10, dtype=np.int64)
     )
     training = TrainingData(
         features=features,
@@ -446,7 +446,7 @@ def test_zero_covariates_batch_size_one_and_empty_rows(tmp_path: Path) -> None:
 
     # Empty rows prediction
     zero_rows = Features.from_csr(
-        csr_matrix((0, 0), dtype=np.float64), empty_ref, row_ids=np.empty(0, dtype=np.int64)
+        csr_array((0, 0), dtype=np.float64), empty_ref, row_ids=np.empty(0, dtype=np.int64)
     )
     assert fitted.predict_risk(zero_rows).shape == (0,)
 
@@ -476,7 +476,7 @@ def test_zero_covariates_batch_size_one_and_empty_rows(tmp_path: Path) -> None:
     p = pg.predict(model, data, rows=np.array([0], dtype=np.int64))
     assert p.to_arrow().num_rows == 1
     empty_feats = Features.from_csr(
-        csr_matrix((0, model._feature_reference.num_rows), dtype=np.float64),
+        csr_array((0, model._feature_reference.num_rows), dtype=np.float64),
         model._feature_reference,
         row_ids=np.empty(0, dtype=np.int64),
     )

@@ -241,11 +241,7 @@ def preload_cyclops_training(
     del f_mat
     if not loaded:
         return {}, training
-    from scipy.sparse import csr_matrix
-
-    empty = csr_matrix(training.features.shape, dtype=np.float64)
-    placeholder = Features.from_csr(
-        empty,
+    placeholder = Features._empty(
         training.features.reference,
         row_ids=training.features.row_ids,
     )
@@ -276,17 +272,11 @@ def fit_steps(
     Returns:
         The fitted steps and the transformed training features.
     """
-    from scipy.sparse import csr_matrix
-
     fitted: list[FittedStep] = []
     current = training.features
     # Drop the initial features reference from the template so transforming step i can
     # release step i-1's CSR immediately when the caller passed its sole reference.
-    empty = Features._from_canonical_csr(
-        csr_matrix((0, 0), dtype=np.float64),
-        current.reference.slice(0, 0),
-        row_ids=np.empty(0, dtype=np.int64),
-    )
+    empty = Features._empty(current.reference.slice(0, 0))
     template = dataclasses.replace(training, features=empty)
     del training
     for step in steps:
@@ -870,14 +860,8 @@ def cross_validate(
             )
 
         if streamed is not None:
-            from scipy.sparse import csr_matrix
-
             fitted_steps = streamed.fitted_steps
-            empty = csr_matrix(
-                (int(fitting.size), streamed.kept_reference.num_rows), dtype=np.float64
-            )
-            placeholder = Features.from_csr(
-                empty,
+            placeholder = Features._empty(
                 streamed.kept_reference,
                 row_ids=features.row_ids[fitting],
             )
@@ -1487,14 +1471,8 @@ def auto_search_variance(
                 max_threads=fold_threads,
             )
         if streamed is not None:
-            from scipy.sparse import csr_matrix
-
             fitted_steps = streamed.fitted_steps
-            empty = csr_matrix(
-                (int(fitting.size), streamed.kept_reference.num_rows), dtype=np.float64
-            )
-            placeholder = Features.from_csr(
-                empty,
+            placeholder = Features._empty(
                 streamed.kept_reference,
                 row_ids=features.row_ids[fitting],
             )
@@ -1580,11 +1558,7 @@ def auto_search_variance(
             model=model_kind,
             days_at_risk=training.days_at_risk,
         ):
-            from scipy.sparse import csr_matrix
-
-            empty = csr_matrix(training.features.shape, dtype=np.float64)
-            placeholder = Features.from_csr(
-                empty,
+            placeholder = Features._empty(
                 training.features.reference,
                 row_ids=training.features.row_ids,
             )

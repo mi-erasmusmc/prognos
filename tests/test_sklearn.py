@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos import _codec
@@ -286,7 +286,7 @@ def test_sklearn_edge_cases() -> None:
     data = _synthetic_prediction_data(n=40, seed=5)
     # Zero features -> DataError
     empty = Features.from_csr(
-        csr_matrix((10, 0)),
+        csr_array((10, 0)),
         data.covariate_data.reference.slice(0, 0),
     )
     spec = pg.SklearnClassifier(RandomForestClassifier(n_estimators=5))
@@ -304,7 +304,7 @@ def test_sklearn_edge_cases() -> None:
 
     # Single class -> DataError
     one_col = Features.from_csr(
-        csr_matrix(np.ones((10, 1))), data.covariate_data.reference.take([0])
+        csr_array(np.ones((10, 1))), data.covariate_data.reference.take([0])
     )
     with pytest.raises(DataError, match="both outcomes and non-outcomes"):
         spec.fit(
@@ -464,6 +464,22 @@ def test_sklearn_security_ingestion_tampering_and_determinism(
     assert isinstance(reloaded.estimator, pg.SklearnClassifier)
     assert reloaded.estimator.classifier.get_params()["random_state"] is None
 
+    # 4b. Estimators storing scipy.sparse.csr_array (e.g. KNN) round-trip via skops.
+    from sklearn.neighbors import KNeighborsClassifier
+
+    knn_model = pg.fit(
+        pg.SklearnClassifier(KNeighborsClassifier(n_neighbors=3)),
+        data,
+        part,
+        seed=11,
+    )
+    knn_dir = tmp_path / "knn_model"
+    knn_model.save(knn_dir, min_cell_count=0)
+    knn_reloaded = pg.Model.load(knn_dir)
+    p_orig = np.asarray(pg.predict(knn_model, data, rows=part.test).risk)
+    p_load = np.asarray(pg.predict(knn_reloaded, data, rows=part.test).risk)
+    np.testing.assert_allclose(p_orig, p_load, rtol=1e-12, atol=1e-12)
+
     # 5. _model_identity is deterministic across calls and across save/load.
     id1 = _model_identity(rf_model)
     id2 = _model_identity(rf_model)
@@ -586,7 +602,7 @@ def test_sklearn_security_ingestion_tampering_and_determinism(
         0, "covariate_id", pa.array([9991, 9992][: ref.num_rows], type=pa.int64())
     )
     bad_ids_feat = Features.from_csr(
-        csr_matrix((2, ref.num_rows)), wrong_ref, row_ids=np.array([0, 1], dtype=np.int64)
+        csr_array((2, ref.num_rows)), wrong_ref, row_ids=np.array([0, 1], dtype=np.int64)
     )
     with pytest.raises(DataError, match="order or ids"):
         rf_model.fitted_estimator.predict_risk(bad_ids_feat)
@@ -602,7 +618,7 @@ def test_sklearn_security_ingestion_tampering_and_determinism(
             return np.full((X.shape[0], 3), 1 / 3)
 
     ok_feat = Features.from_csr(
-        csr_matrix((2, ref.num_rows)), ref, row_ids=np.array([0, 1], dtype=np.int64)
+        csr_array((2, ref.num_rows)), ref, row_ids=np.array([0, 1], dtype=np.int64)
     )
     cov_ids = ref.column("covariate_id").to_numpy(zero_copy_only=False)
     with warnings.catch_warnings(record=True) as nan_warns:

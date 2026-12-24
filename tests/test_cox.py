@@ -15,7 +15,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._backends.survival import BaselineHazard, CoxFitted, breslow, partial_log_likelihood
@@ -40,7 +40,7 @@ def _survival_data(
 
 def _features(x: NDArray[np.float64]) -> Features:
     reference = pa.table({"covariate_id": pa.array(range(101, 101 + x.shape[1]), pa.int64())})
-    return Features.from_csr(csr_matrix(x), reference, row_ids=np.arange(x.shape[0]))
+    return Features.from_csr(csr_array(x), reference, row_ids=np.arange(x.shape[0]))
 
 
 # --- The Breslow baseline hazard -------------------------------------------------------
@@ -491,7 +491,7 @@ def test_null_cox_fit_days_at_risk_and_chunk_error(monkeypatch: pytest.MonkeyPat
     assert null_fit.importance() == {}
     assert null_fit.baseline.last_day == 50
 
-    x = csr_matrix(np.ones((5, 2), dtype=np.float64))
+    x = csr_array(np.ones((5, 2), dtype=np.float64))
     for bad_days in (None, np.array([10, 20]), np.array([0, 10, 20, 30, 40])):
         with pytest.raises(DataError):
             fit_linear(

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.sparse import coo_matrix, csc_matrix, csr_matrix
+from scipy.sparse import coo_array, csc_array, csr_array
 
 import prognos as pg
 from prognos._errors import DataError, SpecError
@@ -14,7 +14,7 @@ from prognos._errors import DataError, SpecError
 
 def _synthetic_csr(
     seed: int = 42, n: int = 300, p: int = 40
-) -> tuple[csr_matrix, np.ndarray, np.ndarray]:
+) -> tuple[csr_array, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
     dense = rng.binomial(1, 0.15, size=(n, p)).astype(np.float32)
     # Add continuous columns to exercise Normalize("max") on mixed binary + numeric CSR.
@@ -30,13 +30,13 @@ def _synthetic_csr(
     probs = 1.0 / (1.0 + np.exp(-logits))
     y = rng.random(n) < probs
     days = rng.integers(30, 366, size=n, dtype=np.int64)
-    return csr_matrix(dense), y, days
+    return csr_array(dense), y, days
 
 
 def test_from_csr_validation_and_mutation_isolation() -> None:
     X, y, _ = _synthetic_csr(n=40, p=8)
 
-    with pytest.raises(DataError, match="SciPy sparse matrix"):
+    with pytest.raises(DataError, match="SciPy sparse array"):
         pg.PredictionData.from_csr(X.toarray(), outcome=y)
     with pytest.raises(DataError, match="outcome"):
         pg.PredictionData.from_csr(X, outcome=y[:-1])
@@ -68,11 +68,41 @@ def test_from_csr_validation_and_mutation_isolation() -> None:
     for arr in (ro.data, ro.indices, ro.indptr):
         arr.flags.writeable = False
     ro_data = pg.PredictionData.from_csr(ro, outcome=y)
-    assert np.shares_memory(ro_data.covariate_data.to_csr().data, ro.data)
+    out_csr = ro_data.covariate_data.to_csr()
+    assert isinstance(out_csr, csr_array)
+    assert np.shares_memory(out_csr.data, ro.data)
+
+    # Features.from_csr also shares read-only canonical csr_array buffers zero-copy.
+    from prognos.extend import Features
+
+    feats_ro = Features.from_csr(ro, ro_data.covariate_data.reference)
+    feats_csr = feats_ro.to_csr()
+    assert isinstance(feats_csr, csr_array)
+    assert np.shares_memory(feats_csr.data, ro.data)
+
+    # _align_features_to_reference preserves 2D columns when aligning csr_array / csc_array.
+    import pyarrow as pa
+
+    from prognos._prepared import _align_features_to_reference
+
+    target_ref = pa.table(
+        {
+            "covariate_id": pa.array([2, 999, 0], type=pa.int64()),
+            "name": ["c2", "missing", "c0"],
+            "is_binary": [False, False, False],
+            "missing_means_zero": [True, True, True],
+        }
+    )
+    aligned = _align_features_to_reference(feats_ro, target_ref)
+    aligned_dense = aligned.to_csr().toarray()
+    ro_dense = ro.toarray()
+    np.testing.assert_array_equal(aligned_dense[:, 0], ro_dense[:, 2])
+    np.testing.assert_array_equal(aligned_dense[:, 1], np.zeros(ro.shape[0]))
+    np.testing.assert_array_equal(aligned_dense[:, 2], ro_dense[:, 0])
 
     # Non-CSR formats (CSC, COO) and integer dtypes are accepted cleanly.
-    csc_data = pg.PredictionData.from_csr(csc_matrix(X), outcome=y.astype(int))
-    coo_data = pg.PredictionData.from_csr(coo_matrix(X), outcome=y)
+    csc_data = pg.PredictionData.from_csr(csc_array(X), outcome=y.astype(int))
+    coo_data = pg.PredictionData.from_csr(coo_array(X), outcome=y)
     assert np.allclose(
         csc_data.covariate_data.to_csr().toarray(),
         coo_data.covariate_data.to_csr().toarray(),
@@ -128,7 +158,7 @@ def test_csr_logistic_cv_fit_predict_and_arrow_parity(tmp_path: Path) -> None:
 
     # Column-aligned prediction with permuted columns + extra column + missing zero column.
     perm = np.arange(29, -1, -1)
-    X_perm = csr_matrix(X_test.toarray()[:, perm])
+    X_perm = csr_array(X_test.toarray()[:, perm])
     preds_perm = pg.predict(model_csr, X_perm, covariate_ids=cov_ids[perm])
     np.testing.assert_allclose(preds_perm.risk, preds_pos.risk, rtol=1e-12, atol=1e-12)
 

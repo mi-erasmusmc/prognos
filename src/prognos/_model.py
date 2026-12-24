@@ -86,7 +86,7 @@ from prognos.preprocessing import PreprocessingStep
 if TYPE_CHECKING:
     import pyarrow as pa
     from numpy.typing import NDArray
-    from scipy.sparse import sparray, spmatrix
+    from scipy.sparse import sparray
 
     from prognos._prepared import PreparedSplit, PreparedTestSet
 
@@ -920,11 +920,8 @@ class Model:
                 self._input_reference.column("covariate_id").to_numpy(), dtype=np.int64
             )
             if active_ids.size == 0:
-                from scipy.sparse import csr_matrix
-
-                empty = csr_matrix((len(rows), 0), dtype=np.float64)
                 empty_ref = self._input_reference.take(np.empty(0, dtype=np.int64))
-                return Features._from_canonical_csr(empty, empty_ref, row_ids=rows, events=None)
+                return Features._empty(empty_ref, row_ids=rows)
             needed_ids: set[int] = {int(cid) for cid in active_ids.tolist()}
             produced_ids: set[int] = set()
             for step in reversed(self._fitted_steps):
@@ -2154,8 +2151,6 @@ def fit(
             parquet_predictor = None
 
             if streamed_final is not None:
-                from scipy.sparse import csr_matrix
-
                 fitted_steps = streamed_final.fitted_steps
                 if pruned_cov_ids.size > 0:
                     assert type(fitted_steps[0]) is FittedRemoval
@@ -2163,8 +2158,7 @@ def fit(
                         np.concatenate([fitted_steps[0]._removed, pruned_cov_ids]).tolist()
                     )
                 n_fitted_features = streamed_final.kept_reference.num_rows
-                empty = csr_matrix((len(rows), n_fitted_features), dtype=np.float64)
-                placeholder = Features.from_csr(empty, streamed_final.kept_reference, row_ids=rows)
+                placeholder = Features._empty(streamed_final.kept_reference, row_ids=rows)
                 final_training = TrainingData(
                     features=placeholder,
                     outcome=outcome,
@@ -2323,14 +2317,14 @@ def predict(
 @overload
 def predict(
     model: Model,
-    source: spmatrix | sparray,
+    source: sparray,
     *,
     covariate_ids: Sequence[int] | NDArray[np.integer[Any]] | None = ...,
     horizons: Sequence[int] | None = ...,
 ) -> Predictions: ...
 def predict(
     model: Model,
-    source: PredictionData | CdmDatabase | PreparedTestSet | PreparedSplit | spmatrix | sparray,
+    source: PredictionData | CdmDatabase | PreparedTestSet | PreparedSplit | sparray,
     *,
     rows: Sequence[int] | NDArray[np.integer[Any]] | None = None,
     target: Cohort | None = None,
@@ -2349,7 +2343,7 @@ def predict(
     linear scoring when supported). Given a database (`CdmDatabase`), it predicts for
     new people by extracting the model's covariates, applying the model's population
     rules, and recording attrition. Given a SciPy sparse matrix (for example
-    ``scipy.sparse.csr_matrix``), it predicts directly from the sparse feature matrix as
+    ``scipy.sparse.csr_array``), it predicts directly from the sparse feature array as
     ``label="new"`` without building a database or Arrow tables.
 
     Args:
@@ -2454,7 +2448,7 @@ def predict(
             message(
                 "predict does not accept a dense NumPy ndarray directly.",
                 "OMOP patient-level feature matrices are kept sparse to avoid dense memory blowup.",
-                "Convert the array with scipy.sparse.csr_matrix(X) (or wrap with "
+                "Convert the array with scipy.sparse.csr_array(X) (or wrap with "
                 "PredictionData.from_csr) before calling predict().",
                 f"ndarray(shape={source.shape}, dtype={source.dtype})",
             )
@@ -3055,10 +3049,7 @@ logger = logging.getLogger("prognos")
 
 def _empty_features(reference: pa.Table) -> Features:
     """Return features with no rows and one column per row of ``reference``."""
-    from scipy.sparse import csr_matrix
-
-    matrix = csr_matrix((0, reference.num_rows), dtype=np.float64)
-    return Features.from_csr(matrix, reference, row_ids=np.empty(0, dtype=np.int64))
+    return Features._empty(reference)
 
 
 def _column(

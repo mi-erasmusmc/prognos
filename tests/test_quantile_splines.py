@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._codec import from_json, spec_hash, to_json
@@ -61,7 +61,7 @@ def _training_data(features: Features) -> TrainingData:
     )
 
 
-def _assert_csr_canonical_equal(a: csr_matrix, b: csr_matrix, *, atol: float = 1e-12) -> None:
+def _assert_csr_canonical_equal(a: csr_array, b: csr_array, *, atol: float = 1e-12) -> None:
     assert a.shape == b.shape
     assert a.data.dtype == b.data.dtype
     assert a.has_sorted_indices
@@ -210,7 +210,7 @@ def test_presence_indicators_rust_vs_python_parity(
     indptr = np.array(indptr_l, dtype=idx_dtype)
     indices = np.array(indices_l, dtype=idx_dtype)
     data = np.array(data_l, dtype=dtype)
-    mat = csr_matrix((data, indices, indptr), shape=(5, 6))
+    mat = csr_array((data, indices, indptr), shape=(5, 6))
     mat.has_sorted_indices = True
     mat.has_canonical_format = True
 
@@ -302,7 +302,7 @@ def test_presence_indicators_malformed_state_and_empty() -> None:
         ]
     )
     empty = Features.from_csr(
-        csr_matrix((0, 1), dtype=np.float64), ref, row_ids=np.empty(0, np.int64)
+        csr_array((0, 1), dtype=np.float64), ref, row_ids=np.empty(0, np.int64)
     )
     fitted = step.fit(_training_data(empty))
     assert fitted.state() == {"indicators": []}
@@ -410,7 +410,7 @@ def test_quantile_splines_rust_vs_python_and_math_invariants(
             data_l.append(v)
         indptr_l.append(len(indices_l))
 
-    mat = csr_matrix(
+    mat = csr_array(
         (
             np.array(data_l, dtype=dtype),
             np.array(indices_l, dtype=idx_dtype),
@@ -478,7 +478,7 @@ def test_quantile_splines_rust_vs_python_and_math_invariants(
 
     # Verify median-centered lab value produces 0 across all lab bins
     lab_center = float(lab_entry["center"])
-    row_at_center = csr_matrix(
+    row_at_center = csr_array(
         (
             np.array([lab_center], dtype=dtype),
             np.array([2], dtype=idx_dtype),
@@ -513,7 +513,7 @@ def test_quantile_splines_rust_vs_python_and_math_invariants(
 
     # Test absent zero on dense mmz=True column (age_years has center ~ 52.5 != 0):
     # Row 0 has explicit stored age=0.0, row 1 has UNSTORED age (implicit 0.0) -> MUST match!
-    zero_test_mat = csr_matrix(
+    zero_test_mat = csr_array(
         (
             np.array([0.0, float("inf"), float("-inf")], dtype=dtype),
             np.array([1, 2, 2], dtype=idx_dtype),
@@ -579,7 +579,7 @@ def test_quantile_splines_parallel_threshold_parity(monkeypatch: pytest.MonkeyPa
     dense[~mask] = 0.0
     # Ensure col 3..5 positive counts
     dense[:, 3:] = np.where(mask[:, 3:], np.abs(np.round(dense[:, 3:])) + 1.0, 0.0)
-    mat = csr_matrix(dense, dtype=np.float64)
+    mat = csr_array(dense, dtype=np.float64)
     mat.sort_indices()
     mat.has_canonical_format = True
     feats = Features._from_canonical_csr(
@@ -662,7 +662,7 @@ def test_quantile_splines_malformed_state_and_empty() -> None:
         ]
     )
     empty = Features.from_csr(
-        csr_matrix((0, 1), dtype=np.float64), ref, row_ids=np.empty(0, np.int64)
+        csr_array((0, 1), dtype=np.float64), ref, row_ids=np.empty(0, np.int64)
     )
     fitted = step.fit(_training_data(empty))
     assert fitted.state() == {"keep_linear": True, "splines": []}
@@ -909,7 +909,7 @@ def test_native_interaction_screening_and_products_parity(
     resid -= 1.5 * dense[:, 7].astype(np.float64) * dense[:, 12].astype(np.float64)
     resid = np.ascontiguousarray(resid, dtype=np.float64)
 
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     mat.sort_indices()
     indptr = mat.indptr.astype(idx_dtype)
     indices = mat.indices.astype(idx_dtype)
@@ -991,7 +991,7 @@ def test_native_interaction_screening_and_products_parity(
     o_ip, o_idx, o_data = native.apply_pairwise_products_csr(
         indptr, indices, data, n_cols, pa_all, pb_all, scale
     )
-    out = csr_matrix((o_data, o_idx, o_ip), shape=(n_rows, n_cols + pa_all.size))
+    out = csr_array((o_data, o_idx, o_ip), shape=(n_rows, n_cols + pa_all.size))
     assert out.has_sorted_indices or all(
         bool(np.all(np.diff(out.indices[out.indptr[r] : out.indptr[r + 1]]) > 0))
         for r in range(n_rows)
@@ -1031,5 +1031,5 @@ def test_native_interaction_screening_and_products_parity(
         1.0,
     )
     np.testing.assert_array_equal(
-        csr_matrix((o0_data, o0_idx, o0_ip), shape=(n_rows, n_cols)).toarray(), dense
+        csr_array((o0_data, o0_idx, o0_ip), shape=(n_rows, n_cols)).toarray(), dense
     )

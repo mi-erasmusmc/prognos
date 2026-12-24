@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._engine.events import EventArrays
@@ -86,7 +86,7 @@ def test_develop_signature_and_prediction_data_support(tmp_path: Path) -> None:
     assert "<unset>" not in str(sig)
 
     rng = np.random.default_rng(77)
-    X = csr_matrix(rng.binomial(1, 0.3, size=(100, 6)).astype(np.float32))
+    X = csr_array(rng.binomial(1, 0.3, size=(100, 6)).astype(np.float32))
     y = rng.binomial(1, 0.3, size=100).astype(bool)
     data = pg.PredictionData.from_csr(X, outcome=y)
 
@@ -136,7 +136,7 @@ def test_xgboost_lightgbm_max_depth_and_max_persons() -> None:
 
 def test_model_exposes_input_reference_matching_csr_columns() -> None:
     rng = np.random.default_rng(11)
-    X = csr_matrix(rng.binomial(1, 0.3, size=(80, 4)).astype(np.float32))
+    X = csr_array(rng.binomial(1, 0.3, size=(80, 4)).astype(np.float32))
     y = rng.binomial(1, 0.3, size=80).astype(bool)
     ids = np.array([10, 20, 30, 40], dtype=np.int64)
     data = pg.PredictionData.from_csr(X, outcome=y, covariate_ids=ids)
@@ -224,7 +224,7 @@ class _PublicEarlyStopEstimator(Estimator):
 
 def test_public_early_stopping_contract_uses_best_rounds_and_with_rounds() -> None:
     rng = np.random.default_rng(5)
-    X = csr_matrix(rng.binomial(1, 0.3, size=(60, 3)).astype(np.float32))
+    X = csr_array(rng.binomial(1, 0.3, size=(60, 3)).astype(np.float32))
     y = rng.binomial(1, 0.3, size=60).astype(bool)
     data = pg.PredictionData.from_csr(X, outcome=y)
     part = pg.split(data, pg.Split(test_fraction=0.0, folds=2), seed=0)
@@ -236,7 +236,7 @@ def test_public_early_stopping_contract_uses_best_rounds_and_with_rounds() -> No
 def test_features_with_matrix_preserves_events_and_from_arrow_preserves_zero_rows() -> None:
     ref = pa.table({"covariate_id": pa.array([10, 20], pa.int64())})
     # Row 1 (row_id=101) has ALL ZEROS!
-    mat = csr_matrix(np.array([[1.0, 0.0], [0.0, 0.0], [0.0, 2.0]], dtype=np.float64))
+    mat = csr_array(np.array([[1.0, 0.0], [0.0, 0.0], [0.0, 2.0]], dtype=np.float64))
     row_ids = np.array([100, 101, 102], dtype=np.int64)
     events = EventArrays(
         indptr=np.array([0, 1, 1, 1], dtype=np.int64),

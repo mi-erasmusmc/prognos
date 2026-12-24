@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos import _codec
@@ -83,7 +83,7 @@ def test_screen_interactions_var_weights_prevents_rare_outcome_zero_event_inflat
     dense[0:100, 1] = 1.0
     dense[200:300, 2] = 1.0
     dense[200:300, 3] = 1.0
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
 
     resid = y - p
     var_w = p * (1.0 - p)
@@ -143,13 +143,13 @@ def test_apply_pairwise_products_f32_overflow_underflow_and_nonfinite_scale() ->
         ],
         dtype=np.float32,
     )
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     pa_arr = np.array([0], dtype=np.int64)
     pb_arr = np.array([1], dtype=np.int64)
     out_ip, out_idx, out_data = native.apply_pairwise_products_csr(
         mat.indptr, mat.indices, mat.data, 2, pa_arr, pb_arr, 1.0
     )
-    out = csr_matrix((out_data, out_idx, out_ip), shape=(3, 3))
+    out = csr_array((out_data, out_idx, out_ip), shape=(3, 3))
     assert out.data.dtype == np.float32
     assert np.all(np.isfinite(out.data))
     assert np.all(out.data != 0.0)
@@ -234,7 +234,7 @@ def test_preprocessing_presets_and_interactions_conflict_guards() -> None:
     )
 
     # fit() also guards against the same conflict.
-    X = csr_matrix(np.eye(20, 4, dtype=np.float64))
+    X = csr_array(np.eye(20, 4, dtype=np.float64))
     y = np.array([i % 2 == 0 for i in range(20)], dtype=np.bool_)
     data = pg.PredictionData.from_csr(X, outcome=y)
     with pytest.raises(SpecError, match="cannot be combined with a custom preprocessing"):
@@ -247,7 +247,7 @@ def test_prepared_split_missingness_guard_still_catches_xgb_split_for_logistic()
     # neither Impute nor Normalize("robust")) MUST still raise SpecError when measurements exist.
     rng = np.random.default_rng(7)
     n = 60
-    mat = csr_matrix(
+    mat = csr_array(
         np.column_stack(
             [
                 rng.binomial(1, 0.4, size=n).astype(np.float64),
@@ -258,7 +258,7 @@ def test_prepared_split_missingness_guard_still_catches_xgb_split_for_logistic()
     # Keep column 1 genuinely sparse (missing != 0)
     mat_c = mat.tocsc()
     c1_rows = np.flatnonzero(mat[:, 1].toarray().ravel() != 0.0)
-    mat_sparse = csr_matrix(
+    mat_sparse = csr_array(
         (
             np.concatenate([mat[:, 0].data, mat[:, 1].toarray().ravel()[c1_rows]]),
             (
@@ -341,7 +341,7 @@ def test_recency_skipped_by_log_counts_deduped_by_presence_and_sparse_for_xgboos
         ],
         dtype=np.float64,
     )
-    feats = Features.from_csr(csr_matrix(dense), ref, row_ids=np.arange(4, dtype=np.int64))
+    feats = Features.from_csr(csr_array(dense), ref, row_ids=np.arange(4, dtype=np.int64))
 
     # 1. LogTransform("counts") transforms count (10), skips both recency columns (11, 12).
     fitted_log = fit_log_transform(feats, columns="counts")
@@ -388,7 +388,7 @@ def test_fitted_screened_interactions_rust_vs_python_parity_and_load_validation(
             {"covariate_id": 200, "name": "b", "is_binary": True, "missing_means_zero": True},
         ]
     )
-    mat = csr_matrix(np.array([[2.0, 1.0], [3.0, 0.0], [0.0, 1.0], [4.0, 1.0]], dtype=np.float64))
+    mat = csr_array(np.array([[2.0, 1.0], [3.0, 0.0], [0.0, 1.0], [4.0, 1.0]], dtype=np.float64))
     feats = Features.from_csr(mat, ref, row_ids=np.arange(4, dtype=np.int64))
     fitted = FittedScreenedInteractions(
         [
@@ -443,7 +443,7 @@ def test_screened_interactions_recovers_planted_interaction_and_prunes_at_predic
     y = rng.random(n) < (1.0 / (1.0 + np.exp(-logits)))
 
     data = pg.PredictionData.from_csr(
-        csr_matrix(X_dense),
+        csr_array(X_dense),
         outcome=y,
         covariate_names=["age in years", "x1", "x2", *[f"n{k}" for k in range(6)]],
         is_binary=[False, True, True, *([True] * 6)],
@@ -507,7 +507,7 @@ def test_logistic_interactions_eunomia_report_and_plp_bridge_hint(
 def test_screened_interactions_handles_tiny_or_single_class_cohort() -> None:
     pytest.importorskip("cyclops")
     ref = _make_ref([{"covariate_id": 1, "name": "a"}, {"covariate_id": 2, "name": "b"}])
-    mat = csr_matrix(np.ones((10, 2), dtype=np.float64))
+    mat = csr_array(np.ones((10, 2), dtype=np.float64))
     feats = Features.from_csr(mat, ref, row_ids=np.arange(10, dtype=np.int64))
     td = TrainingData(
         features=feats,
@@ -550,14 +550,14 @@ def test_find_duplicate_columns_csr_rust_matches_python_across_dtypes(
         ],
         dtype=val_dtype,
     )
-    mat = csr_matrix(dense)
+    mat = csr_array(dense)
     # Inject an explicit 0.0 into row 1 col 4 (mmz=True) to test implicit==explicit 0 handling.
     rows_l, cols_l = mat.nonzero()
     vals_l = mat.data
     rows_l = np.append(rows_l, 1)
     cols_l = np.append(cols_l, 4)
     vals_l = np.append(vals_l, val_dtype(0.0))
-    mat2 = csr_matrix((vals_l, (rows_l, cols_l)), shape=dense.shape, dtype=val_dtype)
+    mat2 = csr_array((vals_l, (rows_l, cols_l)), shape=dense.shape, dtype=val_dtype)
     mat2.sort_indices()
     ip = mat2.indptr.astype(idx_dtype)
     idx = mat2.indices.astype(idx_dtype)
@@ -657,7 +657,7 @@ def test_remove_redundant_duplicates_prefers_leaf_and_narrow_window_and_preserve
         ],
         dtype=np.float64,
     )
-    feats = Features.from_csr(csr_matrix(dense), ref, row_ids=np.arange(4, dtype=np.int64))
+    feats = Features.from_csr(csr_array(dense), ref, row_ids=np.arange(4, dtype=np.int64))
 
     fitted = fit_remove_redundant(feats, one_hot=False, duplicates=True)
     # Kept: 1001 (leaf -30d), 1004 (ancestor all-time), 2001 & 2002 (both sexes)
@@ -753,7 +753,7 @@ def test_screened_interactions_survival_martingale_detects_interaction_and_fallb
             {"covariate_id": 13, "name": "cond_d", "is_binary": True},
         ]
     )
-    mat = csr_matrix(np.column_stack([x0, x1, x2, x3]))
+    mat = csr_array(np.column_stack([x0, x1, x2, x3]))
     feats = Features.from_csr(mat, ref, row_ids=np.arange(n, dtype=np.int64))
     td_surv = TrainingData(
         features=feats,

@@ -51,7 +51,9 @@ _ALLOWED_SKOPS_TYPES: frozenset[str] = frozenset(
     {
         "collections.OrderedDict",
         "numpy.dtype",
+        "scipy.sparse._csc.csc_array",
         "scipy.sparse._csc.csc_matrix",
+        "scipy.sparse._csr.csr_array",
         "scipy.sparse._csr.csr_matrix",
         "sklearn._loss._loss.CyExponentialLoss",
         "sklearn._loss._loss.CyHalfBinomialLoss",
@@ -610,10 +612,10 @@ def _normalize_state(value: object, *, seen: set[int]) -> object:
         return {"__generator__": _normalize_state(value.bit_generator.state, seen=seen)}
     if isinstance(value, type):
         return {"__type__": f"{value.__module__}.{value.__qualname__}"}
-    from scipy.sparse import csr_matrix, issparse
+    from scipy.sparse import csr_array, issparse
 
     if issparse(value):
-        csr = csr_matrix(cast("Any", value))
+        csr = csr_array(cast("Any", value))
         csr.sort_indices()
         return {
             "__sparse__": f"{type(value).__module__}.{type(value).__qualname__}",

@@ -15,7 +15,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 
@@ -1323,7 +1323,6 @@ _MAX_BOOTSTRAP_WORKERS = 4
 _NATIVE_BOOTSTRAP_WORK_THRESHOLD = 5_000_000
 _NATIVE_BOOTSTRAP_WORKERS = 16
 _BOOTSTRAP_BATCH_SIZE = 16
-_T = TypeVar("_T")
 
 _BLAS_SYMBOL_PAIRS: tuple[tuple[str, str], ...] = (
     ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
@@ -1424,13 +1423,13 @@ def _bootstrap_workers(n_persons: int, bootstrap_samples: int) -> int:
     return max(1, min(cap, os.cpu_count() or 1, bootstrap_samples))
 
 
-def _run_bootstrap(
-    one_sample: Callable[[int], _T],
+def _run_bootstrap[T](
+    one_sample: Callable[[int], T],
     n_persons: int,
     bootstrap_samples: int,
     *,
     workers: int | None = None,
-) -> list[_T]:
+) -> list[T]:
     """Run ``one_sample(0..bootstrap_samples-1)`` in exact index order."""
     n_workers = (
         _bootstrap_workers(n_persons, bootstrap_samples) if workers is None else max(1, workers)
@@ -1444,7 +1443,7 @@ def _run_bootstrap(
             for start in range(0, bootstrap_samples, chunk)
         ]
 
-        def run_chunk(indices: range) -> list[_T]:
+        def run_chunk(indices: range) -> list[T]:
             return [one_sample(b) for b in indices]
 
         with ThreadPoolExecutor(max_workers=len(ranges)) as pool:

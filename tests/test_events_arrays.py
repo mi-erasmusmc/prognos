@@ -181,7 +181,7 @@ def test_torch_types_config_and_validation() -> None:
 
 def test_torch_runtime_contracts() -> None:
     torch = pytest.importorskip("torch")
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     assert resolve_device("cpu").type == "cpu"
     assert resolve_device("auto").type in ("cuda", "mps", "cpu")
@@ -212,10 +212,10 @@ def test_torch_runtime_contracts() -> None:
     assert batch.to(torch.device("cpu")).feature_ids.device.type == "cpu"
 
     ref = pa.table({"covariate_id": pa.array([101, 202], pa.int64())})
-    ok = Features.from_csr(csr_matrix([[1.0, 2.0]]), ref)
+    ok = Features.from_csr(csr_array([[1.0, 2.0]]), ref)
     assert covariate_ids_of(ok).tolist() == [101, 202]
     check_finite_features(ok)
-    bad = Features.from_csr(csr_matrix([[np.nan, 2.0]]), ref)
+    bad = Features.from_csr(csr_array([[np.nan, 2.0]]), ref)
     with pytest.raises(DataError, match="infinite or NaN"):
         check_finite_features(bad)
 

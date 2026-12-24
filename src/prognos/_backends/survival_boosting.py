@@ -46,6 +46,8 @@ from prognos._backends.lightgbm import (
     _LIGHTGBM_CACHE,
     _SPARSE_CELL_THRESHOLD,
     _build_streamed_lgb_dataset,
+    _lgb_dataset_from_csr,
+    _lgb_predict_csr,
     _lightgbm,
 )
 from prognos._backends.steps import _absence_is_unknown
@@ -59,7 +61,7 @@ from prognos.extend import Features, FittedEstimator, TrainingData
 if TYPE_CHECKING:
     import pyarrow as pa
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     from prognos.models import SurvivalLightGBM, SurvivalXGBoost
 
@@ -343,12 +345,12 @@ def _build_person_period_plan(
 
 
 def _append_two_time_cols(
-    csr: csr_matrix,
+    csr: csr_array,
     mid_vals: NDArray[np.float64],
     log_w_vals: NDArray[np.float64],
     *,
     dtype: Literal["float32", "float64"],
-) -> csr_matrix:
+) -> csr_array:
     """Append two dense scalar time columns ``(midpoint, log_width)`` to a CSR matrix."""
     out_dtype = np.float32 if dtype == "float32" else np.float64
     n_rows, n_cols = csr.shape
@@ -1376,10 +1378,10 @@ def _build_pp_lightgbm_dataset_pair(
     drop_zero = ~unknown
 
     def _expand_slice(
-        raw_mat: csr_matrix,
+        raw_mat: csr_array,
         p_idx: NDArray[np.int64],
         b_idx: NDArray[np.int32],
-    ) -> csr_matrix:
+    ) -> csr_array:
         gathered = raw_mat[p_idx]
         prepared = _prepare_csr_slice(
             gathered,
@@ -1395,26 +1397,26 @@ def _build_pp_lightgbm_dataset_pair(
         train_mat = _expand_slice(
             train_features.to_csr(), train_plan.patient_idx, train_plan.bin_idx
         )
-        dtrain = lgb.Dataset(
+        dtrain = _lgb_dataset_from_csr(
+            lgb,
             train_mat,
             label=train_plan.label,
             weight=train_plan.weight,
             init_score=train_plan.offset,
-            params=dict(dataset_params),
-            free_raw_data=True,
-        ).construct()
+            dataset_params=dataset_params,
+        )
         dval = None
         if val_features is not None and val_plan is not None and val_plan.patient_idx.size > 0:
             val_mat = _expand_slice(val_features.to_csr(), val_plan.patient_idx, val_plan.bin_idx)
-            dval = lgb.Dataset(
+            dval = _lgb_dataset_from_csr(
+                lgb,
                 val_mat,
                 label=val_plan.label,
                 weight=val_plan.weight,
                 init_score=val_plan.offset,
                 reference=dtrain,
-                params=dict(dataset_params),
-                free_raw_data=True,
-            ).construct()
+                dataset_params=dataset_params,
+            )
         return dtrain, dval, None
 
     # Streamed CSR construction: builds one unified train Dataset and derives dval via
@@ -1601,9 +1603,11 @@ class SurvivalLightGBMFitted(FittedEstimator):
                 )
                 if hybrid_reorder is not None:
                     aug = aug[:, hybrid_reorder]
-                raw_margin = np.asarray(
-                    self._booster.predict(aug, num_iteration=self._n_trees, raw_score=True),
-                    dtype=np.float64,
+                raw_margin = _lgb_predict_csr(
+                    self._booster,
+                    aug,
+                    num_iteration=self._n_trees,
+                    raw_score=True,
                 )
                 shifted = raw_margin + self._base_offset
                 if self._method == "discrete":

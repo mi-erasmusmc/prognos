@@ -31,7 +31,7 @@ from prognos._errors import DataError, message
 if TYPE_CHECKING:
     import pyarrow as pa
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
 __all__ = ["csr_from_parquet", "csr_from_table"]
 
@@ -105,7 +105,7 @@ def _try_native_csr_from_table(
     binary: NDArray[np.bool_] | None,
     all_cols_known: bool,
     dtype: Literal["float32", "float64"] = "float64",
-) -> csr_matrix | None:
+) -> csr_array | None:
     if table.num_rows > _MAX_NNZ:
         return None
     native = native_module()
@@ -179,7 +179,7 @@ def csr_from_table(
     binary: NDArray[np.bool_] | None = None,
     all_cols_known: bool = False,
     dtype: Literal["float32", "float64"] = "float64",
-) -> csr_matrix:
+) -> csr_array:
     """Build a CSR matrix from a long-format Arrow table.
 
     Args:
@@ -232,7 +232,7 @@ def _try_native_csr_from_parquet(
     batch_rows: int,
     all_cols_known: bool,
     dtype: Literal["float32", "float64"] = "float64",
-) -> csr_matrix | None:
+) -> csr_array | None:
     native = native_module()
     if native is None:
         return None
@@ -347,7 +347,7 @@ def csr_from_parquet(
     batch_rows: int = 1_000_000,
     all_cols_known: bool = False,
     dtype: Literal["float32", "float64"] = "float64",
-) -> csr_matrix:
+) -> csr_array:
     """Build a CSR matrix from a long-format Parquet file, streaming record batches.
 
     Args:
@@ -529,8 +529,8 @@ def _build(
     *,
     all_cols_known: bool = False,
     dtype: Literal["float32", "float64"] = "float64",
-) -> csr_matrix:
-    from scipy.sparse import csr_matrix
+) -> csr_array:
+    from scipy.sparse import csr_array
 
     out_dtype = np.float32 if dtype == "float32" else np.float64
     rows = _Lookup(row_ids, "row ids")
@@ -652,7 +652,7 @@ def _build(
                 fill[row_pos[starts]] += lengths
             del fill
 
-    matrix = csr_matrix((data, indices, indptr), shape=(n_rows, n_cols), copy=False)
+    matrix = csr_array((data, indices, indptr), shape=(n_rows, n_cols), copy=False)
     if nnz == 0:
         matrix.has_sorted_indices = True
         matrix.has_canonical_format = True
@@ -687,7 +687,7 @@ def _build(
         sums = sums.astype(out_dtype)
     groups_before = np.r_[0, np.cumsum(first)]
     new_indptr = groups_before[indptr].astype(index_dtype)
-    result = csr_matrix((sums, group_cols, new_indptr), shape=(n_rows, n_cols), copy=False)
+    result = csr_array((sums, group_cols, new_indptr), shape=(n_rows, n_cols), copy=False)
     result.has_sorted_indices = True
     result.has_canonical_format = True
     return result

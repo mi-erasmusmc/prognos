@@ -14,7 +14,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._db.covariates import run_analyses
@@ -81,7 +81,7 @@ def _synthetic_binary_data(n: int = 160, seed: int = 11) -> pg.PredictionData:
     x1 = rng.binomial(1, 0.35, size=n).astype(np.float32)
     x2 = rng.normal(0.0, 1.0, size=n).astype(np.float32)
     x3 = rng.binomial(1, 0.5, size=n).astype(np.float32)
-    X = csr_matrix(np.column_stack([x0, x1, x2, x3]))
+    X = csr_array(np.column_stack([x0, x1, x2, x3]))
     logits = -0.8 + 1.4 * x0 - 1.0 * x1 + 0.6 * x2
     probs = 1.0 / (1.0 + np.exp(-logits))
     y = rng.uniform(size=n) < probs
@@ -109,7 +109,7 @@ def _synthetic_survival_data(n: int = 200, seed: int = 23) -> pg.PredictionData:
     x0 = rng.binomial(1, 0.4, size=n).astype(np.float32)
     x1 = rng.binomial(1, 0.35, size=n).astype(np.float32)
     x2 = rng.normal(0.0, 1.0, size=n).astype(np.float32)
-    X = csr_matrix(np.column_stack([x0, x1, x2]))
+    X = csr_array(np.column_stack([x0, x1, x2]))
     rate = np.exp(-5.8 + 1.2 * x0 - 0.8 * x1 + 0.5 * x2)
     event_time = np.maximum(1, rng.exponential(1.0 / rate).astype(np.int64))
     censor_time = rng.integers(120, 420, size=n, dtype=np.int64)
@@ -466,7 +466,7 @@ def test_problem_cohort_partition_and_predict_defensive_checks() -> None:
 
     # predict() dense numpy hint and upfront label check
     model = pg.fit(LogisticRegression(variance=1.0), data, seed=0)
-    with pytest.raises(SpecError, match="csr_matrix"):
+    with pytest.raises(SpecError, match="csr_array"):
         pg.predict(model, np.zeros((5, 4)))  # type: ignore[arg-type]
     with pytest.raises(SpecError, match="label"):
         pg.predict(model, data, label="bogus")  # type: ignore[arg-type]

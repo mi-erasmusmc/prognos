@@ -31,7 +31,7 @@ from prognos.extend import Features, FittedEstimator, TrainingData
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     from prognos.models import XGBoost
 
@@ -113,9 +113,9 @@ def boosting_fold_cache(
         _BOOSTING_CACHE.max_entries = previous_max
 
 
-def _prepare_csr_cached(features: Features) -> csr_matrix:
+def _prepare_csr_cached(features: Features) -> csr_array:
     """Return ``_prepare_csr(features)``, cached per thread during one CV fold."""
-    prepared_cache: dict[tuple[int, int, int], tuple[csr_matrix, Features]] | None = getattr(
+    prepared_cache: dict[tuple[int, int, int], tuple[csr_array, Features]] | None = getattr(
         _BOOSTING_CACHE, "prepared", None
     )
     if prepared_cache is None:
@@ -172,9 +172,9 @@ def _prepare_csr_filled(
     limit_subject: str,
     limit_fix: str,
     dtype: Literal["float32", "float64"] = "float64",
-) -> csr_matrix:
+) -> csr_array:
     """Materialize explicit ``fill_value`` for ``fill_mask`` columns and drop explicit zeros."""
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     matrix = features.to_csr()
     if matrix.data.size and not np.all(np.isfinite(matrix.data)):
@@ -283,7 +283,7 @@ def _prepare_csr_filled(
             new_indices[dst] = c_idx[m]
             new_data[dst] = c_dat[m].astype(out_dtype, copy=False)
 
-        prepared = csr_matrix(
+        prepared = csr_array(
             (new_data, new_indices, new_indptr), shape=(n_rows, n_cols), copy=False
         )
         prepared.sort_indices()
@@ -298,7 +298,7 @@ def _prepare_csr_filled(
             indptr = np.empty(n_rows + 1, dtype=np.int64)
             indptr[0] = 0
             np.cumsum(row_counts, out=indptr[1:])
-            filtered = csr_matrix(
+            filtered = csr_array(
                 (matrix.data[keep].astype(out_dtype, copy=False), matrix.indices[keep], indptr),
                 shape=matrix.shape,
                 copy=False,
@@ -306,7 +306,7 @@ def _prepare_csr_filled(
             filtered.has_sorted_indices = matrix.has_sorted_indices
             return filtered
     if matrix.data.dtype != out_dtype:
-        casted = csr_matrix(
+        casted = csr_array(
             (matrix.data.astype(out_dtype, copy=False), matrix.indices, matrix.indptr),
             shape=matrix.shape,
             copy=False,
@@ -354,16 +354,16 @@ def _xgboost_fill_masks(features: Features) -> tuple[NDArray[np.bool_], NDArray[
 
 
 def _prepare_csr_slice(
-    matrix: csr_matrix,
+    matrix: csr_array,
     *,
     fill_mask: NDArray[np.bool_],
     drop_zero: NDArray[np.bool_],
     fill_value: float,
     estimator_label: str,
     dtype: Literal["float32", "float64"] = "float32",
-) -> csr_matrix:
+) -> csr_array:
     """Prepare one CSR row slice with explicit ``fill_value`` on ``fill_mask`` columns."""
-    from scipy.sparse import csr_matrix as csr_cls
+    from scipy.sparse import csr_array as csr_cls
 
     if matrix.data.size and not np.all(np.isfinite(matrix.data)):
         raise DataError(
@@ -449,7 +449,7 @@ def _prepare_csr_slice(
     return matrix
 
 
-def _prepare_csr(features: Features) -> csr_matrix:
+def _prepare_csr(features: Features) -> csr_array:
     """Return a sparse CSR matrix suitable for ``xgb.DMatrix(..., missing=np.nan)``."""
     fill_mask, drop_zero = _xgboost_fill_masks(features)
     return _prepare_csr_filled(
@@ -520,7 +520,7 @@ def _build_xgboost_matrices(
     class _ChunkedCsrIter(xgb.DataIter):  # type: ignore[misc]
         def __init__(
             self,
-            mat: csr_matrix,
+            mat: csr_array,
             lbl: NDArray[np.float32],
             wt: NDArray[np.float32] | None,
             mgn: NDArray[np.float32] | None,

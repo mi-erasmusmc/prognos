@@ -26,9 +26,9 @@ def _multi_entry_data(seed: int = 11) -> pg.PredictionData:
     person_risk = rng.uniform(0.15, 0.55, size=n_persons)
     person_y = rng.random(n_persons) < person_risk
     outcome = np.repeat(person_y, reps)
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
-    x = csr_matrix(rng.normal(0.0, 1.0, size=(n_rows, 5)))
+    x = csr_array(rng.normal(0.0, 1.0, size=(n_rows, 5)))
     return pg.PredictionData.from_csr(
         x,
         outcome=outcome,

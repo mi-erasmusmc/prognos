@@ -26,7 +26,7 @@ print(result.evaluation["test"])
 
 ## Installation
 
-`prognos` requires **Python 3.11+**.
+`prognos` requires **Python 3.12+**.
 
 === "Linux / macOS"
 

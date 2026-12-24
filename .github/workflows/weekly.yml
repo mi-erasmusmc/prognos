@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - resolution: lowest-direct
-            python: "3.11"
+            python: "3.12"
           - resolution: highest
             python: "3.14"
     steps:

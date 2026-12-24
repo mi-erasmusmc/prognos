@@ -196,19 +196,19 @@ cov = (
     `Covariates.default()` and `Covariates.plp()` leave `name=None`, so remove them by class
     (`RiskScore`) or by value (`RiskScore("charlson")`).
 
-## Sparse CSR matrices
+## Sparse CSR arrays
 
-If your features are already in a SciPy sparse matrix (for example, from an external pipeline or a
+If your features are already in a SciPy sparse array (for example, from an external pipeline or a
 synthetic simulation), skip database extraction with `PredictionData.from_csr(...)` and score new
-matrices directly with `pg.predict(model, X_csr)`:
+arrays directly with `pg.predict(model, X_csr)`:
 
 ```python
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 import prognos as pg
 
 rng = np.random.default_rng(42)
-X = csr_matrix(rng.binomial(1, 0.15, size=(400, 12)).astype(np.float64))
+X = csr_array(rng.binomial(1, 0.15, size=(400, 12)).astype(np.float64))
 y = (X[:, 0].toarray().ravel() + rng.normal(0, 1.2, size=400)) > 0.8
 
 data = pg.PredictionData.from_csr(X, outcome=y)

@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._data import CovariateData
@@ -102,7 +102,7 @@ def _synthetic_data_with_measurements(seed: int = 7) -> pg.PredictionData:
     cols_arr.append(5)
     vals_arr.append(1.0)
 
-    X = csr_matrix(
+    X = csr_array(
         (
             np.asarray(vals_arr, dtype=np.float64),
             (np.asarray(rows_arr, dtype=np.int64), np.asarray(cols_arr, dtype=np.int64)),

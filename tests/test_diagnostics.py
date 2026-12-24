@@ -655,7 +655,7 @@ def test_diagnose_candidate_covariates_avoids_to_arrow_and_matches_across_storag
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CSR, Arrow, and disk-backed Parquet agree and avoid materializing long Arrow."""
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     n = 4000
     test = list(range(3000, 4000))
@@ -667,7 +667,7 @@ def test_diagnose_candidate_covariates_avoids_to_arrow_and_matches_across_storag
     rows_l = list(range(3000)) + list(range(3000, 4000)) + [0, 1] + list(range(10))
     cols_l = [0] * 3000 + [1] * 1000 + [2, 2] + [3] * 10
     vals_l = [1.0] * 3000 + [1.0] * 1000 + [1.0, 1.0] + [0.0] * 10
-    mat = csr_matrix((np.array(vals_l, dtype=np.float32), (rows_l, cols_l)), shape=(n, 4))
+    mat = csr_array((np.array(vals_l, dtype=np.float32), (rows_l, cols_l)), shape=(n, 4))
 
     csr_data = PredictionData.from_csr(
         mat,

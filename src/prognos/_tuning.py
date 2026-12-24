@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Generic, Literal, TypeVar
+from typing import Literal
 
 from prognos._errors import SpecError, message
 from prognos._errors import check_choice as _check_choice
@@ -15,16 +15,14 @@ from prognos._errors import is_number as _is_number
 
 __all__ = ["Choice", "LogUniform", "Search", "Tuning", "Uniform"]
 
-T = TypeVar("T")
-
 
 @dataclass(frozen=True, slots=True)
-class Search(Generic[T]):
+class Search[T]:
     """Base class of a hyperparameter given as candidates instead of one value."""
 
 
 @dataclass(frozen=True, slots=True)
-class Choice(Search[T]):
+class Choice[T](Search[T]):
     """Try each of these values.
 
     Example:

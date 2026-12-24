@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from numpy.typing import NDArray
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._backends.cyclops import (
@@ -632,7 +632,7 @@ def test_auto_search_variance_handles_non_finite_scorer_without_assertion_error(
     pytest.importorskip("cyclops")
     rng = np.random.default_rng(123)
     n = 60
-    x = csr_matrix(rng.binomial(1, 0.3, size=(n, 5)).astype(np.float64))
+    x = csr_array(rng.binomial(1, 0.3, size=(n, 5)).astype(np.float64))
     y = np.array([i % 5 == 0 for i in range(n)], dtype=np.bool_)
     days = np.full(n, 365, dtype=np.int64)
     persons = np.arange(n, dtype=np.int64)
@@ -671,7 +671,7 @@ def test_fit_cox_rejects_placeholder_with_missing_linear_predictor(
     import prognos._backends.cyclops as cyc_mod
 
     n = 20
-    empty = csr_matrix((n, 3), dtype=np.float64)
+    empty = csr_array((n, 3), dtype=np.float64)
     ref = _make_ref([1, 2, 3], is_binary=[True] * 3)
     td = TrainingData(
         features=Features.from_csr(empty, ref, row_ids=np.arange(n, dtype=np.int64)),
@@ -742,11 +742,11 @@ def test_predict_uniformly_rejects_duplicate_rows(tmp_path: Path) -> None:
 def test_fitted_scaling_float32_overflow_promotes_to_float64_and_step_order() -> None:
     # 1. Float32 scaling overflow promotes back to finite float64
     ref = _make_ref([10], is_binary=[False])
-    train_csr = csr_matrix(np.array([[1e-10], [0.0]], dtype=np.float32))
+    train_csr = csr_array(np.array([[1e-10], [0.0]], dtype=np.float32))
     fitted = fit_normalize_max(Features.from_csr(train_csr, ref, row_ids=np.array([0, 1])))
     assert isinstance(fitted, FittedScaling)
 
-    test_csr = csr_matrix(np.array([[1e30], [1e-10]], dtype=np.float32))
+    test_csr = csr_array(np.array([[1e30], [1e-10]], dtype=np.float32))
     transformed = fitted.transform(Features.from_csr(test_csr, ref, row_ids=np.array([0, 1])))
     mat = transformed.to_csr()
     assert mat.data.dtype == np.float64

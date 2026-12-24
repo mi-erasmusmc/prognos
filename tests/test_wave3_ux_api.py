@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 import prognos._analysis as analysis_module
@@ -89,7 +89,7 @@ def _synthetic_data(n: int = 120, *, n_outcomes: int = 30, seed: int = 0) -> pg.
     order = np.argsort(score)
     y = np.zeros(n, dtype=bool)
     y[order[-n_outcomes:]] = True
-    X = csr_matrix(X_dense)
+    X = csr_array(X_dense)
     problem = pg.Problem(
         target=pg.Cohort(1),
         outcome=pg.Cohort(2),

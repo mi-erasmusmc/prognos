@@ -9,7 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from numpy.typing import NDArray
-from scipy.sparse import coo_matrix, csr_matrix
+from scipy.sparse import coo_array, csr_array
 
 from prognos._engine import csr as csr_module
 from prognos._engine.csr import csr_from_parquet, csr_from_table
@@ -51,16 +51,16 @@ def _expected(
             cols.append(col_pos[c])
             vals.append(v)
     shape = (len(row_ids), len(covariate_ids))
-    summed = coo_matrix((vals, (rows, cols)), shape=shape).toarray()
-    counts = coo_matrix((np.ones(len(vals)), (rows, cols)), shape=shape).toarray()
+    summed = coo_array((vals, (rows, cols)), shape=shape).toarray()
+    counts = coo_array((np.ones(len(vals)), (rows, cols)), shape=shape).toarray()
     nonzero = np.array([v != 0 for v in vals], dtype=np.float64)
-    present = coo_matrix((nonzero, (rows, cols)), shape=shape).toarray() > 0
+    present = coo_array((nonzero, (rows, cols)), shape=shape).toarray() > 0
     repeated = counts[:, binary] > 1
     summed[:, binary] = np.where(repeated, present[:, binary].astype(float), summed[:, binary])
     return summed
 
 
-def _assert_canonical(matrix: csr_matrix) -> None:
+def _assert_canonical(matrix: csr_array) -> None:
     assert matrix.dtype == np.float64
     assert matrix.indices.dtype == np.int32
     assert matrix.indptr.dtype == np.int32
@@ -165,7 +165,7 @@ def test_csr_rejects_more_non_zeros_than_a_matrix_holds(monkeypatch: pytest.Monk
         csr_from_table(table, row_ids=np.array([0, 1]), covariate_ids=np.array([1, 2]))
 
 
-def _stored(matrix: csr_matrix) -> set[tuple[int, int]]:
+def _stored(matrix: csr_array) -> set[tuple[int, int]]:
     """The (row, column) of every stored entry, zeros included."""
     rows = np.repeat(np.arange(matrix.shape[0]), np.diff(matrix.indptr))
     return set(zip(rows.tolist(), matrix.indices.tolist(), strict=True))
@@ -178,7 +178,7 @@ def _both_builders(
     row_ids: NDArray[np.int64],
     covariate_ids: NDArray[np.int64],
     binary: NDArray[np.bool_],
-) -> list[csr_matrix]:
+) -> list[csr_array]:
     """The matrix from the table, and from the same records streamed from Parquet."""
     path = tmp_path / "covariates.parquet"
     pq.write_table(table, path, row_group_size=7)

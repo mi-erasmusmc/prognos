@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_array
 
 import prognos as pg
 from prognos._analysis.development import _warn_about_follow_up
@@ -125,7 +125,7 @@ def test_study_result_report_defaults_to_study_min_cell_count(tmp_path: Path) ->
     y = np.zeros(60, dtype=bool)
     y[:7] = True  # 7 outcomes: >= 5, but < 10!
     data = pg.PredictionData.from_csr(
-        csr_matrix(X_dense),
+        csr_array(X_dense),
         outcome=y,
         source=DataSource(
             name="site_strict",
@@ -268,7 +268,7 @@ def test_partition_clash_omits_person_id() -> None:
 
 def test_follow_up_warning_suppresses_small_counts() -> None:
     # 3 of 50 incomplete = 6% (> 5%), small count 3 must be suppressed in warning!
-    X = csr_matrix(np.eye(50, 2, dtype=np.float32))
+    X = csr_array(np.eye(50, 2, dtype=np.float32))
     y = np.array([1] * 10 + [0] * 40, dtype=bool)
     days = np.full(50, 365, dtype=np.int32)
     days[:3] = 100
@@ -318,9 +318,9 @@ def test_dynamic_exported_minimum_in_printed_summaries() -> None:
 
 def test_from_csr_null_demographics_and_predict_without_label() -> None:
     rng = np.random.default_rng(123)
-    X_train = csr_matrix(rng.binomial(1, 0.3, size=(120, 5)).astype(np.float32))
+    X_train = csr_array(rng.binomial(1, 0.3, size=(120, 5)).astype(np.float32))
     y_train = rng.binomial(1, 0.25, size=120).astype(bool)
-    X_test = csr_matrix(rng.binomial(1, 0.3, size=(40, 5)).astype(np.float32))
+    X_test = csr_array(rng.binomial(1, 0.3, size=(40, 5)).astype(np.float32))
     y_test = rng.binomial(1, 0.25, size=40).astype(bool)
 
     train_data = pg.PredictionData.from_csr(X_train, outcome=y_train)
@@ -486,15 +486,15 @@ def test_defensive_input_guards_raise_prognos_errors(tmp_path: Path) -> None:
         )
 
     # from_csr guards
-    X = csr_matrix(np.eye(10, 3, dtype=np.float32))
+    X = csr_array(np.eye(10, 3, dtype=np.float32))
     y = np.array([1, 0] * 5, dtype=bool)
     with pytest.raises(DataError, match="sequence of strings"):
         pg.PredictionData.from_csr(X, outcome=y, covariate_names="abc")  # type: ignore[arg-type]
     with pytest.raises(DataError, match="32-bit"):
         pg.PredictionData.from_csr(X, outcome=y, days_at_risk=np.full(10, 2**32, dtype=np.int64))
     with pytest.raises(DataError, match="real numeric"):
-        pg.PredictionData.from_csr(csr_matrix(np.ones((10, 3), dtype=np.complex64)), outcome=y)
-    with pytest.raises(DataError, match="SciPy sparse matrix"):
+        pg.PredictionData.from_csr(csr_array(np.ones((10, 3), dtype=np.complex64)), outcome=y)
+    with pytest.raises(DataError, match="SciPy sparse array"):
         pg.PredictionData.from_csr(
             np.ones((10, 3), dtype=np.float32),  # type: ignore[arg-type]
             outcome=y,

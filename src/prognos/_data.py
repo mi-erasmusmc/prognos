@@ -89,7 +89,7 @@ from prognos.extend import ExtractionContext
 if TYPE_CHECKING:
     import pyarrow as pa
     from numpy.typing import NDArray
-    from scipy.sparse import csr_matrix, sparray, spmatrix
+    from scipy.sparse import csr_array, sparray
 
     from prognos._engine.events import EventArrays
 
@@ -282,7 +282,7 @@ class CovariateData:
     )
 
     _all_cols_in_reference: bool
-    _csr: csr_matrix | None
+    _csr: csr_array | None
     _finalizer: weakref.finalize[Any, Any] | None
     _owner: object | None
     _reference: pa.Table
@@ -300,7 +300,7 @@ class CovariateData:
         n_rows: int,
         table: pa.Table | None = None,
         path: str | os.PathLike[str] | None = None,
-        csr: csr_matrix | None = None,
+        csr: csr_array | None = None,
         valid_row_ids: NDArray[np.int64] | None = None,
         all_cols_in_reference: bool = False,
         _owned_dir: str | os.PathLike[str] | None = None,
@@ -453,8 +453,8 @@ class CovariateData:
 
     def to_csr(
         self, *, row_ids: Sequence[int] | NDArray[np.integer[Any]] | None = None
-    ) -> csr_matrix:
-        """Return the covariates as a SciPy CSR matrix. Nothing is made dense.
+    ) -> csr_array:
+        """Return the covariates as a SciPy CSR array. Nothing is made dense.
 
         A binary covariate that occurs several times for one entry (such as a concept
         recorded on several days, from `Events`) is 1, not
@@ -522,7 +522,7 @@ class CovariateData:
         row_ids: NDArray[np.int64],
         covariate_ids: NDArray[np.int64],
         dtype: Literal["float32", "float64"] = "float64",
-    ) -> csr_matrix:
+    ) -> csr_array:
         """Return the matrix for some rows and some covariates, in the orders given.
 
         A covariate that this data does not have is a column of zeros, which is how a
@@ -850,8 +850,8 @@ class PredictionData:
 
     def to_csr(
         self, *, row_ids: Sequence[int] | NDArray[np.integer[Any]] | None = None
-    ) -> csr_matrix:
-        """Return the covariates as a SciPy CSR matrix (shortcut for ``covariate_data.to_csr``)."""
+    ) -> csr_array:
+        """Return the covariates as a SciPy CSR array (shortcut for ``covariate_data.to_csr``)."""
         if row_ids is None:
             return self._covariate_data.to_csr()
         return self._covariate_data.to_csr(row_ids=np.asarray(row_ids, dtype=np.int64))
@@ -972,7 +972,7 @@ class PredictionData:
     @classmethod
     def from_csr(
         cls,
-        matrix: spmatrix | sparray,
+        matrix: sparray,
         *,
         outcome: Sequence[bool | int] | NDArray[Any],
         person_ids: Sequence[int] | NDArray[np.integer[Any]] | None = None,
@@ -984,16 +984,16 @@ class PredictionData:
         problem: Problem | None = None,
         source: DataSource | None = None,
     ) -> PredictionData:
-        """Build prediction data directly from a SciPy sparse matrix without long-format conversion.
+        """Build prediction data directly from a SciPy sparse array without long-format conversion.
 
-        The sparse matrix is kept in CSR form so `fit`, `split`,
+        The sparse array is kept in CSR form so `fit`, `split`,
         `predict`, and `covariate_summary` operate directly on the sparse
         buffers without expanding into a long Arrow table. Pass a canonical, read-only
-        ``scipy.sparse.csr_matrix`` (with ``float32`` or ``float64`` data) to avoid
+        ``scipy.sparse.csr_array`` (with ``float32`` or ``float64`` data) to avoid
         copying the underlying buffers.
 
         Args:
-            matrix: A 2D SciPy sparse matrix of shape ``(n_rows, n_covariates)``.
+            matrix: A 2D SciPy sparse array of shape ``(n_rows, n_covariates)``.
                 Non-CSR formats (such as CSC or COO) are converted to CSR.
             outcome: 1D boolean or ``0``/``1`` outcome label for each row.
             person_ids: 1D integer person id for each row. Defaults to ``0`` through
@@ -1026,9 +1026,9 @@ class PredictionData:
 
         Example:
             >>> import numpy as np
-            >>> from scipy.sparse import csr_matrix
+            >>> from scipy.sparse import csr_array
             >>> import prognos as pg
-            >>> X = csr_matrix(np.eye(10, dtype=np.float32))
+            >>> X = csr_array(np.eye(10, dtype=np.float32))
             >>> y = np.array([1, 0, 1, 0, 1, 0, 1, 0, 0, 0], dtype=bool)
             >>> data = pg.PredictionData.from_csr(X, outcome=y)
             >>> data.covariate_data.shape
@@ -2065,18 +2065,18 @@ def _bool_mask_arg(
     return arr.astype(np.bool_, copy=False)
 
 
-def _canonicalize_input_csr(matrix: Any, binary: NDArray[np.bool_]) -> csr_matrix:  # noqa: ANN401
-    """Validate and wrap a SciPy sparse matrix as read-only canonical CSR."""
-    from scipy.sparse import csr_matrix, issparse
+def _canonicalize_input_csr(matrix: Any, binary: NDArray[np.bool_]) -> csr_array:  # noqa: ANN401
+    """Validate and wrap a SciPy sparse array as read-only canonical CSR."""
+    from scipy.sparse import csr_array, issparse
 
     from prognos._engine.native import canonical_csr
 
     if not issparse(matrix):
         raise DataError(
             message(
-                "Expected a SciPy sparse matrix.",
+                "Expected a SciPy sparse array.",
                 "Covariates are stored sparsely so zeros cost nothing.",
-                "Pass a scipy.sparse.csr_matrix (or csc_matrix / coo_matrix).",
+                "Pass a scipy.sparse.csr_array (or csc_array / coo_array).",
                 type(matrix).__name__,
             )
         )
@@ -2084,9 +2084,9 @@ def _canonicalize_input_csr(matrix: Any, binary: NDArray[np.bool_]) -> csr_matri
     if len(shape) != 2:
         raise DataError(
             message(
-                "The sparse matrix must be two-dimensional.",
+                "The sparse array must be two-dimensional.",
                 "Rows are entries and columns are covariates.",
-                "Pass a 2D sparse matrix of shape (n_rows, n_covariates).",
+                "Pass a 2D sparse array of shape (n_rows, n_covariates).",
                 shape,
             )
         )
@@ -2099,15 +2099,16 @@ def _canonicalize_input_csr(matrix: Any, binary: NDArray[np.bool_]) -> csr_matri
     ):
         raise DataError(
             message(
-                "The sparse matrix must have a real numeric or boolean dtype.",
+                "The sparse array must have a real numeric or boolean dtype.",
                 f"Got dtype {matrix.dtype}, which cannot be used as covariate values.",
-                "Cast the sparse matrix to float32, float64, integer, or bool.",
+                "Cast the sparse array to float32, float64, integer, or bool.",
                 str(matrix.dtype),
             )
         )
     n_rows, n_cols = int(shape[0]), int(shape[1])
+    is_csr = getattr(matrix, "format", None) == "csr"
     if (
-        isinstance(matrix, csr_matrix)
+        is_csr
         and matrix.has_canonical_format
         and matrix.has_sorted_indices
         and matrix.data.dtype in (np.float32, np.float64)
@@ -2117,7 +2118,14 @@ def _canonicalize_input_csr(matrix: Any, binary: NDArray[np.bool_]) -> csr_matri
         indices = matrix.indices if shared else matrix.indices.copy()
         indptr = matrix.indptr if shared else matrix.indptr.copy()
     else:
-        csr = matrix.tocsr(copy=True) if isinstance(matrix, csr_matrix) else csr_matrix(matrix)
+        csr: Any = (
+            csr_array(
+                (matrix.data.copy(), matrix.indices.copy(), matrix.indptr.copy()),
+                shape=(n_rows, n_cols),
+            )
+            if is_csr
+            else csr_array(matrix, copy=True)
+        )
         has_dups = not csr.has_canonical_format
         if has_dups:
             if bool(np.any(binary)) and csr.nnz > 0:
@@ -2180,16 +2188,16 @@ def _covariate_data_from_csr(
     is_binary: bool | Sequence[bool] | NDArray[np.bool_] = False,
     missing_means_zero: bool | Sequence[bool] | NDArray[np.bool_] = True,
 ) -> CovariateData:
-    """Wrap a SciPy sparse matrix as a CSR-backed `CovariateData`."""
+    """Wrap a SciPy sparse array as a CSR-backed `CovariateData`."""
     import pyarrow as pa
     from scipy.sparse import issparse
 
     if not issparse(matrix):
         raise DataError(
             message(
-                "Expected a SciPy sparse matrix.",
+                "Expected a SciPy sparse array.",
                 "Covariates are stored sparsely so zeros cost nothing.",
-                "Pass a scipy.sparse.csr_matrix (or csc_matrix / coo_matrix).",
+                "Pass a scipy.sparse.csr_array (or csc_array / coo_array).",
                 type(matrix).__name__,
             )
         )
@@ -2275,14 +2283,14 @@ def _covariate_data_from_csr(
 
 
 def _slice_csr_covariates(
-    csr: csr_matrix,
+    csr: csr_array,
     *,
     ref_ids: NDArray[np.int64],
     row_ids: NDArray[np.int64],
     covariate_ids: NDArray[np.int64],
     same_cols: bool,
     dtype: Literal["float32", "float64"],
-) -> csr_matrix:
+) -> csr_array:
     """Slice rows and align columns on an in-memory canonical CSR matrix."""
     from prognos._engine.native import canonical_csr
 
@@ -2375,7 +2383,7 @@ def _slice_csr_covariates(
             return canonical_csr(ip, idx, val, (n_rows_out, n_cols_out))
 
     # General column remap (handles permutations, extra columns, and absent zero columns).
-    from scipy.sparse import csr_matrix
+    from scipy.sparse import csr_array
 
     mapped_cols = src_to_dst[sub.indices]
     keep_nz = mapped_cols >= 0
@@ -2400,7 +2408,7 @@ def _slice_csr_covariates(
     out_indptr = np.empty(n_rows_out + 1, dtype=idx_dtype)
     out_indptr[0] = 0
     np.cumsum(counts, out=out_indptr[1:])
-    mat = csr_matrix(
+    mat = csr_array(
         (kept_vals, kept_cols.astype(idx_dtype, copy=False), out_indptr),
         shape=(n_rows_out, n_cols_out),
         copy=False,
