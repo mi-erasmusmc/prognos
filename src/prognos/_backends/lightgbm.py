@@ -10,7 +10,7 @@ import os
 import threading
 from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -42,6 +42,7 @@ __all__ = ["LightGBMFitted", "fit_lightgbm", "lightgbm_fold_cache", "load_lightg
 _FORMAT_VERSION = (1, 0)
 _FORMAT = "prognos.lightgbm/{}.{}".format(*_FORMAT_VERSION)
 _SPARSE_CELL_THRESHOLD = 5_000_000_000
+_C_API_DTYPE_FLOAT32 = 0
 _C_API_DTYPE_FLOAT64 = 1
 _C_API_DTYPE_INT64 = 3
 _C_API_PREDICT_NORMAL = 0
@@ -56,11 +57,18 @@ def lightgbm_fold_cache(
     prepared: dict[Any, Any] | None = None,
     *,
     max_entries: int = 8,
+    min_child_samples: int | None = None,
 ) -> Generator[None, None, None]:
-    """Cache prepared CSRs and binned ``lgb.Dataset`` objects in a CV fold."""
+    """Cache prepared CSRs and binned ``lgb.Dataset`` objects in a CV fold.
+
+    Pass ``min_child_samples`` (the minimum across all candidates that will share this
+    fold cache) to safely enable LightGBM ``feature_pre_filter=True`` without breaking
+    candidates that decrease ``min_child_samples`` later in the grid.
+    """
     previous = getattr(_LIGHTGBM_CACHE, "entries", None)
     previous_prepared = getattr(_LIGHTGBM_CACHE, "prepared", None)
     previous_max = getattr(_LIGHTGBM_CACHE, "max_entries", 8)
+    previous_min_mcs = getattr(_LIGHTGBM_CACHE, "min_child_samples", None)
     owned_entries = entries is None
     owned_prepared = prepared is None
     cache: dict[Any, Any] = {} if entries is None else entries
@@ -68,6 +76,9 @@ def lightgbm_fold_cache(
     _LIGHTGBM_CACHE.entries = cache
     _LIGHTGBM_CACHE.prepared = prep
     _LIGHTGBM_CACHE.max_entries = max(1, int(max_entries))
+    _LIGHTGBM_CACHE.min_child_samples = (
+        None if min_child_samples is None else max(1, int(min_child_samples))
+    )
     try:
         yield
     finally:
@@ -78,6 +89,24 @@ def lightgbm_fold_cache(
         _LIGHTGBM_CACHE.entries = previous
         _LIGHTGBM_CACHE.prepared = previous_prepared
         _LIGHTGBM_CACHE.max_entries = previous_max
+        _LIGHTGBM_CACHE.min_child_samples = previous_min_mcs
+
+
+def _resolve_lgb_pre_filter(spec_min_child_samples: int) -> tuple[bool, int | None]:
+    """Return ``(feature_pre_filter, min_data_in_leaf)`` safe for the active fold cache."""
+    if getattr(_LIGHTGBM_CACHE, "entries", None) is None:
+        return True, int(spec_min_child_samples)
+    cache_mcs = getattr(_LIGHTGBM_CACHE, "min_child_samples", None)
+    if cache_mcs is not None and int(spec_min_child_samples) >= int(cache_mcs):
+        return True, int(cache_mcs)
+    return False, None
+
+
+def _lgb_csr_data_buffer(data: NDArray[Any]) -> tuple[NDArray[Any], int]:
+    """Return contiguous ``(buffer, c_api_dtype)`` preserving ``float32`` without upcast."""
+    if data.dtype == np.float32:
+        return np.ascontiguousarray(data, dtype=np.float32), _C_API_DTYPE_FLOAT32
+    return np.ascontiguousarray(data, dtype=np.float64), _C_API_DTYPE_FLOAT64
 
 
 def _prepare_csr_lightgbm(features: Features) -> csr_array:
@@ -87,6 +116,7 @@ def _prepare_csr_lightgbm(features: Features) -> csr_array:
     - ``missing_means_zero=False`` columns materialize explicit ``NaN`` where absent.
     """
     unknown = _absence_is_unknown(features)
+    dtype = "float32" if features.to_csr().data.dtype == np.float32 else "float64"
     return _prepare_csr_filled(
         features,
         fill_mask=unknown,
@@ -95,6 +125,7 @@ def _prepare_csr_lightgbm(features: Features) -> csr_array:
         estimator_label="LightGBM",
         limit_subject="missing_means_zero=False",
         limit_fix="Reduce the number of measurement covariates or filter rare covariates.",
+        dtype=dtype,
     )
 
 
@@ -163,7 +194,7 @@ def _lgb_dataset_from_csr(
     )
     indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
     indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
-    data_arr = np.ascontiguousarray(csr.data, dtype=np.float64)
+    data_arr, data_dtype = _lgb_csr_data_buffer(csr.data)
     params_bytes = _lgb_params_bytes(dataset_params)
     handle = ctypes.c_void_p()
     _lgb_check_call(
@@ -175,7 +206,7 @@ def _lgb_dataset_from_csr(
                 ctypes.c_int(_C_API_DTYPE_INT64),
                 indices_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 data_arr.ctypes.data_as(ctypes.c_void_p),
-                ctypes.c_int(_C_API_DTYPE_FLOAT64),
+                ctypes.c_int(data_dtype),
                 ctypes.c_int64(indptr_arr.size),
                 ctypes.c_int64(data_arr.size),
                 ctypes.c_int64(csr.shape[1]),
@@ -213,7 +244,7 @@ def _lgb_predict_csr(
     lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
     indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
     indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
-    data_arr = np.ascontiguousarray(csr.data, dtype=np.float64)
+    data_arr, data_dtype = _lgb_csr_data_buffer(csr.data)
     predict_type = _C_API_PREDICT_RAW_SCORE if raw_score else _C_API_PREDICT_NORMAL
     out_num_preds = ctypes.c_int64(0)
     preds = np.empty(n_rows, dtype=np.float64)
@@ -227,7 +258,7 @@ def _lgb_predict_csr(
                 ctypes.c_int(_C_API_DTYPE_INT64),
                 indices_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 data_arr.ctypes.data_as(ctypes.c_void_p),
-                ctypes.c_int(_C_API_DTYPE_FLOAT64),
+                ctypes.c_int(data_dtype),
                 ctypes.c_int64(indptr_arr.size),
                 ctypes.c_int64(data_arr.size),
                 ctypes.c_int64(csr.shape[1]),
@@ -388,7 +419,7 @@ def _build_streamed_lgb_dataset(
         csr = chunk_fn(r0, r1)
         indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
         indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
-        data_arr = np.ascontiguousarray(csr.data, dtype=np.float64)
+        data_arr, data_dtype = _lgb_csr_data_buffer(csr.data)
         _check(
             int(
                 lib.LGBM_DatasetPushRowsByCSR(
@@ -397,7 +428,7 @@ def _build_streamed_lgb_dataset(
                     ctypes.c_int(_C_API_DTYPE_INT64),
                     indices_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                     data_arr.ctypes.data_as(ctypes.c_void_p),
-                    ctypes.c_int(_C_API_DTYPE_FLOAT64),
+                    ctypes.c_int(data_dtype),
                     ctypes.c_int64(indptr_arr.size),
                     ctypes.c_int64(data_arr.size),
                     ctypes.c_int64(n_cols),
@@ -473,6 +504,9 @@ def _build_lightgbm_datasets(
     drop_zero = ~unknown
     chunk_rows = max(1, min(32_768, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
     train_mat = train_features.to_csr()
+    chunk_dtype: Literal["float32", "float64"] = (
+        "float32" if train_mat.data.dtype == np.float32 else "float64"
+    )
 
     def _prep_slice(mat: csr_array, sel: slice | NDArray[np.int64]) -> csr_array:
         return _prepare_csr_slice(
@@ -481,7 +515,7 @@ def _build_lightgbm_datasets(
             drop_zero=drop_zero,
             fill_value=math.nan,
             estimator_label="LightGBM",
-            dtype="float64",
+            dtype=chunk_dtype,
         )
 
     dtrain = _build_streamed_lgb_dataset(
@@ -551,6 +585,9 @@ def _lightgbm_predict_rows(
         )
     chunk_rows = max(1, min(65_536, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(fill_cols.size))))
     mat = features.to_csr()
+    chunk_dtype: Literal["float32", "float64"] = (
+        "float32" if mat.data.dtype == np.float32 else "float64"
+    )
     out = np.empty(features.n_rows, dtype=np.float64)
     for start in range(0, features.n_rows, chunk_rows):
         end = min(start + chunk_rows, features.n_rows)
@@ -560,7 +597,7 @@ def _lightgbm_predict_rows(
             drop_zero=~unknown,
             fill_value=math.nan,
             estimator_label="LightGBM",
-            dtype="float64",
+            dtype=chunk_dtype,
         )
         if feature_perm is not None:
             chunk = chunk[:, feature_perm]
@@ -740,10 +777,13 @@ def fit_lightgbm(spec: LightGBM, training: TrainingData) -> LightGBMFitted:
     has_val = training.validation is not None and training.validation.features.n_rows > 0
     val = training.validation if has_val else None
     seed32 = int(training.seed % (2**31 - 1))
+    max_bin = int(spec.max_bin)
+    pre_filter, pre_filter_mcs = _resolve_lgb_pre_filter(int(spec.min_child_samples))
     use_sparse = (training.features.n_rows * training.features.shape[1]) > _SPARSE_CELL_THRESHOLD
-    dataset_params = {
+    dataset_params: dict[str, Any] = {
         "zero_as_missing": False,
-        "feature_pre_filter": False,
+        "feature_pre_filter": pre_filter,
+        "max_bin": max_bin,
         "is_enable_sparse": use_sparse,
         "force_row_wise": True,
         "deterministic": True,
@@ -751,6 +791,8 @@ def fit_lightgbm(spec: LightGBM, training: TrainingData) -> LightGBMFitted:
         "num_threads": nthread,
         "verbose": -1,
     }
+    if pre_filter and pre_filter_mcs is not None:
+        dataset_params["min_data_in_leaf"] = pre_filter_mcs
     cache: dict[Any, Any] | None = getattr(_LIGHTGBM_CACHE, "entries", None)
     max_entries = int(getattr(_LIGHTGBM_CACHE, "max_entries", 8))
     cache_key = (
@@ -758,6 +800,9 @@ def fit_lightgbm(spec: LightGBM, training: TrainingData) -> LightGBMFitted:
         id(val.features) if val is not None else None,
         nthread,
         seed32,
+        max_bin,
+        pre_filter,
+        pre_filter_mcs,
     )
     cached = None if cache is None else cache.get(cache_key)
     if (
@@ -787,8 +832,9 @@ def fit_lightgbm(spec: LightGBM, training: TrainingData) -> LightGBMFitted:
             )
 
     subsample = float(spec.subsample)
+    train_dataset_params = {k: v for k, v in dataset_params.items() if k != "min_data_in_leaf"}
     params = {
-        **dataset_params,
+        **train_dataset_params,
         "objective": "binary",
         "metric": "binary_logloss",
         "boosting_type": "gbdt",

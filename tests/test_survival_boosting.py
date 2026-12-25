@@ -926,3 +926,57 @@ def test_survival_boosting_cache_memory_val_days_and_omp_thread_limit(
         b_mod._warn_if_omp_throttled(4, check_omp_num_threads=False, backend="LightGBM")
         assert len(caplog.records) == 1
         assert "OMP_THREAD_LIMIT=1" in caplog.records[0].message
+
+
+def test_survival_boosting_tier1_options_round_trip(tmp_path: Path) -> None:
+    """SurvivalXGBoost and SurvivalLightGBM honor Tier-1 max_bin, colsample_bynode, and save."""
+    import warnings
+
+    pdata = _synthetic_survival_data(n=240, seed=31)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+    estimators: list[pg.extend.Estimator] = [
+        pg.SurvivalXGBoost(
+            method="discrete",
+            n_intervals=5,
+            n_trees=12,
+            max_depth=3,
+            learning_rate=0.1,
+            colsample_bynode=0.5,
+            max_bin=64,
+            device="cpu",
+        ),
+        pg.SurvivalXGBoost(
+            method="cox",
+            n_trees=12,
+            max_depth=3,
+            learning_rate=0.1,
+            colsample_bynode=0.5,
+            max_bin=64,
+            device="cpu",
+        ),
+        pg.SurvivalLightGBM(
+            method="discrete",
+            n_intervals=5,
+            n_trees=12,
+            num_leaves=15,
+            learning_rate=0.1,
+            min_child_samples=10,
+            max_bin=63,
+        ),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for idx, est in enumerate(estimators):
+            res = pg.develop(
+                SURV_PROBLEM, pdata, estimator=est, horizons=[180, 365], split=sp, seed=3
+            )
+            save_dir = tmp_path / f"surv_t1_{idx}"
+            res.model.save(save_dir)
+            loaded = pg.Model.load(save_dir)
+            assert loaded.estimator == res.model.estimator
+            p1 = pg.predict(res.model, pdata, rows=res.partition.test, horizons=[180, 365])
+            p2 = pg.predict(loaded, pdata, rows=res.partition.test, horizons=[180, 365])
+            for h in (180, 365):
+                arr1 = np.asarray(p1.to_arrow().column(f"risk_{h}").to_numpy(), dtype=np.float64)
+                arr2 = np.asarray(p2.to_arrow().column(f"risk_{h}").to_numpy(), dtype=np.float64)
+                assert np.allclose(arr1, arr2, rtol=1e-12, atol=1e-12)

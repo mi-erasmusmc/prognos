@@ -757,9 +757,9 @@ def test_quantile_dmatrix_fold_cache_and_inplace_predict(monkeypatch: pytest.Mon
         threads=1,
     )
     assert len(cv.scores) == 3
-    # 2 folds * 1 dtrain (QuantileDMatrix) and 1 dval (DMatrix) instead of 2 * 3 candidates.
-    assert qm_calls == 2
-    assert dm_calls == 2
+    # 2 folds * (dtrain, dval) QuantileDMatrix instead of 2 * 3 candidates.
+    assert qm_calls == 4
+    assert dm_calls == 0
     assert getattr(boost_mod._BOOSTING_CACHE, "entries", None) is None
 
     # inplace_predict matches DMatrix predict bit-for-bit on explicit 0.0 and missing NaN entries.
@@ -994,3 +994,123 @@ def test_gradient_boosting_colsample_bytree_and_parallel_folds(tmp_path: Path) -
         dtype=np.float64,
     )
     assert np.array_equal(repred, orig)
+
+
+def test_xgboost_tier1_thread_cap_gpu_guard_max_bin_and_colsample_bynode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    xgb = pytest.importorskip("xgboost")
+    from concurrent.futures import ThreadPoolExecutor
+
+    import prognos._backends.boosting as boost_mod
+    import prognos._fitting as fitting
+
+    # 1. Wide sparse CPU thread capping + env override
+    monkeypatch.delenv("PROGNOS_XGB_MAX_WIDE_THREADS", raising=False)
+    assert boost_mod._effective_xgb_threads(64, 20_000, device="cpu") == 12
+    assert boost_mod._effective_xgb_threads(8, 20_000, device="cpu") == 8
+    assert boost_mod._effective_xgb_threads(64, 500, device="cpu") == 64
+    assert boost_mod._effective_xgb_threads(64, 20_000, device="cuda:0") == 64
+
+    monkeypatch.setenv("PROGNOS_XGB_MAX_WIDE_THREADS", "0")
+    assert boost_mod._effective_xgb_threads(64, 20_000, device="cpu") == 64
+    monkeypatch.setenv("PROGNOS_XGB_MAX_WIDE_THREADS", "6")
+    assert boost_mod._effective_xgb_threads(64, 20_000, device="cpu") == 6
+    monkeypatch.delenv("PROGNOS_XGB_MAX_WIDE_THREADS", raising=False)
+
+    # 2. ELLPACK VRAM estimator & graceful CPU fallback guard
+    monkeypatch.setattr(boost_mod, "_xgb_has_cuda_support", lambda _xgb: True)
+    monkeypatch.setattr(boost_mod, "_cuda_free_vram_bytes", lambda _idx: 8 * 1024**3)
+    assert (
+        boost_mod._resolve_xgb_device(
+            xgb,
+            "cuda:0",
+            n_rows=100_000,
+            max_row_nnz=200,
+            n_cols=20_000,
+            n_cont_cols=200,
+            max_bin=64,
+        )
+        == "cuda:0"
+    )
+    # Heavy-utilizer outlier patient (max_row_nnz=3000 on 5M rows) exceeds 8 GiB VRAM -> CPU
+    assert (
+        boost_mod._resolve_xgb_device(
+            xgb,
+            "auto",
+            n_rows=5_000_000,
+            max_row_nnz=3_000,
+            n_cols=50_000,
+            n_cont_cols=200,
+            max_bin=64,
+        )
+        == "cpu"
+    )
+    with pytest.warns(UserWarning, match="falling back to CPU"):
+        resolved = boost_mod._resolve_xgb_device(
+            xgb,
+            "cuda:0",
+            n_rows=5_000_000,
+            max_row_nnz=3_000,
+            n_cols=50_000,
+            n_cont_cols=200,
+            max_bin=64,
+        )
+    assert resolved == "cpu"
+
+    # 3. GPU request disables parallel fold threads in cross_validate; falls back cleanly to CPU
+    monkeypatch.setattr(boost_mod, "_cuda_free_vram_bytes", lambda _idx: None)
+    pool_workers: list[int | None] = []
+    orig_pool = fitting.ThreadPoolExecutor
+
+    def spy_pool(max_workers: int | None = None) -> ThreadPoolExecutor:
+        pool_workers.append(max_workers)
+        return orig_pool(max_workers=max_workers)
+
+    monkeypatch.setattr(fitting, "ThreadPoolExecutor", spy_pool)
+    data = _synthetic_prediction_data(n=220, seed=5, with_measurement=True)
+    partition = pg.split(data, pg.Split(test_fraction=0.25, folds=3), seed=5)
+    spec_gpu = pg.XGBoost(
+        n_trees=15,
+        max_depth=3,
+        learning_rate=0.1,
+        colsample_bynode=0.5,
+        max_bin=64,
+        device="cuda:0",
+        early_stopping_rounds=5,
+    )
+    with pytest.warns(UserWarning, match="falling back to CPU"):
+        m_gpu_fb = pg.fit(spec_gpu, data, partition, seed=5, threads=6)
+    assert pool_workers == []
+
+    # 4. Save / load round-trip with max_bin=64 & colsample_bynode=0.5
+    spec_cpu = pg.XGBoost(
+        n_trees=15,
+        max_depth=3,
+        learning_rate=0.1,
+        colsample_bynode=0.5,
+        max_bin=64,
+        device="cpu",
+        early_stopping_rounds=5,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        m_cpu = pg.fit(spec_cpu, data, partition, seed=5, threads=1)
+    save_dir = tmp_path / "xgb_tier1"
+    m_cpu.save(save_dir)
+    loaded = pg.Model.load(save_dir)
+    assert loaded.estimator == m_cpu.estimator
+    p1 = np.asarray(
+        pg.predict(m_cpu, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
+        dtype=np.float64,
+    )
+    p2 = np.asarray(
+        pg.predict(loaded, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
+        dtype=np.float64,
+    )
+    p3 = np.asarray(
+        pg.predict(m_gpu_fb, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
+        dtype=np.float64,
+    )
+    assert np.array_equal(p1, p2)
+    assert np.allclose(p1, p3, rtol=1e-12, atol=1e-12)

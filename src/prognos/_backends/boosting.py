@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import logging
 import math
 import os
 import re
+import sys
 import threading
+import warnings
 from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -51,14 +54,234 @@ __all__ = [
 _FORMAT_VERSION = (1, 0)
 _FORMAT = "prognos.xgboost/{}.{}".format(*_FORMAT_VERSION)
 _FEATURE_NAME = re.compile(r"^f(\d+)$")
-_MAX_DENSE_ZERO_COLUMNS = 10_000
+_MAX_DENSE_ZERO_COLUMNS = 50_000
 _MAX_DENSE_ZERO_ELEMENTS = 50_000_000
+_XGB_WIDE_COL_THRESHOLD = 5_000
+_XGB_DEFAULT_MAX_WIDE_THREADS = 12
+_ELLPACK_AUTO_VRAM_RATIO = 0.65
+_ELLPACK_CUDA_VRAM_RATIO = 0.85
 _BOOSTING_CACHE = threading.local()
 _OMP_THROTTLE_LOCK = threading.Lock()
 _OMP_THROTTLE_WARNED = False
 _LGB_OMP_THROTTLE_WARNED = False
 _OTHER_OMP_THROTTLE_WARNED: set[str] = set()
 logger = logging.getLogger("prognos")
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+def _effective_xgb_threads(requested: int, n_cols: int, *, device: str = "cpu") -> int:
+    """Cap CPU threads on wide sparse matrices to avoid thread-local histogram L3 thrashing.
+
+    Override via ``PROGNOS_XGB_MAX_WIDE_THREADS`` (set ``0`` to disable capping for
+    benchmarking, or a positive integer to customize the cap).
+    """
+    n_req = max(1, int(requested))
+    if device != "cpu" or n_cols < _XGB_WIDE_COL_THRESHOLD:
+        return n_req
+    raw = os.environ.get("PROGNOS_XGB_MAX_WIDE_THREADS")
+    cap = _XGB_DEFAULT_MAX_WIDE_THREADS
+    if raw is not None and raw.strip():
+        try:
+            cap = int(raw.strip())
+        except ValueError:
+            cap = _XGB_DEFAULT_MAX_WIDE_THREADS
+    if cap <= 0:
+        return n_req
+    return min(n_req, cap)
+
+
+def _xgb_has_cuda_support(xgb: Any) -> bool:
+    """Return whether the installed XGBoost library was compiled with CUDA support."""
+    build_info = getattr(xgb, "build_info", None)
+    if not callable(build_info):
+        return False
+    try:
+        info = build_info()
+    except Exception:
+        return False
+    return bool(isinstance(info, Mapping) and info.get("USE_CUDA"))
+
+
+def _cuda_free_vram_bytes(gpu_index: int) -> int | None:
+    """Return free CUDA VRAM in bytes for logical ``gpu_index``, or ``None`` if unavailable."""
+    if gpu_index < 0:
+        return None
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    vis_tokens: list[str] | None = None
+    if vis is not None:
+        stripped = vis.strip()
+        if not stripped or stripped in ("-1", "NoDevFiles"):
+            return None
+        vis_tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+        if gpu_index >= len(vis_tokens):
+            return None
+
+    # 1. NVML queries free VRAM without creating a CUDA context on the GPU.
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        if int(nvml.nvmlInit_v2()) == 0:
+            try:
+                handle = ctypes.c_void_p()
+                ret = -1
+                if vis_tokens is None:
+                    ret = int(
+                        nvml.nvmlDeviceGetHandleByIndex_v2(
+                            ctypes.c_uint(gpu_index), ctypes.byref(handle)
+                        )
+                    )
+                else:
+                    token = vis_tokens[gpu_index]
+                    if token.isascii() and token.isdigit():
+                        ret = int(
+                            nvml.nvmlDeviceGetHandleByIndex_v2(
+                                ctypes.c_uint(int(token)), ctypes.byref(handle)
+                            )
+                        )
+                    elif token.startswith("GPU-"):
+                        ret = int(
+                            nvml.nvmlDeviceGetHandleByUUID(
+                                ctypes.c_char_p(token.encode("utf-8")),
+                                ctypes.byref(handle),
+                            )
+                        )
+                if ret == 0:
+                    mem = _NvmlMemory()
+                    if int(nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))) == 0:
+                        return int(mem.free)
+            finally:
+                nvml.nvmlShutdown()
+    except (OSError, AttributeError, ValueError):
+        pass
+
+    # 2. Fallback to already-imported PyTorch (avoids a cold torch import).
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)):
+            try:
+                if cuda_mod.is_available() and gpu_index < int(cuda_mod.device_count()):
+                    free_b, _ = cuda_mod.mem_get_info(gpu_index)
+                    return int(free_b)
+            except Exception:
+                pass
+
+    # 3. Fallback to libcudart runtime API.
+    for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+        try:
+            cudart = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            if int(cudart.cudaSetDevice(ctypes.c_int(gpu_index))) != 0:
+                return None
+            free_c = ctypes.c_size_t(0)
+            total_c = ctypes.c_size_t(0)
+            if int(cudart.cudaMemGetInfo(ctypes.byref(free_c), ctypes.byref(total_c))) == 0:
+                return int(free_c.value)
+        except (AttributeError, ValueError):
+            continue
+    return None
+
+
+def _estimate_ellpack_bytes(
+    *,
+    n_rows: int,
+    max_row_nnz: int,
+    n_cols: int,
+    n_cont_cols: int,
+    max_bin: int,
+) -> int:
+    """Estimate XGBoost GPU ``EllpackPage`` bit-packed buffer size in bytes."""
+    if n_rows <= 0 or max_row_nnz <= 0 or n_cols <= 0:
+        return 0
+    n_cont = min(max(0, int(n_cont_cols)), int(n_cols))
+    n_bin = int(n_cols) - n_cont
+    est_total_bins = max(2, n_bin + int(max_bin) * n_cont)
+    bits_per_entry = max(1, math.ceil(math.log2(est_total_bins + 1)))
+    return (int(n_rows) * int(max_row_nnz) * bits_per_entry + 7) // 8
+
+
+def _feature_ellpack_stats(features: Features) -> tuple[int, int]:
+    """Return ``(max_row_nnz_upper, n_cont_cols)`` for ELLPACK VRAM estimation."""
+    mat = features.to_csr()
+    fill_mask, _ = _xgboost_fill_masks(features)
+    n_fill = int(np.count_nonzero(fill_mask))
+    max_raw_nnz = int(np.max(np.diff(mat.indptr))) if mat.shape[0] > 0 else 0
+    n_cont_cols = int(np.count_nonzero(~_is_binary_columns(features)))
+    return max_raw_nnz + n_fill, n_cont_cols
+
+
+def _resolve_xgb_device(
+    xgb: Any,
+    requested: str,
+    *,
+    n_rows: int,
+    max_row_nnz: int,
+    n_cols: int,
+    n_cont_cols: int,
+    max_bin: int,
+) -> str:
+    """Resolve ``device`` to ``'cpu'`` or ``'cuda:<idx>'`` with an ELLPACK VRAM safety guard."""
+    if requested == "cpu":
+        return "cpu"
+    gpu_index = 0 if requested in ("auto", "cuda") else int(requested.split(":", 1)[1])
+    target = f"cuda:{gpu_index}"
+
+    def _fallback(reason: str) -> str:
+        if requested == "auto":
+            logger.info("XGBoost device='auto' falling back to CPU: %s", reason)
+        else:
+            warnings.warn(
+                f"XGBoost device={requested!r} falling back to CPU: {reason}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return "cpu"
+
+    if not _xgb_has_cuda_support(xgb):
+        return _fallback("installed xgboost build does not include CUDA support")
+    free_vram = _cuda_free_vram_bytes(gpu_index)
+    if free_vram is None:
+        return _fallback(f"CUDA device {target} is not available")
+    est_bytes = _estimate_ellpack_bytes(
+        n_rows=n_rows,
+        max_row_nnz=max_row_nnz,
+        n_cols=n_cols,
+        n_cont_cols=n_cont_cols,
+        max_bin=max_bin,
+    )
+    ratio = _ELLPACK_AUTO_VRAM_RATIO if requested == "auto" else _ELLPACK_CUDA_VRAM_RATIO
+    budget_bytes = int(free_vram * ratio)
+    if est_bytes > budget_bytes:
+        est_gib = est_bytes / (1024.0**3)
+        free_gib = free_vram / (1024.0**3)
+        return _fallback(
+            f"estimated EllpackPage size ({est_gib:.2f} GiB for {n_rows:,} rows x "
+            f"max_row_nnz={max_row_nnz:,}) exceeds {int(ratio * 100)}% of free VRAM "
+            f"({free_gib:.2f} GiB on {target})"
+        )
+    return target
+
+
+def _xgboost_requests_gpu(estimator: object) -> bool:
+    """Return whether an XGBoost estimator is expected to train on CUDA (disables fold threads)."""
+    device = getattr(estimator, "device", "cpu")
+    if not isinstance(device, str) or device == "cpu":
+        return False
+    if device != "auto":
+        return True
+    try:
+        xgb = _xgboost()
+    except MissingDependencyError:
+        return False
+    return _xgb_has_cuda_support(xgb) and _cuda_free_vram_bytes(0) is not None
 
 
 def _parse_omp_limit(var_name: str) -> tuple[str, int] | None:
@@ -515,12 +738,13 @@ def _build_xgboost_matrices(
     val_label: NDArray[np.float32] | None,
     *,
     nthread: int,
+    max_bin: int = 256,
     train_weight: NDArray[np.float32] | None = None,
     train_margin: NDArray[np.float32] | None = None,
     val_weight: NDArray[np.float32] | None = None,
     val_margin: NDArray[np.float32] | None = None,
 ) -> tuple[Any, Any | None]:
-    """Build XGBoost train/val matrices, streaming via ``DataIter`` if dense fills exceed 50M."""
+    """Build XGBoost train/val ``QuantileDMatrix`` objects, streaming if dense fills > 50M."""
     fill_mask, drop_zero = _xgboost_fill_masks(train_features)
     fill_cols = np.flatnonzero(fill_mask)
     if fill_cols.size > _MAX_DENSE_ZERO_COLUMNS:
@@ -543,15 +767,18 @@ def _build_xgboost_matrices(
             base_margin=train_margin,
             missing=np.nan,
             nthread=nthread,
+            max_bin=max_bin,
         )
         dval = (
-            xgb.DMatrix(
+            xgb.QuantileDMatrix(
                 _prepare_csr(val_features),
                 label=val_label,
                 weight=val_weight,
                 base_margin=val_margin,
+                ref=dtrain,
                 missing=np.nan,
                 nthread=nthread,
+                max_bin=max_bin,
             )
             if val_features is not None
             else None
@@ -603,6 +830,7 @@ def _build_xgboost_matrices(
         _ChunkedCsrIter(train_features.to_csr(), train_label, train_weight, train_margin),
         missing=np.nan,
         nthread=nthread,
+        max_bin=max_bin,
     )
     dval = None
     if val_features is not None and val_label is not None:
@@ -611,6 +839,7 @@ def _build_xgboost_matrices(
             ref=dtrain,
             missing=np.nan,
             nthread=nthread,
+            max_bin=max_bin,
         )
     return dtrain, dval
 
@@ -997,6 +1226,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
             "min_child_weight",
             "subsample",
             "colsample_bytree",
+            "colsample_bynode",
         ),
     )
     assert not isinstance(spec.n_trees, Search)
@@ -1005,6 +1235,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
     assert not isinstance(spec.min_child_weight, Search)
     assert not isinstance(spec.subsample, Search)
     assert not isinstance(spec.colsample_bytree, Search)
+    assert not isinstance(spec.colsample_bynode, Search)
     n_features = covariate_ids.size
     if n_features == 0:
         has_val = training.validation is not None and training.validation.features.n_rows > 0
@@ -1017,13 +1248,33 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         )
 
     xgb = _xgboost()
-    nthread = int(training.threads)
+    max_bin = int(spec.max_bin)
+    if spec.device == "cpu":
+        resolved_device = "cpu"
+    else:
+        max_row_nnz, n_cont_cols = _feature_ellpack_stats(training.features)
+        resolved_device = _resolve_xgb_device(
+            xgb,
+            spec.device,
+            n_rows=training.features.n_rows,
+            max_row_nnz=max_row_nnz,
+            n_cols=n_features,
+            n_cont_cols=n_cont_cols,
+            max_bin=max_bin,
+        )
+    nthread = _effective_xgb_threads(int(training.threads), n_features, device=resolved_device)
     _warn_if_omp_throttled(nthread)
     has_val = training.validation is not None and training.validation.features.n_rows > 0
     val = training.validation if has_val else None
     cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None)
     max_entries = int(getattr(_BOOSTING_CACHE, "max_entries", 8))
-    cache_key = (id(training.features), id(val.features) if val is not None else None, nthread)
+    cache_key = (
+        id(training.features),
+        id(val.features) if val is not None else None,
+        nthread,
+        max_bin,
+        resolved_device,
+    )
     cached = None if cache is None else cache.get(cache_key)
     if (
         cached is not None
@@ -1039,6 +1290,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
             val.features if val is not None else None,
             val.outcome.astype(np.float32) if val is not None else None,
             nthread=nthread,
+            max_bin=max_bin,
         )
         if cache is not None:
             while len(cache) >= max_entries:
@@ -1053,11 +1305,14 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         "objective": "binary:logistic",
         "eval_metric": "logloss",
         "tree_method": "hist",
+        "device": resolved_device,
+        "max_bin": max_bin,
         "max_depth": int(spec.max_depth),
         "eta": float(spec.learning_rate),
         "min_child_weight": float(spec.min_child_weight),
         "subsample": float(spec.subsample),
         "colsample_bytree": float(spec.colsample_bytree),
+        "colsample_bynode": float(spec.colsample_bynode),
         "seed": int(training.seed % (2**31 - 1)),
         "nthread": nthread,
         "verbosity": 0,
@@ -1074,6 +1329,8 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         )
         best_rounds = max(1, int(booster.best_iteration) + 1)
         booster = booster[:best_rounds]
+        if resolved_device != "cpu":
+            booster.set_param({"device": "cpu"})
         return BoostingFitted(
             booster,
             covariate_ids=covariate_ids,
@@ -1087,6 +1344,8 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         num_boost_round=num_rounds,
         verbose_eval=False,
     )
+    if resolved_device != "cpu":
+        booster.set_param({"device": "cpu"})
     return BoostingFitted(
         booster,
         covariate_ids=covariate_ids,

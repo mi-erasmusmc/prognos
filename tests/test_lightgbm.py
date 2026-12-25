@@ -756,3 +756,102 @@ def test_lightgbm_eunomia_end_to_end_validate_recalibrate_export_and_report(
     run_res.export(zip_path)
     collected = pg.collect([zip_path])
     assert len(collected.developments) == 1
+
+
+def test_lightgbm_tier1_parallel_folds_max_bin_float32_and_pre_filter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("lightgbm")
+    from concurrent.futures import ThreadPoolExecutor
+
+    import prognos._backends.lightgbm as lgb_mod
+    import prognos._fitting as fitting
+
+    # 1. Parallel folds run via ThreadPoolExecutor and match serial predictions
+    monkeypatch.setattr(fitting, "_available_memory_bytes", lambda: 64 * 1024**3)
+    pool_workers: list[int | None] = []
+    orig_pool = fitting.ThreadPoolExecutor
+
+    def spy_pool(max_workers: int | None = None) -> ThreadPoolExecutor:
+        pool_workers.append(max_workers)
+        return orig_pool(max_workers=max_workers)
+
+    monkeypatch.setattr(fitting, "ThreadPoolExecutor", spy_pool)
+    data = _synthetic_prediction_data(n=240, seed=11, with_measurement=True)
+    partition = pg.split(data, pg.Split(test_fraction=0.25, folds=3), seed=11)
+    spec = pg.LightGBM(
+        n_trees=15,
+        num_leaves=15,
+        learning_rate=pg.Choice((0.05, 0.1)),
+        min_child_samples=10,
+        max_bin=63,
+        early_stopping_rounds=5,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        m_seq = pg.fit(spec, data, partition, seed=11, threads=1)
+        assert pool_workers == []
+        m_par = pg.fit(spec, data, partition, seed=11, threads=6)
+        assert pool_workers == [3]
+
+    p_seq = np.asarray(
+        pg.predict(m_seq, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
+        dtype=np.float64,
+    )
+    p_par = np.asarray(
+        pg.predict(m_par, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
+        dtype=np.float64,
+    )
+    assert np.allclose(p_seq, p_par, rtol=1e-12, atol=1e-12)
+
+    save_dir = tmp_path / "lgb_tier1"
+    m_seq.save(save_dir)
+    loaded = pg.Model.load(save_dir)
+    assert loaded.estimator == m_seq.estimator
+    assert isinstance(loaded.estimator, pg.LightGBM) and loaded.estimator.max_bin == 63
+
+    # 2. float32 CSR passes _C_API_DTYPE_FLOAT32 cleanly through LightGBM C-API without upcast
+    import lightgbm as lgb
+
+    f32_mat = data.covariate_data.to_csr().astype(np.float32)
+    buf, c_dtype = lgb_mod._lgb_csr_data_buffer(f32_mat.data)
+    assert buf.dtype == np.float32
+    assert c_dtype == lgb_mod._C_API_DTYPE_FLOAT32
+    outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.float32)
+    ds_params = {
+        "zero_as_missing": False,
+        "feature_pre_filter": True,
+        "min_data_in_leaf": 5,
+        "max_bin": 63,
+        "is_enable_sparse": False,
+        "force_row_wise": True,
+        "deterministic": True,
+        "num_threads": 1,
+        "verbose": -1,
+    }
+    ds_f32 = lgb_mod._lgb_dataset_from_csr(lgb, f32_mat, label=outcome, dataset_params=ds_params)
+    bst_f32 = lgb.train(
+        {
+            **{k: v for k, v in ds_params.items() if k != "min_data_in_leaf"},
+            "objective": "binary",
+            "num_leaves": 15,
+            "learning_rate": 0.1,
+            "min_child_samples": 5,
+            "seed": 0,
+        },
+        ds_f32,
+        num_boost_round=10,
+    )
+    risks_f32 = lgb_mod._lgb_predict_csr(bst_f32, f32_mat, num_iteration=10)
+    assert risks_f32.shape == (f32_mat.shape[0],)
+    assert np.all(np.isfinite(risks_f32))
+    assert np.all((risks_f32 >= 0.0) & (risks_f32 <= 1.0))
+
+    # 3. _resolve_lgb_pre_filter behavior: standalone vs scoped cache vs bare cache
+    assert lgb_mod._resolve_lgb_pre_filter(20) == (True, 20)
+    with lgb_mod.lightgbm_fold_cache():
+        assert lgb_mod._resolve_lgb_pre_filter(20) == (False, None)
+    with lgb_mod.lightgbm_fold_cache(min_child_samples=5):
+        assert lgb_mod._resolve_lgb_pre_filter(25) == (True, 5)
+        assert lgb_mod._resolve_lgb_pre_filter(5) == (True, 5)
+        assert lgb_mod._resolve_lgb_pre_filter(3) == (False, None)

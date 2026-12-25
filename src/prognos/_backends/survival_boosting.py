@@ -33,7 +33,10 @@ from prognos._backends.boosting import (
     _MAX_DENSE_ZERO_COLUMNS,
     _MAX_DENSE_ZERO_ELEMENTS,
     _build_xgboost_matrices,
+    _effective_xgb_threads,
+    _feature_ellpack_stats,
     _prepare_csr_slice,
+    _resolve_xgb_device,
     _save_tree_covariates,
     _validate_tree_predict,
     _validate_tree_training,
@@ -49,6 +52,7 @@ from prognos._backends.lightgbm import (
     _lgb_dataset_from_csr,
     _lgb_predict_csr,
     _lightgbm,
+    _resolve_lgb_pre_filter,
 )
 from prognos._backends.steps import _absence_is_unknown
 from prognos._backends.survival import BaselineHazard, breslow
@@ -729,6 +733,7 @@ def _build_pp_xgboost_matrix(
     edges: NDArray[np.int64],
     *,
     nthread: int,
+    max_bin: int = 256,
     ref: Any | None = None,
 ) -> Any:
     """Build an XGBoost ``QuantileDMatrix`` for person-period rows by streaming chunks."""
@@ -788,8 +793,10 @@ def _build_pp_xgboost_matrix(
             return 1
 
     if ref is not None:
-        return xgb.QuantileDMatrix(_PpXgbIter(), ref=ref, missing=np.nan, nthread=nthread)
-    return xgb.QuantileDMatrix(_PpXgbIter(), missing=np.nan, nthread=nthread)
+        return xgb.QuantileDMatrix(
+            _PpXgbIter(), ref=ref, missing=np.nan, nthread=nthread, max_bin=max_bin
+        )
+    return xgb.QuantileDMatrix(_PpXgbIter(), missing=np.nan, nthread=nthread, max_bin=max_bin)
 
 
 def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> SurvivalXGBoostFitted:
@@ -805,6 +812,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             "min_child_weight",
             "subsample",
             "colsample_bytree",
+            "colsample_bynode",
         ),
     )
     assert not isinstance(spec.n_trees, Search)
@@ -813,6 +821,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
     assert not isinstance(spec.min_child_weight, Search)
     assert not isinstance(spec.subsample, Search)
     assert not isinstance(spec.colsample_bytree, Search)
+    assert not isinstance(spec.colsample_bynode, Search)
 
     days = np.asarray(training.days_at_risk, dtype=np.int64)
     outcome = np.asarray(training.outcome, dtype=np.bool_)
@@ -841,8 +850,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             )
         max_day = max(max_day, int(np.max(val.days_at_risk)))
     n_features = covariate_ids.size
-    nthread = int(training.threads)
-    _warn_if_omp_throttled(nthread)
+    max_bin = int(spec.max_bin)
     seed32 = int(training.seed % (2**31 - 1))
     val_feats = val.features if val is not None else None
     val_days = val.days_at_risk if val is not None else None
@@ -868,11 +876,28 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 best_rounds=1 if has_val else None,
             )
         xgb = _xgboost()
+        if spec.device == "cpu":
+            resolved_device = "cpu"
+        else:
+            max_row_nnz, n_cont_cols = _feature_ellpack_stats(training.features)
+            resolved_device = _resolve_xgb_device(
+                xgb,
+                spec.device,
+                n_rows=training.features.n_rows,
+                max_row_nnz=max_row_nnz,
+                n_cols=n_features,
+                n_cont_cols=n_cont_cols,
+                max_bin=max_bin,
+            )
+        nthread = _effective_xgb_threads(int(training.threads), n_features, device=resolved_device)
+        _warn_if_omp_throttled(nthread)
         cox_key = (
             "surv_xgb_cox",
             id(training.features),
             id(val_feats) if val_feats is not None else None,
             nthread,
+            max_bin,
+            resolved_device,
         )
         cox_cached = None if cache is None else cache.get(cox_key)
         if (
@@ -904,6 +929,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 val_feats,
                 cox_val_label,
                 nthread=nthread,
+                max_bin=max_bin,
             )
             if cache is not None:
                 cache[cox_key] = (
@@ -920,11 +946,14 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             "objective": "survival:cox",
             "eval_metric": "cox-nloglik",
             "tree_method": "hist",
+            "device": resolved_device,
+            "max_bin": max_bin,
             "max_depth": int(spec.max_depth),
             "eta": float(spec.learning_rate),
             "min_child_weight": float(spec.min_child_weight),
             "subsample": float(spec.subsample),
             "colsample_bytree": float(spec.colsample_bytree),
+            "colsample_bynode": float(spec.colsample_bynode),
             "seed": seed32,
             "nthread": nthread,
             "verbosity": 0,
@@ -946,6 +975,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         else:
             booster = xgb.train(params, dtrain, num_boost_round=num_rounds, verbose_eval=False)
             used_trees = num_rounds
+        if resolved_device != "cpu":
+            booster.set_param({"device": "cpu"})
         eta_train = _xgboost_predict_rows(
             booster, training.features, n_trees=used_trees, output_margin=True
         )
@@ -967,6 +998,26 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
 
     # Discrete-time SurvPE ("discrete") or Piecewise-Exponential Poisson ("poisson")
     pp_method: Literal["discrete", "poisson"] = spec.method
+    if spec.device == "cpu":
+        resolved_device = "cpu"
+        xgb: Any | None = None
+    else:
+        xgb = _xgboost()
+        max_row_nnz, n_cont_cols = _feature_ellpack_stats(training.features)
+        est_pp_rows = int(training.features.n_rows) * int(spec.n_intervals)
+        if spec.max_person_periods is not None:
+            est_pp_rows = min(est_pp_rows, int(spec.max_person_periods))
+        resolved_device = _resolve_xgb_device(
+            xgb,
+            spec.device,
+            n_rows=est_pp_rows,
+            max_row_nnz=max_row_nnz + 2,
+            n_cols=n_features + 2,
+            n_cont_cols=n_cont_cols + 2,
+            max_bin=max_bin,
+        )
+    nthread = _effective_xgb_threads(int(training.threads), n_features + 2, device=resolved_device)
+    _warn_if_omp_throttled(nthread)
     pp_key = (
         "surv_xgb_pp",
         id(training.features),
@@ -977,6 +1028,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         spec.max_person_periods,
         nthread,
         seed32,
+        max_bin,
+        resolved_device,
     )
     pp_cached = None if cache is None else cache.get(pp_key)
     if (
@@ -989,7 +1042,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         and pp_cached[9] is val_out
     ):
         edges, base_offset, dtrain, dval = pp_cached[0], pp_cached[1], pp_cached[2], pp_cached[3]
-        xgb = _xgboost()
+        if xgb is None:
+            xgb = _xgboost()
     else:
         pp_cached = None
         edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
@@ -1019,13 +1073,14 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 constant_hazards=train_plan.empirical_hazards,
             )
 
-        xgb = _xgboost()
+        if xgb is None:
+            xgb = _xgboost()
         if cache is not None:
             cache.pop(pp_key, None)
             while len(cache) >= max_entries:
                 cache.pop(next(iter(cache)))
         dtrain = _build_pp_xgboost_matrix(
-            xgb, training.features, train_plan, edges, nthread=nthread
+            xgb, training.features, train_plan, edges, nthread=nthread, max_bin=max_bin
         )
         dval = None
         if val is not None:
@@ -1040,7 +1095,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             )
             if val_plan.patient_idx.size > 0:
                 dval = _build_pp_xgboost_matrix(
-                    xgb, val.features, val_plan, edges, nthread=nthread, ref=dtrain
+                    xgb, val.features, val_plan, edges, nthread=nthread, max_bin=max_bin, ref=dtrain
                 )
             del val_plan
         del train_plan
@@ -1069,11 +1124,14 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         "eval_metric": metric,
         "base_score": base_score,
         "tree_method": "hist",
+        "device": resolved_device,
+        "max_bin": max_bin,
         "max_depth": int(spec.max_depth),
         "eta": float(spec.learning_rate),
         "min_child_weight": float(spec.min_child_weight),
         "subsample": float(spec.subsample),
         "colsample_bytree": float(spec.colsample_bytree),
+        "colsample_bynode": float(spec.colsample_bynode),
         "seed": seed32,
         "nthread": nthread,
         "verbosity": 0,
@@ -1090,6 +1148,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         )
         best_rounds = max(1, int(booster.best_iteration) + 1)
         booster = booster[:best_rounds]
+        if resolved_device != "cpu":
+            booster.set_param({"device": "cpu"})
         return SurvivalXGBoostFitted(
             booster,
             method=pp_method,
@@ -1102,6 +1162,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         )
 
     booster = xgb.train(params, dtrain, num_boost_round=num_rounds, verbose_eval=False)
+    if resolved_device != "cpu":
+        booster.set_param({"device": "cpu"})
     return SurvivalXGBoostFitted(
         booster,
         method=pp_method,
@@ -1764,6 +1826,8 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
     nthread = int(training.threads)
     _warn_if_omp_throttled(nthread, check_omp_num_threads=False, backend="LightGBM")
     seed32 = int(training.seed % (2**31 - 1))
+    max_bin = int(spec.max_bin)
+    pre_filter, pre_filter_mcs = _resolve_lgb_pre_filter(int(spec.min_child_samples))
 
     val_feats = val.features if val is not None else None
     val_days = val.days_at_risk if val is not None else None
@@ -1780,6 +1844,9 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
         spec.max_person_periods,
         nthread,
         seed32,
+        max_bin,
+        pre_filter,
+        pre_filter_mcs,
     )
     lgb_cached = None if lgb_cache is None else lgb_cache.get(lgb_key)
     if (
@@ -1845,9 +1912,10 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             else None
         )
         use_sparse = (train_plan.patient_idx.size * (n_features + 2)) > _SPARSE_CELL_THRESHOLD
-        dataset_params = {
+        dataset_params: dict[str, Any] = {
             "zero_as_missing": False,
-            "feature_pre_filter": False,
+            "feature_pre_filter": pre_filter,
+            "max_bin": max_bin,
             "is_enable_sparse": use_sparse,
             "force_row_wise": True,
             "deterministic": True,
@@ -1855,6 +1923,8 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             "num_threads": nthread,
             "verbose": -1,
         }
+        if pre_filter and pre_filter_mcs is not None:
+            dataset_params["min_data_in_leaf"] = pre_filter_mcs
         if lgb_cache is not None:
             lgb_cache.pop(lgb_key, None)
             while len(lgb_cache) >= lgb_max_entries:
@@ -1895,8 +1965,9 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
         obj, metric = "binary", "binary_logloss"
     else:
         obj, metric = "poisson", "poisson"
+    train_dataset_params = {k: v for k, v in dataset_params.items() if k != "min_data_in_leaf"}
     params = {
-        **dataset_params,
+        **train_dataset_params,
         "objective": obj,
         "metric": metric,
         "boosting_type": "gbdt",

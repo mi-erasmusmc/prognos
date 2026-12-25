@@ -66,10 +66,40 @@ class _Rule(NamedTuple):
 
 
 _COUNT = _Rule(whole=True, low=1)
+_MAX_BIN = _Rule(whole=True, low=2, searchable=False)
 _POSITIVE = _Rule(whole=False, low=0, low_open=True)
 _NON_NEGATIVE = _Rule(whole=False, low=0)
 _SHARE = _Rule(whole=False, low=0, high=1, low_open=True)
 _DROPOUT = _Rule(whole=False, low=0, high=1, high_open=True)
+
+
+def _check_xgboost_device(owner: str, value: object) -> str:
+    """Validate XGBoost ``device`` (``'cpu'``, ``'auto'``, ``'cuda'``, or ``'cuda:<idx>'``)."""
+    if not isinstance(value, str) or not value:
+        _fail(
+            owner,
+            "device",
+            "must be 'cpu', 'auto', 'cuda', or 'cuda:<index>'",
+            "It selects whether XGBoost trains on CPU or CUDA GPU.",
+            "Pass 'cpu', 'auto', 'cuda', or 'cuda:0'.",
+            value,
+        )
+    assert isinstance(value, str)
+    if value in ("cpu", "auto", "cuda"):
+        return value
+    if value.startswith("cuda:"):
+        idx_part = value[5:]
+        if idx_part.isascii() and idx_part.isdigit():
+            return f"cuda:{int(idx_part)}"
+    _fail(
+        owner,
+        "device",
+        "must be 'cpu', 'auto', 'cuda', or 'cuda:<index>'",
+        "It selects whether XGBoost trains on CPU or CUDA GPU.",
+        "Pass 'cpu', 'auto', 'cuda', or 'cuda:0'.",
+        value,
+    )
+    raise AssertionError("unreachable")
 
 
 def _bounds(rule: _Rule) -> str:
@@ -362,6 +392,15 @@ class XGBoost(Estimator):
         min_child_weight: Minimum total weight in a leaf.
         subsample: Share of rows used for each tree.
         colsample_bytree: Share of features considered for each tree.
+        colsample_bynode: Share of features considered at each split node. Lowering this
+            (e.g. ``0.2``) accelerates split evaluation on wide sparse OMOP matrices
+            while preserving tree-level feature interactions.
+        max_bin: Maximum histogram bins per continuous/count feature (default ``256``).
+            Binary indicator features always use 1 bin; lowering to ``64`` keeps wide
+            mixed-type histograms L2/L3-resident.
+        device: Training device: ``"cpu"`` (default), ``"auto"``, ``"cuda"``, or
+            ``"cuda:<index>"``. GPU training automatically checks estimated ELLPACK VRAM
+            before allocating and falls back to CPU if the matrix would exceed free VRAM.
         early_stopping_rounds: Stop when the validation score has not improved for this
             many trees. During the search, 10% of the training rows are set aside, by
             person, as validation rows. The final model is fitted on all training rows
@@ -377,9 +416,13 @@ class XGBoost(Estimator):
     min_child_weight: float | Search[float] = 1.0
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
+    colsample_bynode: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
+    max_bin: int = field(default=256, metadata={"omit_if_default": True})
+    device: str = field(default="cpu", metadata={"omit_if_default": True})
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "device", _check_xgboost_device("XGBoost", self.device))
         _check_rules(
             self,
             {
@@ -389,6 +432,8 @@ class XGBoost(Estimator):
                 "min_child_weight": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
+                "colsample_bynode": _SHARE,
+                "max_bin": _MAX_BIN,
                 "early_stopping_rounds": _COUNT._replace(searchable=False),
             },
         )
@@ -474,10 +519,14 @@ class LightGBM(Estimator):
         reg_lambda: L2 leaf weight regularization (``lambda_l2``).
         subsample: Share of rows bagged for each tree iteration.
         colsample_bytree: Share of features considered for each tree.
+        max_bin: Maximum histogram bins per continuous/count feature (default ``255``).
+            Lowering to ``63`` keeps wide mixed-type LightGBM sparse bin tables in
+            16-bit indices instead of 32-bit.
         early_stopping_rounds: Stop when the validation score has not improved for this
             many trees.
     """
 
+    parallel_folds: ClassVar[bool] = True
     validation_fraction: ClassVar[float] = 0.1
 
     n_trees: int | Search[int] = 300
@@ -489,6 +538,7 @@ class LightGBM(Estimator):
     reg_lambda: float | Search[float] = 1.0
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
+    max_bin: int = field(default=255, metadata={"omit_if_default": True})
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
@@ -504,6 +554,7 @@ class LightGBM(Estimator):
                 "reg_lambda": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
+                "max_bin": _MAX_BIN,
                 "early_stopping_rounds": _COUNT._replace(searchable=False),
             },
         )
@@ -583,6 +634,10 @@ class SurvivalXGBoost(Estimator):
         min_child_weight: Minimum total weight in a leaf.
         subsample: Share of rows used for each tree.
         colsample_bytree: Share of features considered for each tree.
+        colsample_bynode: Share of features considered at each split node.
+        max_bin: Maximum histogram bins per continuous/count feature (default ``256``).
+        device: Training device: ``"cpu"`` (default), ``"auto"``, ``"cuda"``, or
+            ``"cuda:<index>"`` (with upfront ELLPACK VRAM guard and CPU fallback).
         early_stopping_rounds: Stop when the validation score has not improved for this
             many trees.
     """
@@ -601,6 +656,9 @@ class SurvivalXGBoost(Estimator):
     min_child_weight: float | Search[float] = 1.0
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
+    colsample_bynode: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
+    max_bin: int = field(default=256, metadata={"omit_if_default": True})
+    device: str = field(default="cpu", metadata={"omit_if_default": True})
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
@@ -611,6 +669,7 @@ class SurvivalXGBoost(Estimator):
             "max_person_periods",
             _check_max_person_periods("SurvivalXGBoost", self.max_person_periods),
         )
+        object.__setattr__(self, "device", _check_xgboost_device("SurvivalXGBoost", self.device))
         _check_rules(
             self,
             {
@@ -621,6 +680,8 @@ class SurvivalXGBoost(Estimator):
                 "min_child_weight": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
+                "colsample_bynode": _SHARE,
+                "max_bin": _MAX_BIN,
                 "early_stopping_rounds": _COUNT._replace(searchable=False),
             },
         )
@@ -677,11 +738,13 @@ class SurvivalLightGBM(Estimator):
         reg_lambda: L2 leaf weight regularization (``lambda_l2``).
         subsample: Share of rows bagged for each tree iteration.
         colsample_bytree: Share of features considered for each tree.
+        max_bin: Maximum histogram bins per continuous/count feature (default ``255``).
         early_stopping_rounds: Stop when the validation score has not improved for this
             many trees.
     """
 
     outcome_type: ClassVar[OutcomeType] = "survival"
+    parallel_folds: ClassVar[bool] = True
     validation_fraction: ClassVar[float] = 0.1
 
     method: Literal["discrete", "poisson"] = "discrete"
@@ -697,6 +760,7 @@ class SurvivalLightGBM(Estimator):
     reg_lambda: float | Search[float] = 1.0
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
+    max_bin: int = field(default=255, metadata={"omit_if_default": True})
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
@@ -724,6 +788,7 @@ class SurvivalLightGBM(Estimator):
                 "reg_lambda": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
+                "max_bin": _MAX_BIN,
                 "early_stopping_rounds": _COUNT._replace(searchable=False),
             },
         )
