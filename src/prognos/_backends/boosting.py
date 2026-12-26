@@ -878,7 +878,7 @@ def _xgboost_predict_rows(
         )
     chunk_rows = max(1, min(65_536, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(fill_cols.size))))
     mat = features.to_csr()
-    out = np.empty(features.n_rows, dtype=np.float64)
+    out: NDArray[np.float64] | None = None
     for start in range(0, features.n_rows, chunk_rows):
         end = min(start + chunk_rows, features.n_rows)
         chunk = _prepare_csr_slice(
@@ -889,12 +889,19 @@ def _xgboost_predict_rows(
             estimator_label="XGBoost",
             dtype="float32",
         )
-        out[start:end] = booster.inplace_predict(
-            chunk,
-            iteration_range=(0, n_trees),
-            predict_type=predict_type,
-            missing=np.nan,
+        chunk_pred = np.asarray(
+            booster.inplace_predict(
+                chunk,
+                iteration_range=(0, n_trees),
+                predict_type=predict_type,
+                missing=np.nan,
+            ),
+            dtype=np.float64,
         )
+        if out is None:
+            out = np.empty((features.n_rows, *chunk_pred.shape[1:]), dtype=np.float64)
+        out[start:end] = chunk_pred
+    assert out is not None
     return out
 
 
@@ -1059,11 +1066,11 @@ def _load_tree_header(
     n_features = header.get("n_features")
     n_trees = header.get("n_trees")
     constant_risk = header.get("constant_risk")
-    if not is_int(n_features) or int(n_features) < 0 or not is_int(n_trees) or int(n_trees) < 1:
+    if not is_int(n_features) or int(n_features) < 0 or not is_int(n_trees) or int(n_trees) < 0:
         raise DataError(
             message(
                 "The saved boosting header has invalid counts.",
-                "n_features must be >= 0 and n_trees must be >= 1.",
+                "n_features must be >= 0 and n_trees must be >= 0.",
                 "Load an unmodified model directory written by Model.save.",
                 {"n_features": n_features, "n_trees": n_trees},
             )
@@ -1152,6 +1159,21 @@ class BoostingFitted(FittedEstimator):
         """Number of trees used when predicting."""
         return self._n_trees
 
+    def predict_margin(self, features: Features) -> NDArray[np.float64]:
+        """Return raw log-odds margin predictions for each row, in order."""
+        _validate_tree_predict(features, self._covariate_ids, estimator_name="XGBoost")
+        if features.n_rows == 0:
+            return np.empty(0, dtype=np.float64)
+        if self._constant_risk is not None:
+            p = min(max(self._constant_risk, 1e-12), 1.0 - 1e-12)
+            return np.full(features.n_rows, math.log(p / (1.0 - p)), dtype=np.float64)
+        if self._n_trees == 0:
+            return np.zeros(features.n_rows, dtype=np.float64)
+        assert self._booster is not None
+        return _xgboost_predict_rows(
+            self._booster, features, n_trees=self._n_trees, output_margin=True
+        )
+
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
     ) -> NDArray[np.float64]:
@@ -1161,6 +1183,8 @@ class BoostingFitted(FittedEstimator):
             return np.empty(0, dtype=np.float64)
         if self._constant_risk is not None:
             return np.full(features.n_rows, self._constant_risk, dtype=np.float64)
+        if self._n_trees == 0:
+            return np.full(features.n_rows, 0.5, dtype=np.float64)
         assert self._booster is not None
         predicted = _xgboost_predict_rows(self._booster, features, n_trees=self._n_trees)
         return _check_predicted_risks(
@@ -1172,7 +1196,7 @@ class BoostingFitted(FittedEstimator):
 
     def importance(self) -> Mapping[int, float]:
         """Return ``covariate_id -> total_gain`` for covariates used in any split."""
-        if self._booster is None:
+        if self._booster is None or self._n_trees == 0:
             return {}
         raw = self._booster.get_score(importance_type="total_gain")
         out: dict[int, float] = {}
@@ -1192,7 +1216,7 @@ class BoostingFitted(FittedEstimator):
         target = Path(directory)
         _save_tree_covariates(target, self._covariate_ids)
         version: str | None = None
-        if self._booster is not None:
+        if self._booster is not None and self._n_trees > 0:
             xgb = _xgboost()
             version = str(xgb.__version__)
             self._booster.save_model(str(target / "model.json"))
@@ -1209,11 +1233,26 @@ class BoostingFitted(FittedEstimator):
         )
 
 
-def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
+def _binary_logloss_from_margin(margin: NDArray[np.float64], y: NDArray[np.float64]) -> float:
+    clipped = np.clip(margin, -50.0, 50.0)
+    return float(np.mean(np.logaddexp(0.0, clipped) - y * clipped))
+
+
+def fit_boosting(
+    spec: XGBoost,
+    training: TrainingData,
+    *,
+    train_margin: NDArray[np.float64] | None = None,
+    val_margin: NDArray[np.float64] | None = None,
+    allow_zero_trees: bool = False,
+) -> BoostingFitted:
     """Fit a binary XGBoost model on sparse covariates.
 
     When ``training.validation`` is provided (during hyperparameter search / CV),
     early stopping runs on the validation rows and ``best_rounds`` is recorded.
+    When ``train_margin`` is provided (residual / offset boosting), ``base_score`` is
+    fixed to ``0.5`` (logit ``0.0``) so XGBoost never double-counts the intercept during
+    ``inplace_predict(..., predict_type='margin')``.
     """
     covariate_ids = _validate_tree_training(
         spec,
@@ -1224,6 +1263,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
             "max_depth",
             "learning_rate",
             "min_child_weight",
+            "reg_lambda",
             "subsample",
             "colsample_bytree",
             "colsample_bynode",
@@ -1233,6 +1273,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
     assert not isinstance(spec.max_depth, Search)
     assert not isinstance(spec.learning_rate, Search)
     assert not isinstance(spec.min_child_weight, Search)
+    assert not isinstance(spec.reg_lambda, Search)
     assert not isinstance(spec.subsample, Search)
     assert not isinstance(spec.colsample_bytree, Search)
     assert not isinstance(spec.colsample_bynode, Search)
@@ -1242,9 +1283,9 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         return BoostingFitted(
             None,
             covariate_ids=covariate_ids,
-            n_trees=1,
-            best_rounds=1 if has_val else None,
-            constant_risk=float(np.mean(training.outcome)),
+            n_trees=0 if allow_zero_trees else 1,
+            best_rounds=(0 if allow_zero_trees else 1) if has_val else None,
+            constant_risk=None if allow_zero_trees else float(np.mean(training.outcome)),
         )
 
     xgb = _xgboost()
@@ -1266,7 +1307,8 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
     _warn_if_omp_throttled(nthread)
     has_val = training.validation is not None and training.validation.features.n_rows > 0
     val = training.validation if has_val else None
-    cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None)
+    use_cache = train_margin is None and val_margin is None
+    cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None) if use_cache else None
     max_entries = int(getattr(_BOOSTING_CACHE, "max_entries", 8))
     cache_key = (
         id(training.features),
@@ -1291,6 +1333,10 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
             val.outcome.astype(np.float32) if val is not None else None,
             nthread=nthread,
             max_bin=max_bin,
+            train_margin=(
+                None if train_margin is None else np.asarray(train_margin, dtype=np.float32)
+            ),
+            val_margin=None if val_margin is None else np.asarray(val_margin, dtype=np.float32),
         )
         if cache is not None:
             while len(cache) >= max_entries:
@@ -1301,7 +1347,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
                 training.features,
                 val.features if val is not None else None,
             )
-    params = {
+    params: dict[str, Any] = {
         "objective": "binary:logistic",
         "eval_metric": "logloss",
         "tree_method": "hist",
@@ -1310,6 +1356,7 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         "max_depth": int(spec.max_depth),
         "eta": float(spec.learning_rate),
         "min_child_weight": float(spec.min_child_weight),
+        "reg_lambda": float(spec.reg_lambda),
         "subsample": float(spec.subsample),
         "colsample_bytree": float(spec.colsample_bytree),
         "colsample_bynode": float(spec.colsample_bynode),
@@ -1317,17 +1364,47 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         "nthread": nthread,
         "verbosity": 0,
     }
+    if train_margin is not None:
+        # logit(0.5) == 0.0 prevents double-counting intercept in inplace_predict(margin).
+        params["base_score"] = 0.5
     num_rounds = int(spec.n_trees)
+    if num_rounds == 0 and allow_zero_trees:
+        return BoostingFitted(
+            None,
+            covariate_ids=covariate_ids,
+            n_trees=0,
+            best_rounds=0 if dval is not None else None,
+        )
     if dval is not None:
+        evals_result: dict[str, dict[str, list[float]]] = {}
         booster = xgb.train(
             params,
             dtrain,
             num_boost_round=num_rounds,
             evals=[(dval, "val")],
+            evals_result=evals_result,
             early_stopping_rounds=int(spec.early_stopping_rounds),
             verbose_eval=False,
         )
         best_rounds = max(1, int(booster.best_iteration) + 1)
+        if allow_zero_trees and val is not None and val_margin is not None:
+            zero_loss = _binary_logloss_from_margin(
+                np.asarray(val_margin, dtype=np.float64),
+                val.outcome.astype(np.float64),
+            )
+            val_losses = evals_result.get("val", {}).get("logloss", [])
+            best_tree_loss = (
+                float(val_losses[best_rounds - 1])
+                if best_rounds - 1 < len(val_losses)
+                else float("inf")
+            )
+            if zero_loss <= best_tree_loss:
+                return BoostingFitted(
+                    None,
+                    covariate_ids=covariate_ids,
+                    n_trees=0,
+                    best_rounds=0,
+                )
         booster = booster[:best_rounds]
         if resolved_device != "cpu":
             booster.set_param({"device": "cpu"})
@@ -1359,7 +1436,7 @@ def load_boosting(directory: str | os.PathLike[str]) -> BoostingFitted:
     source, n_feat, n_tr, constant_risk, ids = _load_tree_header(
         directory, kind="xgboost", version=_FORMAT_VERSION
     )
-    if n_feat == 0:
+    if n_feat == 0 or n_tr == 0:
         return BoostingFitted(
             None,
             covariate_ids=ids,

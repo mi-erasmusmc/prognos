@@ -325,5 +325,16 @@ def test_tree_tier1_fields_omit_if_default_and_parallel_folds() -> None:
     assert _codec.decode(_codec.encode(SurvivalLightGBM(max_bin=63)), Estimator) == (
         SurvivalLightGBM(max_bin=63)
     )
+    assert _codec.decode(_codec.encode(SurvivalLightGBM(method="cox")), Estimator) == (
+        SurvivalLightGBM(method="cox")
+    )
     sxgb_custom = SurvivalXGBoost(colsample_bynode=0.2, max_bin=64, device="auto")
     assert _codec.decode(_codec.encode(sxgb_custom), Estimator) == sxgb_custom
+
+    assert "reg_lambda" not in _codec.encode(XGBoost())
+    assert "reg_lambda" not in _codec.encode(SurvivalXGBoost())
+    assert "n_basis" not in _codec.encode(SurvivalXGBoost())
+    xgb_reg = XGBoost(reg_lambda=10.0)
+    assert _codec.decode(_codec.encode(xgb_reg), Estimator) == xgb_reg
+    sxgb_dct = SurvivalXGBoost(method="dct", n_basis=2, reg_lambda=5.0, max_bin=64)
+    assert _codec.decode(_codec.encode(sxgb_dct), Estimator) == sxgb_dct

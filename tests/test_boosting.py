@@ -1114,3 +1114,100 @@ def test_xgboost_tier1_thread_cap_gpu_guard_max_bin_and_colsample_bynode(
     )
     assert np.array_equal(p1, p2)
     assert np.allclose(p1, p3, rtol=1e-12, atol=1e-12)
+
+
+def test_xgboost_tier2_reg_lambda_margin_and_allow_zero_trees(tmp_path: Path) -> None:
+    """XGBoost honors reg_lambda, base_score=0.5 with train_margin, and allow_zero_trees."""
+    pytest.importorskip("xgboost")
+    from prognos._backends.boosting import fit_boosting, load_boosting
+    from prognos._db.covariates import reference_schema
+    from prognos.extend import TrainingData
+
+    rng = np.random.default_rng(123)
+    n_tr, n_va = 300, 100
+    n_tot = n_tr + n_va
+    true_logit = rng.normal(-1.5, 1.0, size=n_tot)
+    y = rng.random(n_tot) < (1.0 / (1.0 + np.exp(-true_logit)))
+    days = np.full(n_tot, 365, dtype=np.int64)
+    # Spurious feature aligned with train outcomes and inverted on val so tree 1 worsens val loss.
+    spurious_tr = np.where(y[:n_tr], 1.0, -1.0)[:, None].astype(np.float32)
+    spurious_va = np.where(y[n_tr:], -1.0, 1.0)[:, None].astype(np.float32)
+    x_noise = csr_array(np.vstack([spurious_tr, spurious_va]))
+    ref = pa.Table.from_pylist(
+        [
+            {
+                "covariate_id": 300,
+                "name": "f0",
+                "analysis": "Concepts",
+                "concept_id": 300,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": True,
+            }
+        ],
+        schema=reference_schema(),
+    )
+    f_tr = Features.from_csr(x_noise[:n_tr], ref, row_ids=np.arange(n_tr, dtype=np.int64))
+    f_va = Features.from_csr(x_noise[n_tr:], ref, row_ids=np.arange(n_tr, n_tot, dtype=np.int64))
+    td_va = TrainingData(
+        features=f_va,
+        outcome=y[n_tr:],
+        days_at_risk=days[n_tr:],
+        validation=None,
+        seed=9,
+        threads=1,
+    )
+    td_tr = TrainingData(
+        features=f_tr,
+        outcome=y[:n_tr],
+        days_at_risk=days[:n_tr],
+        validation=td_va,
+        seed=9,
+        threads=1,
+    )
+
+    # 1. With exact offset and pure noise covariates, allow_zero_trees returns 0 trees
+    spec_res = pg.XGBoost(
+        n_trees=15,
+        max_depth=3,
+        learning_rate=0.2,
+        reg_lambda=10.0,
+        colsample_bynode=0.5,
+        max_bin=64,
+        early_stopping_rounds=5,
+    )
+    z_fit = fit_boosting(
+        spec_res,
+        td_tr,
+        train_margin=true_logit[:n_tr],
+        val_margin=true_logit[n_tr:],
+        allow_zero_trees=True,
+    )
+    assert z_fit.n_trees == 0
+    assert z_fit.best_rounds == 0
+    assert np.all(z_fit.predict_margin(f_va) == 0.0)
+    z_dir = tmp_path / "xgb_zero_trees"
+    z_fit.save(z_dir)
+    z_loaded = load_boosting(z_dir)
+    assert z_loaded.n_trees == 0
+    assert np.all(z_loaded.predict_margin(f_va) == 0.0)
+
+    # 2. Without allow_zero_trees, base_score=0.5 keeps residual margins centered near 0
+    # (preventing XGBoost from double-counting the -1.5 intercept shift).
+    fit_m = fit_boosting(
+        pg.XGBoost(n_trees=3, max_depth=2, learning_rate=0.05, reg_lambda=20.0),
+        TrainingData(
+            features=f_tr,
+            outcome=y[:n_tr],
+            days_at_risk=days[:n_tr],
+            validation=None,
+            seed=9,
+            threads=1,
+        ),
+        train_margin=true_logit[:n_tr],
+    )
+    res_m = fit_m.predict_margin(f_va)
+    assert abs(float(np.mean(res_m))) < 0.25

@@ -48,11 +48,16 @@ from prognos._backends.boosting import (
 from prognos._backends.lightgbm import (
     _LIGHTGBM_CACHE,
     _SPARSE_CELL_THRESHOLD,
+    _build_lightgbm_datasets,
     _build_streamed_lgb_dataset,
+    _lgb_check_call,
+    _lgb_create_handle_from_csr,
     _lgb_dataset_from_csr,
     _lgb_predict_csr,
     _lightgbm,
+    _lightgbm_predict_rows,
     _resolve_lgb_pre_filter,
+    _split_csr_cnt_lab,
 )
 from prognos._backends.steps import _absence_is_unknown
 from prognos._backends.survival import BaselineHazard, breslow
@@ -84,6 +89,232 @@ _LGB_FORMAT_VERSION = (1, 0)
 _LGB_FORMAT = "prognos.survival_lightgbm/{}.{}".format(*_LGB_FORMAT_VERSION)
 _PP_CHUNK_ROWS = 65_536
 _PP_STREAM_ROWS = 250_000
+_COX_BUCKET_MAX_DAY = 100_000
+
+
+def _cox_breslow_grad_hess(
+    eta: NDArray[np.float64],
+    days: NDArray[np.int64],
+    outcome: NDArray[np.bool_],
+    *,
+    max_day: int,
+    sorted_order: NDArray[np.int64] | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Exact Breslow Cox partial-likelihood gradient and diagonal Hessian.
+
+    Uses zero-sort O(N + T_max) day bucketing when ``max_day <= 100_000`` and falls back
+    to exact tie-grouped sorted cumulative sums otherwise. Guarantees ``sum(g) == 0`` and
+    row-order invariance under tied integer event days.
+    """
+    n = eta.size
+    if n == 0 or not bool(np.any(outcome)):
+        return np.zeros(n, dtype=np.float64), np.full(n, 1e-12, dtype=np.float64)
+    shift = float(np.max(eta))
+    w = np.exp(np.clip(eta - shift, -50.0, 50.0))
+    ev_f = outcome.astype(np.float64)
+
+    if max_day <= _COX_BUCKET_MAX_DAY:
+        sum_w = np.bincount(days, weights=w, minlength=max_day + 1)
+        d_cnt = np.bincount(days, weights=ev_f, minlength=max_day + 1)
+        risk_sum = np.cumsum(sum_w[::-1])[::-1]
+        nz = (d_cnt > 0.0) & (risk_sum > 0.0)
+        h_inc = np.zeros(max_day + 1, dtype=np.float64)
+        q_inc = np.zeros(max_day + 1, dtype=np.float64)
+        h_inc[nz] = d_cnt[nz] / risk_sum[nz]
+        q_inc[nz] = d_cnt[nz] / (risk_sum[nz] * risk_sum[nz])
+        cum_h = np.cumsum(h_inc)
+        cum_q = np.cumsum(q_inc)
+        wh = w * cum_h[days]
+        grad = wh - ev_f
+        hess = np.maximum(wh - (w * w) * cum_q[days], 1e-12)
+        return grad, hess
+
+    order = np.argsort(days, kind="mergesort") if sorted_order is None else sorted_order
+    d_s = days[order]
+    w_s = w[order]
+    e_s = ev_f[order]
+    # Group boundaries where day changes (ascending days).
+    change = np.empty(n + 1, dtype=np.bool_)
+    change[0] = True
+    change[-1] = True
+    change[1:-1] = d_s[1:] != d_s[:-1]
+    bounds = np.flatnonzero(change)
+    starts = bounds[:-1]
+    ends = bounds[1:]
+    grp_w = np.add.reduceat(w_s, starts)
+    grp_d = np.add.reduceat(e_s, starts)
+    risk_sum = np.cumsum(grp_w[::-1])[::-1]
+    nz = (grp_d > 0.0) & (risk_sum > 0.0)
+    h_inc = np.zeros(starts.size, dtype=np.float64)
+    q_inc = np.zeros(starts.size, dtype=np.float64)
+    h_inc[nz] = grp_d[nz] / risk_sum[nz]
+    q_inc[nz] = grp_d[nz] / (risk_sum[nz] * risk_sum[nz])
+    cum_h_grp = np.cumsum(h_inc)
+    cum_q_grp = np.cumsum(q_inc)
+    grp_lens = ends - starts
+    cum_h_s = np.repeat(cum_h_grp, grp_lens)
+    cum_q_s = np.repeat(cum_q_grp, grp_lens)
+    wh_s = w_s * cum_h_s
+    grad = np.empty(n, dtype=np.float64)
+    hess = np.empty(n, dtype=np.float64)
+    grad[order] = wh_s - e_s
+    hess[order] = np.maximum(wh_s - (w_s * w_s) * cum_q_s, 1e-12)
+    return grad, hess
+
+
+def _cox_breslow_nll(
+    eta: NDArray[np.float64],
+    days: NDArray[np.int64],
+    outcome: NDArray[np.bool_],
+    *,
+    max_day: int,
+    sorted_order: NDArray[np.int64] | None = None,
+) -> float:
+    """Mean exact Breslow negative log partial likelihood per event."""
+    n_ev = int(np.count_nonzero(outcome))
+    if n_ev == 0:
+        return 0.0
+    shift = float(np.max(eta))
+    eta_s = np.clip(eta - shift, -50.0, 50.0)
+    w = np.exp(eta_s)
+
+    if max_day <= _COX_BUCKET_MAX_DAY:
+        sum_w = np.bincount(days, weights=w, minlength=max_day + 1)
+        risk_sum = np.cumsum(sum_w[::-1])[::-1]
+        ev_days = days[outcome]
+        log_r = np.log(np.maximum(risk_sum[ev_days], 1e-300))
+        return float(-np.sum(eta_s[outcome] - log_r) / float(n_ev))
+
+    order = np.argsort(days, kind="mergesort") if sorted_order is None else sorted_order
+    d_ord = days[order]
+    w_ord = w[order]
+    e_ord = outcome[order]
+    n = eta.size
+    change = np.empty(n + 1, dtype=np.bool_)
+    change[0] = True
+    change[-1] = True
+    change[1:-1] = d_ord[1:] != d_ord[:-1]
+    bounds = np.flatnonzero(change)
+    starts = bounds[:-1]
+    ends = bounds[1:]
+    grp_w = np.add.reduceat(w_ord, starts)
+    risk_sum = np.cumsum(grp_w[::-1])[::-1]
+    risk_per_row = np.repeat(risk_sum, ends - starts)
+    log_r = np.log(np.maximum(risk_per_row[e_ord], 1e-300))
+    return float(-np.sum(eta_s[order][e_ord] - log_r) / float(n_ev))
+
+
+def _fit_cox_val_calibration(
+    days_train: NDArray[np.int64],
+    outcome_train: NDArray[np.bool_],
+    eta_train: NDArray[np.float64],
+    days_val: NDArray[np.int64] | None,
+    outcome_val: NDArray[np.bool_] | None,
+    eta_val: NDArray[np.float64] | None,
+    *,
+    max_day: int,
+) -> tuple[float, BaselineHazard]:
+    """Fit held-out validation Cox slope and O/E-calibrated smooth Breslow baseline."""
+    gamma = 1.0
+    if (
+        days_val is not None
+        and outcome_val is not None
+        and eta_val is not None
+        and bool(np.any(outcome_val))
+        and float(np.std(eta_val)) > 1e-12
+    ):
+        val_max = int(np.max(days_val))
+        val_order = (
+            None if val_max <= _COX_BUCKET_MAX_DAY else np.argsort(days_val, kind="mergesort")
+        )
+        prior_tau = 2.0
+        g_cur = 1.0
+        for _ in range(6):
+            g_vec, h_vec = _cox_breslow_grad_hess(
+                g_cur * eta_val,
+                days_val,
+                outcome_val,
+                max_day=val_max,
+                sorted_order=val_order,
+            )
+            grad_1d = float(np.dot(g_vec, eta_val)) + prior_tau * (g_cur - 1.0)
+            hess_1d = float(np.dot(h_vec, eta_val * eta_val)) + prior_tau
+            if not math.isfinite(grad_1d) or not math.isfinite(hess_1d) or hess_1d <= 1e-12:
+                break
+            step = max(-0.5, min(0.5, grad_1d / hess_1d))
+            g_new = max(0.5, min(2.0, g_cur - step))
+            if abs(g_new - g_cur) < 1e-5:
+                g_cur = g_new
+                break
+            g_cur = g_new
+        gamma = float(g_cur)
+
+    baseline = breslow(days_train, outcome_train, gamma * eta_train)
+    if max_day > baseline.last_day:
+        baseline = BaselineHazard(
+            np.append(baseline._days, max_day),
+            np.append(baseline._cumulative, baseline._cumulative[-1]),
+        )
+    if (
+        days_val is not None
+        and outcome_val is not None
+        and eta_val is not None
+        and bool(np.any(outcome_val))
+    ):
+        b_days = baseline._days
+        b_cum = baseline._cumulative
+        pos = np.searchsorted(b_days, days_val, side="right") - 1
+        h0_val = np.where(pos >= 0, b_cum[np.clip(pos, 0, b_cum.size - 1)], 0.0)
+        exp_val = float(np.sum(np.exp(np.clip(gamma * eta_val, -50.0, 50.0)) * h0_val))
+        obs_val = float(np.sum(outcome_val))
+        if math.isfinite(exp_val) and exp_val > 0.0:
+            scale = max(0.25, min(4.0, (obs_val + 0.5) / (exp_val + 0.5)))
+            baseline = BaselineHazard(
+                baseline._days.copy(),
+                baseline._cumulative * scale,
+            )
+    return gamma, baseline
+
+
+def _dct_basis_matrix(k_bins: int, n_basis: int) -> NDArray[np.float64]:
+    """Return ``(k_bins, R)`` smooth DCT-II basis matrix (col 0 = constant PH mode)."""
+    r_dim = max(1, min(int(n_basis), int(k_bins)))
+    basis = np.empty((k_bins, r_dim), dtype=np.float64)
+    basis[:, 0] = 1.0
+    if r_dim > 1:
+        k_idx = np.arange(k_bins, dtype=np.float64) + 0.5
+        for r in range(1, r_dim):
+            alpha = 1.0 / (1.0 + 0.5 * float(r))
+            basis[:, r] = alpha * np.cos(math.pi * float(r) * k_idx / float(k_bins))
+    return basis
+
+
+def _build_interval_exposure_events(
+    days_at_risk: NDArray[np.int64],
+    outcome: NDArray[np.bool_],
+    edges: NDArray[np.int64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return exact ``(exposure, events)`` arrays of shape ``(N, K)`` for Poisson hazard."""
+    n = days_at_risk.size
+    k_bins = edges.size - 1
+    max_day = int(edges[-1])
+    widths = (edges[1:] - edges[:-1]).astype(np.float64)
+    clipped = np.minimum(days_at_risk, max_day)
+    last_bin = np.clip(np.searchsorted(edges, clipped, side="left") - 1, 0, k_bins - 1)
+    is_event_in_range = outcome & (days_at_risk <= max_day)
+
+    exposure = np.zeros((n, k_bins), dtype=np.float64)
+    events = np.zeros((n, k_bins), dtype=np.float64)
+    k_grid = np.arange(k_bins, dtype=np.int64)[None, :]
+    full_mask = k_grid < last_bin[:, None]
+    exposure = np.where(full_mask, widths[None, :], 0.0)
+    rows = np.arange(n, dtype=np.int64)
+    rem = np.maximum((clipped - edges[last_bin]).astype(np.float64), 1.0)
+    exposure[rows, last_bin] = rem
+    ev_rows = np.flatnonzero(is_event_in_range)
+    if ev_rows.size > 0:
+        events[ev_rows, last_bin[ev_rows]] = 1.0
+    return exposure, events
 
 
 def _compute_cutpoints(
@@ -512,12 +743,15 @@ class SurvivalXGBoostFitted(FittedEstimator):
     """Fitted state of a `SurvivalXGBoost` model."""
 
     __slots__ = (
+        "_base_log_hazards",
         "_base_offset",
         "_baseline",
         "_best_rounds",
         "_booster",
         "_constant_hazards",
         "_covariate_ids",
+        "_cox_slope",
+        "_dct_basis",
         "_edges",
         "_max_day",
         "_method",
@@ -528,7 +762,7 @@ class SurvivalXGBoostFitted(FittedEstimator):
         self,
         booster: Any | None,
         *,
-        method: Literal["discrete", "poisson", "cox"],
+        method: Literal["discrete", "poisson", "cox", "dct"],
         covariate_ids: Sequence[int] | NDArray[np.int64],
         n_trees: int,
         max_day: int,
@@ -537,9 +771,12 @@ class SurvivalXGBoostFitted(FittedEstimator):
         baseline: BaselineHazard | None = None,
         best_rounds: int | None = None,
         constant_hazards: NDArray[np.float64] | None = None,
+        cox_slope: float = 1.0,
+        dct_basis: NDArray[np.float64] | None = None,
+        base_log_hazards: NDArray[np.float64] | None = None,
     ) -> None:
         self._booster = booster
-        self._method: Literal["discrete", "poisson", "cox"] = method
+        self._method: Literal["discrete", "poisson", "cox", "dct"] = method
         ids = np.asarray(covariate_ids, dtype=np.int64).copy()
         ids.flags.writeable = False
         self._covariate_ids = ids
@@ -554,12 +791,25 @@ class SurvivalXGBoostFitted(FittedEstimator):
         self._base_offset = float(base_offset)
         self._baseline = baseline
         self._best_rounds = best_rounds
+        self._cox_slope = float(cox_slope)
         if constant_hazards is not None:
             ch = np.asarray(constant_hazards, dtype=np.float64).copy()
             ch.flags.writeable = False
             self._constant_hazards: NDArray[np.float64] | None = ch
         else:
             self._constant_hazards = None
+        if dct_basis is not None:
+            ub = np.asarray(dct_basis, dtype=np.float64).copy()
+            ub.flags.writeable = False
+            self._dct_basis: NDArray[np.float64] | None = ub
+        else:
+            self._dct_basis = None
+        if base_log_hazards is not None:
+            blh = np.asarray(base_log_hazards, dtype=np.float64).copy()
+            blh.flags.writeable = False
+            self._base_log_hazards: NDArray[np.float64] | None = blh
+        else:
+            self._base_log_hazards = None
 
     @property
     def best_rounds(self) -> int | None:
@@ -582,6 +832,27 @@ class SurvivalXGBoostFitted(FittedEstimator):
     def baseline_hazard(self) -> pa.Table | None:
         return None if self._baseline is None else self._baseline.to_arrow()
 
+    def predict_margin(self, features: Features) -> NDArray[np.float64]:
+        """Return raw linear predictor margin for Cox survival models."""
+        if self._method != "cox":
+            raise DataError(
+                message(
+                    f"predict_margin is only supported for method='cox', not {self._method!r}.",
+                    "Discrete, Poisson, and DCT survival models output per-interval hazards.",
+                    "Use predict_risk(..., horizons=...) instead.",
+                    self._method,
+                )
+            )
+        _validate_tree_predict(features, self._covariate_ids, estimator_name="SurvivalXGBoost")
+        if features.n_rows == 0:
+            return np.empty(0, dtype=np.float64)
+        if self._booster is None or self._n_trees == 0:
+            return np.zeros(features.n_rows, dtype=np.float64)
+        eta = _xgboost_predict_rows(
+            self._booster, features, n_trees=self._n_trees, output_margin=True
+        )
+        return np.asarray(eta, dtype=np.float64) * self._cox_slope
+
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
     ) -> NDArray[np.float64]:
@@ -595,11 +866,14 @@ class SurvivalXGBoostFitted(FittedEstimator):
         if self._method == "cox":
             assert self._baseline is not None
             base_at = self._baseline.at(hs)
-            if self._booster is None:
+            if self._booster is None or self._n_trees == 0:
                 risk = 1.0 - np.exp(-base_at)
                 return np.broadcast_to(risk[None, :], (n_rows, len(hs))).copy()
-            eta = _xgboost_predict_rows(
-                self._booster, features, n_trees=self._n_trees, output_margin=True
+            eta = (
+                _xgboost_predict_rows(
+                    self._booster, features, n_trees=self._n_trees, output_margin=True
+                )
+                * self._cox_slope
             )
             rel = np.exp(np.clip(eta, -500.0, 500.0))
             risks = -np.expm1(-rel[:, None] * base_at[None, :])
@@ -608,6 +882,42 @@ class SurvivalXGBoostFitted(FittedEstimator):
             )
 
         assert self._edges is not None
+        if self._method == "dct":
+            if self._booster is None or self._n_trees == 0:
+                assert self._constant_hazards is not None
+                return _constant_risk_matrix(
+                    n_rows, hs, self._edges, self._constant_hazards, method="poisson"
+                )
+            assert self._dct_basis is not None and self._base_log_hazards is not None
+            edges = self._edges
+            hs_arr = np.asarray(hs, dtype=np.int64)
+            k_needed = max(
+                1, min(int(np.searchsorted(edges, max(hs), side="left")), edges.size - 1)
+            )
+            raw_z = _xgboost_predict_rows(
+                self._booster, features, n_trees=self._n_trees, output_margin=True
+            )
+            r_dim = self._dct_basis.shape[1]
+            z_mat = raw_z.reshape(n_rows, r_dim)
+            u_sub = self._dct_basis[:k_needed]
+            beta_sub = self._base_log_hazards[:k_needed]
+            log_lam = np.clip(beta_sub[None, :] + z_mat @ u_sub.T, -30.0, 20.0)
+            lam = np.exp(log_lam)
+            cum_neg_log_s = np.zeros((n_rows, len(hs)), dtype=np.float64)
+            for k in range(k_needed):
+                _accumulate_bin_risk(
+                    cum_neg_log_s,
+                    lam[:, k],
+                    method="poisson",
+                    left=int(edges[k]),
+                    right=int(edges[k + 1]),
+                    hs_arr=hs_arr,
+                )
+            risks = -np.expm1(-cum_neg_log_s)
+            return _check_survival_risk_matrix(
+                risks, n_rows, len(hs), estimator_name="SurvivalXGBoost"
+            )
+
         if self._booster is None:
             assert self._constant_hazards is not None
             return _constant_risk_matrix(
@@ -698,7 +1008,7 @@ class SurvivalXGBoostFitted(FittedEstimator):
         target = Path(directory)
         _save_tree_covariates(target, self._covariate_ids)
         version: str | None = None
-        if self._booster is not None:
+        if self._booster is not None and self._n_trees > 0:
             xgb = _xgboost()
             version = str(xgb.__version__)
             self._booster.save_model(str(target / "model.json"))
@@ -717,9 +1027,15 @@ class SurvivalXGBoostFitted(FittedEstimator):
                 if self._constant_hazards is None
                 else [float(h) for h in self._constant_hazards.tolist()]
             ),
-            "has_booster": self._booster is not None,
+            "has_booster": self._booster is not None and self._n_trees > 0,
             "xgboost_version": version,
         }
+        if self._method == "cox" and self._cox_slope != 1.0:
+            payload["cox_slope"] = float(self._cox_slope)
+        if self._dct_basis is not None:
+            payload["dct_basis"] = [[float(v) for v in row] for row in self._dct_basis.tolist()]
+        if self._base_log_hazards is not None:
+            payload["base_log_hazards"] = [float(v) for v in self._base_log_hazards.tolist()]
         (target / "estimator.json").write_text(
             json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
@@ -799,8 +1115,15 @@ def _build_pp_xgboost_matrix(
     return xgb.QuantileDMatrix(_PpXgbIter(), missing=np.nan, nthread=nthread, max_bin=max_bin)
 
 
-def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> SurvivalXGBoostFitted:
-    """Fit a survival XGBoost model (``discrete``, ``poisson``, or ``cox``)."""
+def fit_survival_xgboost(
+    spec: SurvivalXGBoost,
+    training: TrainingData,
+    *,
+    train_margin: NDArray[np.float64] | None = None,
+    val_margin: NDArray[np.float64] | None = None,
+    allow_zero_trees: bool = False,
+) -> SurvivalXGBoostFitted:
+    """Fit a survival XGBoost model (``discrete``, ``poisson``, ``cox``, or ``dct``)."""
     covariate_ids = _validate_tree_training(
         spec,
         training,
@@ -810,6 +1133,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             "max_depth",
             "learning_rate",
             "min_child_weight",
+            "reg_lambda",
             "subsample",
             "colsample_bytree",
             "colsample_bynode",
@@ -819,6 +1143,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
     assert not isinstance(spec.max_depth, Search)
     assert not isinstance(spec.learning_rate, Search)
     assert not isinstance(spec.min_child_weight, Search)
+    assert not isinstance(spec.reg_lambda, Search)
     assert not isinstance(spec.subsample, Search)
     assert not isinstance(spec.colsample_bytree, Search)
     assert not isinstance(spec.colsample_bynode, Search)
@@ -855,7 +1180,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
     val_feats = val.features if val is not None else None
     val_days = val.days_at_risk if val is not None else None
     val_out = val.outcome if val is not None else None
-    cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None)
+    use_cache = train_margin is None and val_margin is None
+    cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None) if use_cache else None
     max_entries = int(getattr(_BOOSTING_CACHE, "max_entries", 8))
 
     if spec.method == "cox":
@@ -870,10 +1196,10 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 None,
                 method="cox",
                 covariate_ids=covariate_ids,
-                n_trees=1,
+                n_trees=0 if allow_zero_trees else 1,
                 max_day=max_day,
                 baseline=baseline,
-                best_rounds=1 if has_val else None,
+                best_rounds=(0 if allow_zero_trees else 1) if has_val else None,
             )
         xgb = _xgboost()
         if spec.device == "cpu":
@@ -912,12 +1238,8 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             dtrain, dval = cox_cached[0], cox_cached[1]
         else:
             cox_cached = None
-            cox_train_label = np.where(outcome, days, -days).astype(np.float32)
-            cox_val_label = (
-                np.where(val.outcome, val.days_at_risk, -val.days_at_risk).astype(np.float32)
-                if val is not None
-                else None
-            )
+            cox_train_label = outcome.astype(np.float32)
+            cox_val_label = val.outcome.astype(np.float32) if val is not None else None
             if cache is not None:
                 cache.pop(cox_key, None)
                 while len(cache) >= max_entries:
@@ -930,6 +1252,12 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                 cox_val_label,
                 nthread=nthread,
                 max_bin=max_bin,
+                train_margin=(
+                    None if train_margin is None else np.asarray(train_margin, dtype=np.float32)
+                ),
+                val_margin=(
+                    None if val_margin is None else np.asarray(val_margin, dtype=np.float32)
+                ),
             )
             if cache is not None:
                 cache[cox_key] = (
@@ -942,15 +1270,35 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
                     val_days,
                     val_out,
                 )
-        params = {
-            "objective": "survival:cox",
-            "eval_metric": "cox-nloglik",
+
+        train_max_day = int(np.max(days))
+        train_order = (
+            None if train_max_day <= _COX_BUCKET_MAX_DAY else np.argsort(days, kind="mergesort")
+        )
+
+        def _cox_obj(
+            preds: NDArray[Any], _dmat: Any
+        ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+            g, h = _cox_breslow_grad_hess(
+                np.asarray(preds, dtype=np.float64).ravel(),
+                days,
+                outcome,
+                max_day=train_max_day,
+                sorted_order=train_order,
+            )
+            return g.astype(np.float32), h.astype(np.float32)
+
+        params: dict[str, Any] = {
+            "disable_default_eval_metric": 1,
+            "base_score": 0.0,
+            "max_delta_step": 1.0,
             "tree_method": "hist",
             "device": resolved_device,
             "max_bin": max_bin,
             "max_depth": int(spec.max_depth),
             "eta": float(spec.learning_rate),
             "min_child_weight": float(spec.min_child_weight),
+            "reg_lambda": float(spec.reg_lambda),
             "subsample": float(spec.subsample),
             "colsample_bytree": float(spec.colsample_bytree),
             "colsample_bynode": float(spec.colsample_bynode),
@@ -961,30 +1309,108 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         num_rounds = int(spec.n_trees)
         best_rounds: int | None = None
         if dval is not None and val is not None and bool(np.any(val.outcome)):
+            v_days = np.asarray(val.days_at_risk, dtype=np.int64)
+            v_out = np.asarray(val.outcome, dtype=np.bool_)
+            v_max_day = int(np.max(v_days))
+            v_order = (
+                None if v_max_day <= _COX_BUCKET_MAX_DAY else np.argsort(v_days, kind="mergesort")
+            )
+
+            def _cox_eval(preds: NDArray[Any], _dmat: Any) -> tuple[str, float]:
+                return (
+                    "cox-breslow",
+                    _cox_breslow_nll(
+                        np.asarray(preds, dtype=np.float64).ravel(),
+                        v_days,
+                        v_out,
+                        max_day=v_max_day,
+                        sorted_order=v_order,
+                    ),
+                )
+
+            evals_result: dict[str, dict[str, list[float]]] = {}
             booster = xgb.train(
                 params,
                 dtrain,
                 num_boost_round=num_rounds,
+                obj=_cox_obj,
+                custom_metric=_cox_eval,
                 evals=[(dval, "val")],
+                evals_result=evals_result,
                 early_stopping_rounds=int(spec.early_stopping_rounds),
                 verbose_eval=False,
             )
             best_rounds = max(1, int(booster.best_iteration) + 1)
+            if allow_zero_trees and val_margin is not None:
+                zero_nll = _cox_breslow_nll(
+                    np.asarray(val_margin, dtype=np.float64),
+                    v_days,
+                    v_out,
+                    max_day=v_max_day,
+                    sorted_order=v_order,
+                )
+                val_nlls = evals_result.get("val", {}).get("cox-breslow", [])
+                best_nll = (
+                    float(val_nlls[best_rounds - 1])
+                    if best_rounds - 1 < len(val_nlls)
+                    else float("inf")
+                )
+                if zero_nll <= best_nll:
+                    base_eta = (
+                        np.zeros(days.size, dtype=np.float64)
+                        if train_margin is None
+                        else np.asarray(train_margin, dtype=np.float64)
+                    )
+                    _, baseline = _fit_cox_val_calibration(
+                        days,
+                        outcome,
+                        base_eta,
+                        v_days,
+                        v_out,
+                        np.asarray(val_margin, dtype=np.float64),
+                        max_day=max_day,
+                    )
+                    return SurvivalXGBoostFitted(
+                        None,
+                        method="cox",
+                        covariate_ids=covariate_ids,
+                        n_trees=0,
+                        max_day=max_day,
+                        baseline=baseline,
+                        best_rounds=0,
+                    )
             booster = booster[:best_rounds]
             used_trees = best_rounds
         else:
-            booster = xgb.train(params, dtrain, num_boost_round=num_rounds, verbose_eval=False)
+            booster = xgb.train(
+                params, dtrain, num_boost_round=num_rounds, obj=_cox_obj, verbose_eval=False
+            )
             used_trees = num_rounds
         if resolved_device != "cpu":
             booster.set_param({"device": "cpu"})
         eta_train = _xgboost_predict_rows(
             booster, training.features, n_trees=used_trees, output_margin=True
         )
-        baseline = breslow(days, outcome, eta_train)
-        if max_day > baseline.last_day:
-            baseline = BaselineHazard(
-                np.append(baseline._days, max_day),
-                np.append(baseline._cumulative, baseline._cumulative[-1]),
+        if train_margin is not None:
+            eta_train = eta_train + np.asarray(train_margin, dtype=np.float64)
+        if val is not None and bool(np.any(val.outcome)):
+            eta_val = _xgboost_predict_rows(
+                booster, val.features, n_trees=used_trees, output_margin=True
+            )
+            if val_margin is not None:
+                eta_val = eta_val + np.asarray(val_margin, dtype=np.float64)
+            cox_slope, baseline = _fit_cox_val_calibration(
+                days,
+                outcome,
+                eta_train,
+                np.asarray(val.days_at_risk, dtype=np.int64),
+                np.asarray(val.outcome, dtype=np.bool_),
+                eta_val,
+                max_day=max_day,
+            )
+        else:
+            cox_slope, baseline = _fit_cox_val_calibration(
+                days, outcome, eta_train, None, None, None, max_day=max_day
             )
         return SurvivalXGBoostFitted(
             booster,
@@ -994,6 +1420,183 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
             max_day=max_day,
             baseline=baseline,
             best_rounds=best_rounds,
+            cox_slope=cox_slope if train_margin is None else 1.0,
+        )
+
+    if spec.method == "dct":
+        edges = _compute_cutpoints(days, outcome, spec.n_intervals, spec.binning, max_day=max_day)
+        k_bins = edges.size - 1
+        e_train, y_train = _build_interval_exposure_events(days, outcome, edges)
+        emp_rates = np.divide(
+            np.sum(y_train, axis=0),
+            np.maximum(np.sum(e_train, axis=0), 1.0),
+        )
+        beta0 = np.log((np.sum(y_train, axis=0) + 0.5) / (np.sum(e_train, axis=0) + 0.5))
+        if n_features == 0 or not bool(np.any(y_train > 0.5)):
+            return SurvivalXGBoostFitted(
+                None,
+                method="dct",
+                covariate_ids=covariate_ids,
+                n_trees=1,
+                max_day=max_day,
+                edges=edges,
+                best_rounds=1 if has_val else None,
+                constant_hazards=emp_rates,
+            )
+        xgb = _xgboost()
+        if spec.device == "cpu":
+            resolved_device = "cpu"
+        else:
+            max_row_nnz, n_cont_cols = _feature_ellpack_stats(training.features)
+            resolved_device = _resolve_xgb_device(
+                xgb,
+                spec.device,
+                n_rows=training.features.n_rows,
+                max_row_nnz=max_row_nnz,
+                n_cols=n_features,
+                n_cont_cols=n_cont_cols,
+                max_bin=max_bin,
+            )
+        nthread = _effective_xgb_threads(int(training.threads), n_features, device=resolved_device)
+        _warn_if_omp_throttled(nthread)
+        basis = _dct_basis_matrix(k_bins, int(spec.n_basis))
+        basis_sq = basis * basis
+        r_dim = int(basis.shape[1])
+
+        dct_key = (
+            "surv_xgb_dct",
+            id(training.features),
+            id(val_feats) if val_feats is not None else None,
+            nthread,
+            max_bin,
+            resolved_device,
+        )
+        dct_cached = None if cache is None else cache.get(dct_key)
+        if (
+            dct_cached is not None
+            and dct_cached[2] is training.features
+            and dct_cached[3] is val_feats
+            and dct_cached[4] is training.days_at_risk
+            and dct_cached[5] is training.outcome
+            and dct_cached[6] is val_days
+            and dct_cached[7] is val_out
+        ):
+            dtrain, dval = dct_cached[0], dct_cached[1]
+        else:
+            if cache is not None:
+                cache.pop(dct_key, None)
+                while len(cache) >= max_entries:
+                    cache.pop(next(iter(cache)))
+            dtrain, dval = _build_xgboost_matrices(
+                xgb,
+                training.features,
+                outcome.astype(np.float32),
+                val_feats,
+                val.outcome.astype(np.float32) if val is not None else None,
+                nthread=nthread,
+                max_bin=max_bin,
+            )
+            if cache is not None:
+                cache[dct_key] = (
+                    dtrain,
+                    dval,
+                    training.features,
+                    val_feats,
+                    training.days_at_risk,
+                    training.outcome,
+                    val_days,
+                    val_out,
+                )
+
+        def _dct_obj(
+            preds: NDArray[Any], _dmat: Any
+        ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+            z = np.asarray(preds, dtype=np.float64).reshape(-1, r_dim)
+            f_mat = np.clip(beta0[None, :] + z @ basis.T, -30.0, 20.0)
+            mu = e_train * np.exp(f_mat)
+            g_z = (mu - y_train) @ basis
+            h_z = np.maximum(mu @ basis_sq, 1e-12)
+            return g_z.astype(np.float32), h_z.astype(np.float32)
+
+        params = {
+            "tree_method": "hist",
+            "multi_strategy": "multi_output_tree",
+            "num_target": r_dim,
+            "disable_default_eval_metric": 1,
+            "base_score": [0.0] * r_dim,
+            "max_delta_step": 0.7,
+            "max_cached_hist_node": 64,
+            "device": resolved_device,
+            "max_bin": max_bin,
+            "max_depth": int(spec.max_depth),
+            "eta": float(spec.learning_rate),
+            "min_child_weight": float(spec.min_child_weight),
+            "reg_lambda": float(spec.reg_lambda),
+            "subsample": float(spec.subsample),
+            "colsample_bytree": float(spec.colsample_bytree),
+            "colsample_bynode": float(spec.colsample_bynode),
+            "seed": seed32,
+            "nthread": nthread,
+            "verbosity": 0,
+        }
+        num_rounds = int(spec.n_trees)
+        best_rounds = None
+        if dval is not None and val is not None and bool(np.any(val.outcome)):
+            e_val, y_val = _build_interval_exposure_events(
+                np.asarray(val.days_at_risk, dtype=np.int64),
+                np.asarray(val.outcome, dtype=np.bool_),
+                edges,
+            )
+
+            def _dct_eval(preds: NDArray[Any], _dmat: Any) -> tuple[str, float]:
+                z = np.asarray(preds, dtype=np.float64).reshape(-1, r_dim)
+                f_mat = np.clip(beta0[None, :] + z @ basis.T, -30.0, 20.0)
+                mu = e_val * np.exp(f_mat)
+                nll = float(np.mean(np.sum(mu - y_val * f_mat, axis=1)))
+                return "dct-nll", nll
+
+            booster = xgb.train(
+                params,
+                dtrain,
+                num_boost_round=num_rounds,
+                obj=_dct_obj,
+                custom_metric=_dct_eval,
+                evals=[(dval, "val")],
+                early_stopping_rounds=int(spec.early_stopping_rounds),
+                verbose_eval=False,
+            )
+            best_rounds = max(1, int(booster.best_iteration) + 1)
+            booster = booster[:best_rounds]
+            used_trees = best_rounds
+            if resolved_device != "cpu":
+                booster.set_param({"device": "cpu"})
+            # 1-parameter held-out validation baseline offset recalibration (0.1 ms).
+            z_val = _xgboost_predict_rows(
+                booster, val.features, n_trees=used_trees, output_margin=True
+            ).reshape(val.features.n_rows, r_dim)
+            f_val = np.clip(beta0[None, :] + z_val @ basis.T, -30.0, 20.0)
+            exp_val = float(np.sum(e_val * np.exp(f_val)))
+            obs_val = float(np.sum(y_val))
+            if math.isfinite(exp_val) and exp_val > 0.0:
+                delta_b0 = max(-2.0, min(2.0, math.log((obs_val + 0.5) / (exp_val + 0.5))))
+                beta0 = beta0 + delta_b0
+        else:
+            booster = xgb.train(
+                params, dtrain, num_boost_round=num_rounds, obj=_dct_obj, verbose_eval=False
+            )
+            used_trees = num_rounds
+            if resolved_device != "cpu":
+                booster.set_param({"device": "cpu"})
+        return SurvivalXGBoostFitted(
+            booster,
+            method="dct",
+            covariate_ids=covariate_ids,
+            n_trees=used_trees,
+            max_day=max_day,
+            edges=edges,
+            best_rounds=best_rounds,
+            dct_basis=basis,
+            base_log_hazards=beta0,
         )
 
     # Discrete-time SurvPE ("discrete") or Piecewise-Exponential Poisson ("poisson")
@@ -1129,6 +1732,7 @@ def fit_survival_xgboost(spec: SurvivalXGBoost, training: TrainingData) -> Survi
         "max_depth": int(spec.max_depth),
         "eta": float(spec.learning_rate),
         "min_child_weight": float(spec.min_child_weight),
+        "reg_lambda": float(spec.reg_lambda),
         "subsample": float(spec.subsample),
         "colsample_bytree": float(spec.colsample_bytree),
         "colsample_bynode": float(spec.colsample_bynode),
@@ -1208,11 +1812,11 @@ def _load_survival_header(
     check_format(header, kind=kind, version=version, path=source, field="format")
     n_features = header.get("n_features")
     n_trees = header.get("n_trees")
-    if not is_int(n_features) or int(n_features) < 0 or not is_int(n_trees) or int(n_trees) < 1:
+    if not is_int(n_features) or int(n_features) < 0 or not is_int(n_trees) or int(n_trees) < 0:
         raise DataError(
             message(
                 "The saved survival boosting header has invalid counts.",
-                "n_features must be >= 0 and n_trees must be >= 1.",
+                "n_features must be >= 0 and n_trees must be >= 0.",
                 "Load an unmodified model directory written by Model.save.",
                 {"n_features": n_features, "n_trees": n_trees},
             )
@@ -1336,18 +1940,74 @@ def load_survival_xgboost(directory: str | os.PathLike[str]) -> SurvivalXGBoostF
         directory, kind="survival_xgboost", version=_XGB_FORMAT_VERSION
     )
     method_str, max_day, base_offset, edges, constant_hazards, has_booster = (
-        _validate_survival_header_fields(header, allowed_methods=("discrete", "poisson", "cox"))
+        _validate_survival_header_fields(
+            header, allowed_methods=("discrete", "poisson", "cox", "dct")
+        )
     )
-    method = cast("Literal['discrete', 'poisson', 'cox']", method_str)
+    method = cast("Literal['discrete', 'poisson', 'cox', 'dct']", method_str)
     if method != "cox" and edges is None:
         raise DataError(
             message(
                 "The saved SurvivalXGBoost header is missing interval edges.",
-                "Discrete and Poisson survival boosting require interval cutpoints.",
+                "Discrete, Poisson, and DCT survival boosting require interval cutpoints.",
                 "Load an unmodified model directory written by Model.save.",
                 str(source),
             )
         )
+    raw_slope = header.get("cox_slope", 1.0)
+    if (
+        not isinstance(raw_slope, (int, float))
+        or isinstance(raw_slope, bool)
+        or not math.isfinite(float(raw_slope))
+        or float(raw_slope) <= 0.0
+    ):
+        raise DataError(
+            message(
+                "The saved SurvivalXGBoost header has an invalid cox_slope.",
+                "cox_slope must be a positive finite number.",
+                "Load an unmodified model directory written by Model.save.",
+                raw_slope,
+            )
+        )
+    cox_slope = float(raw_slope)
+    dct_basis: NDArray[np.float64] | None = None
+    base_log_hazards: NDArray[np.float64] | None = None
+    if method == "dct" and has_booster:
+        assert edges is not None
+        k_bins = edges.size - 1
+        raw_u = header.get("dct_basis")
+        raw_b0 = header.get("base_log_hazards")
+        if (
+            not isinstance(raw_u, list)
+            or len(raw_u) != k_bins
+            or not all(isinstance(row, list) and len(row) >= 1 for row in raw_u)
+            or not isinstance(raw_b0, list)
+            or len(raw_b0) != k_bins
+        ):
+            raise DataError(
+                message(
+                    "The saved DCT SurvivalXGBoost header has invalid basis metadata.",
+                    "dct_basis and base_log_hazards must match the number of intervals.",
+                    "Load an unmodified model directory written by Model.save.",
+                    str(source),
+                )
+            )
+        dct_basis = np.asarray(raw_u, dtype=np.float64)
+        base_log_hazards = np.asarray(raw_b0, dtype=np.float64)
+        if (
+            dct_basis.ndim != 2
+            or dct_basis.shape[0] != k_bins
+            or not bool(np.all(np.isfinite(dct_basis)))
+            or not bool(np.all(np.isfinite(base_log_hazards)))
+        ):
+            raise DataError(
+                message(
+                    "The saved DCT SurvivalXGBoost basis contains non-finite values.",
+                    "dct_basis and base_log_hazards must be finite.",
+                    "Load an unmodified model directory written by Model.save.",
+                    str(source),
+                )
+            )
     baseline = _load_baseline_hazard(source) if method == "cox" else None
     if not has_booster:
         if method != "cox" and (
@@ -1371,6 +2031,7 @@ def load_survival_xgboost(directory: str | os.PathLike[str]) -> SurvivalXGBoostF
             base_offset=base_offset,
             baseline=baseline,
             constant_hazards=constant_hazards,
+            cox_slope=cox_slope,
         )
     model_file = source / "model.json"
     if not model_file.is_file():
@@ -1396,7 +2057,7 @@ def load_survival_xgboost(directory: str | os.PathLike[str]) -> SurvivalXGBoostF
                 str(model_file),
             )
         ) from error
-    expected_cols = n_feat if method == "cox" else n_feat + 2
+    expected_cols = n_feat if method in ("cox", "dct") else n_feat + 2
     if int(booster.num_features()) != expected_cols:
         raise DataError(
             message(
@@ -1425,6 +2086,9 @@ def load_survival_xgboost(directory: str | os.PathLike[str]) -> SurvivalXGBoostF
         edges=edges,
         base_offset=base_offset,
         baseline=baseline,
+        cox_slope=cox_slope,
+        dct_basis=dct_basis,
+        base_log_hazards=base_log_hazards,
     )
 
 
@@ -1438,58 +2102,120 @@ def _build_pp_lightgbm_dataset_pair(
     *,
     dataset_params: Mapping[str, Any],
 ) -> tuple[Any, Any | None, NDArray[np.int64] | None]:
-    """Build LightGBM person-period train/val datasets, streaming CSR chunks when wide/large."""
+    """Build O(nnz) LightGBM person-period train/val datasets with zero NaN materialization.
+
+    Splits ``missing_means_zero=True`` (+ 2 time columns) and ``missing_means_zero=False``
+    (labs with ``zero_as_missing=True`` and near-zero shift ``1e-30``), merges via
+    ``LGBM_DatasetAddFeaturesFrom``, and builds ``dval`` in a single call referencing the
+    merged training dataset. Automatically streams rows when expanded rows exceed
+    ``_PP_STREAM_ROWS`` while still materializing zero ``NaN`` cells.
+    """
+    from scipy.sparse import hstack
+
     unknown = _absence_is_unknown(train_features)
+    cnt_cols = np.flatnonzero(~unknown)
     lab_cols = np.flatnonzero(unknown)
-    if lab_cols.size > _MAX_DENSE_ZERO_COLUMNS:
-        raise DataError(
-            message(
-                f"Too many missing_means_zero=False covariate columns ({lab_cols.size}).",
-                f"LightGBM numeric missingness binning is capped at "
-                f"{_MAX_DENSE_ZERO_COLUMNS} columns.",
-                "Reduce the number of measurement summary covariates or filter rare covariates.",
-                {"columns": int(lab_cols.size)},
-            )
-        )
+    n_cnt = int(cnt_cols.size)
+    n_lab = int(lab_cols.size)
     mids, log_ws = _interval_time_features(edges)
-    n_cols = train_features.shape[1]
     n_pp_train = train_plan.patient_idx.size
     n_pp_val = val_plan.patient_idx.size if val_plan is not None else 0
     max_pp = max(n_pp_train, n_pp_val)
-    max_lab_cells = max_pp * int(lab_cols.size)
-    drop_zero = ~unknown
+    train_raw = train_features.to_csr()
+    val_raw = val_features.to_csr() if val_features is not None else None
+    out_dtype: Literal["float32", "float64"] = (
+        "float32" if train_raw.data.dtype == np.float32 else "float64"
+    )
+    cnt_params = {**dataset_params, "zero_as_missing": False}
+    lab_params = {**dataset_params, "zero_as_missing": True}
 
-    def _expand_slice(
-        raw_mat: csr_array,
+    # Pre-split the base N-row patient matrix ONCE in O(nnz) instead of per expanded row.
+    train_cnt_base, train_lab_base = _split_csr_cnt_lab(train_raw, unknown, dtype=out_dtype)
+    val_cnt_base, val_lab_base = (
+        _split_csr_cnt_lab(val_raw, unknown, dtype=out_dtype)
+        if val_raw is not None
+        else (None, None)
+    )
+
+    def _cnt_time_slice(
+        cnt_base: csr_array | None,
         p_idx: NDArray[np.int64],
         b_idx: NDArray[np.int32],
     ) -> csr_array:
-        gathered = raw_mat[p_idx]
-        prepared = _prepare_csr_slice(
-            gathered,
-            fill_mask=unknown,
-            drop_zero=drop_zero,
-            fill_value=math.nan,
-            estimator_label="SurvivalLightGBM",
-            dtype="float64",
-        )
-        return _append_two_time_cols(prepared, mids[b_idx], log_ws[b_idx], dtype="float64")
+        n_sub = int(p_idx.size)
+        if cnt_base is None:
+            empty = canonical_csr(
+                np.zeros(n_sub + 1, dtype=np.int64),
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.float32 if out_dtype == "float32" else np.float64),
+                (n_sub, 0),
+            )
+            return _append_two_time_cols(empty, mids[b_idx], log_ws[b_idx], dtype=out_dtype)
+        return _append_two_time_cols(cnt_base[p_idx], mids[b_idx], log_ws[b_idx], dtype=out_dtype)
 
-    if max_lab_cells <= _MAX_DENSE_ZERO_ELEMENTS and max_pp <= _PP_STREAM_ROWS:
-        train_mat = _expand_slice(
-            train_features.to_csr(), train_plan.patient_idx, train_plan.bin_idx
-        )
-        dtrain = _lgb_dataset_from_csr(
-            lgb,
-            train_mat,
-            label=train_plan.label,
-            weight=train_plan.weight,
-            init_score=train_plan.offset,
-            dataset_params=dataset_params,
-        )
+    def _combined_slice(
+        cnt_base: csr_array | None,
+        lab_base: csr_array | None,
+        p_idx: NDArray[np.int64],
+        b_idx: NDArray[np.int32],
+    ) -> csr_array:
+        ct = _cnt_time_slice(cnt_base, p_idx, b_idx)
+        if lab_base is None:
+            return ct
+        merged: csr_array = hstack([ct, lab_base[p_idx]], format="csr")
+        return merged
+
+    feature_perm = (
+        np.concatenate([cnt_cols, lab_cols]).astype(np.int64, copy=False) if n_lab > 0 else None
+    )
+    lib = lgb.basic._LIB
+    lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
+
+    if max_pp <= _PP_STREAM_ROWS:
+        if n_lab == 0:
+            dtrain = _lgb_dataset_from_csr(
+                lgb,
+                _cnt_time_slice(train_cnt_base, train_plan.patient_idx, train_plan.bin_idx),
+                label=train_plan.label,
+                weight=train_plan.weight,
+                init_score=train_plan.offset,
+                dataset_params=cnt_params,
+            )
+        else:
+            assert train_lab_base is not None
+            dtrain = _lgb_dataset_from_csr(
+                lgb,
+                _cnt_time_slice(train_cnt_base, train_plan.patient_idx, train_plan.bin_idx),
+                label=None,
+                weight=None,
+                init_score=None,
+                dataset_params=cnt_params,
+            )
+            lab_handle = _lgb_create_handle_from_csr(
+                lib,
+                lgb_error,
+                train_lab_base[train_plan.patient_idx],
+                dataset_params=lab_params,
+            )
+            try:
+                _lgb_check_call(
+                    lib,
+                    lgb_error,
+                    int(lib.LGBM_DatasetAddFeaturesFrom(dtrain._handle, lab_handle)),
+                )
+            finally:
+                lib.LGBM_DatasetFree(lab_handle)
+            dtrain.set_label(train_plan.label)
+            if train_plan.weight is not None:
+                dtrain.set_weight(train_plan.weight)
+            dtrain.set_init_score(train_plan.offset)
+            dtrain.set_feature_name("auto")
+
         dval = None
         if val_features is not None and val_plan is not None and val_plan.patient_idx.size > 0:
-            val_mat = _expand_slice(val_features.to_csr(), val_plan.patient_idx, val_plan.bin_idx)
+            val_mat = _combined_slice(
+                val_cnt_base, val_lab_base, val_plan.patient_idx, val_plan.bin_idx
+            )
             dval = _lgb_dataset_from_csr(
                 lgb,
                 val_mat,
@@ -1497,58 +2223,72 @@ def _build_pp_lightgbm_dataset_pair(
                 weight=val_plan.weight,
                 init_score=val_plan.offset,
                 reference=dtrain,
-                dataset_params=dataset_params,
+                dataset_params=cnt_params,
             )
-        return dtrain, dval, None
+        return dtrain, dval, feature_perm
 
-    # Streamed CSR construction: builds one unified train Dataset and derives dval via
-    # LGBM_DatasetCreateByReference so bin mappers and feature groups always align 100%,
-    # while never materializing the full expanded person-period or dense lab matrix.
-    chunk_rows = (
-        max(1, min(32_768, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
-        if lab_cols.size > 0
-        else 32_768
-    )
-    train_raw = train_features.to_csr()
+    # Streamed O(nnz) construction for > _PP_STREAM_ROWS expanded rows (zero NaNs).
+    chunk_rows = 32_768
     dtrain = _build_streamed_lgb_dataset(
         lgb,
         n_rows=n_pp_train,
-        n_cols=n_cols + 2,
-        chunk_fn=lambda a, b: _expand_slice(
-            train_raw, train_plan.patient_idx[a:b], train_plan.bin_idx[a:b]
+        n_cols=n_cnt + 2,
+        chunk_fn=lambda a, b: _cnt_time_slice(
+            train_cnt_base, train_plan.patient_idx[a:b], train_plan.bin_idx[a:b]
         ),
-        sample_fn=lambda idx: _expand_slice(
-            train_raw, train_plan.patient_idx[idx], train_plan.bin_idx[idx]
+        sample_fn=lambda idx: _cnt_time_slice(
+            train_cnt_base, train_plan.patient_idx[idx], train_plan.bin_idx[idx]
         ),
         label=train_plan.label,
         weight=train_plan.weight,
         init_score=train_plan.offset,
-        dataset_params=dataset_params,
+        dataset_params=cnt_params,
         chunk_rows=chunk_rows,
-        n_dense_sample_cols=int(lab_cols.size) + 2,
+        n_dense_sample_cols=2,
     )
+    if n_lab > 0:
+        assert train_lab_base is not None
+        dtrain_lab = _build_streamed_lgb_dataset(
+            lgb,
+            n_rows=n_pp_train,
+            n_cols=n_lab,
+            chunk_fn=lambda a, b: train_lab_base[train_plan.patient_idx[a:b]],
+            sample_fn=lambda idx: train_lab_base[train_plan.patient_idx[idx]],
+            label=train_plan.label,
+            weight=None,
+            init_score=None,
+            dataset_params=lab_params,
+            chunk_rows=chunk_rows,
+            n_dense_sample_cols=0,
+        )
+        _lgb_check_call(
+            lib,
+            lgb_error,
+            int(lib.LGBM_DatasetAddFeaturesFrom(dtrain._handle, dtrain_lab._handle)),
+        )
+        del dtrain_lab
+        dtrain.set_feature_name("auto")
     dval = None
     if val_features is not None and val_plan is not None and val_plan.patient_idx.size > 0:
-        val_raw = val_features.to_csr()
         dval = _build_streamed_lgb_dataset(
             lgb,
             n_rows=val_plan.patient_idx.size,
-            n_cols=n_cols + 2,
-            chunk_fn=lambda a, b: _expand_slice(
-                val_raw, val_plan.patient_idx[a:b], val_plan.bin_idx[a:b]
+            n_cols=n_cnt + 2 + n_lab,
+            chunk_fn=lambda a, b: _combined_slice(
+                val_cnt_base, val_lab_base, val_plan.patient_idx[a:b], val_plan.bin_idx[a:b]
             ),
-            sample_fn=lambda idx: _expand_slice(
-                val_raw, val_plan.patient_idx[idx], val_plan.bin_idx[idx]
+            sample_fn=lambda idx: _combined_slice(
+                val_cnt_base, val_lab_base, val_plan.patient_idx[idx], val_plan.bin_idx[idx]
             ),
             label=val_plan.label,
             weight=val_plan.weight,
             init_score=val_plan.offset,
-            dataset_params=dataset_params,
+            dataset_params=cnt_params,
             reference=dtrain,
             chunk_rows=chunk_rows,
-            n_dense_sample_cols=int(lab_cols.size) + 2,
+            n_dense_sample_cols=2,
         )
-    return dtrain, dval, None
+    return dtrain, dval, feature_perm
 
 
 class SurvivalLightGBMFitted(FittedEstimator):
@@ -1556,45 +2296,57 @@ class SurvivalLightGBMFitted(FittedEstimator):
 
     __slots__ = (
         "_base_offset",
+        "_baseline",
         "_best_rounds",
         "_booster",
         "_constant_hazards",
         "_covariate_ids",
+        "_cox_slope",
         "_edges",
         "_feature_perm",
         "_max_day",
         "_method",
         "_n_sparse_cols",
         "_n_trees",
+        "_zero_as_missing_labs",
     )
 
     def __init__(
         self,
         booster: Any | None,
         *,
-        method: Literal["discrete", "poisson"],
+        method: Literal["discrete", "poisson", "cox"],
         covariate_ids: Sequence[int] | NDArray[np.int64],
         n_trees: int,
         max_day: int,
-        edges: NDArray[np.int64],
+        edges: NDArray[np.int64] | None = None,
         base_offset: float = 0.0,
+        baseline: BaselineHazard | None = None,
         best_rounds: int | None = None,
         constant_hazards: NDArray[np.float64] | None = None,
         feature_perm: NDArray[np.int64] | None = None,
         n_sparse_cols: int | None = None,
+        cox_slope: float = 1.0,
+        zero_as_missing_labs: bool = False,
     ) -> None:
         self._booster = booster
-        self._method: Literal["discrete", "poisson"] = method
+        self._method: Literal["discrete", "poisson", "cox"] = method
         ids = np.asarray(covariate_ids, dtype=np.int64).copy()
         ids.flags.writeable = False
         self._covariate_ids = ids
         self._n_trees = int(n_trees)
         self._max_day = int(max_day)
-        e = np.asarray(edges, dtype=np.int64).copy()
-        e.flags.writeable = False
-        self._edges = e
+        if edges is not None:
+            e = np.asarray(edges, dtype=np.int64).copy()
+            e.flags.writeable = False
+            self._edges: NDArray[np.int64] | None = e
+        else:
+            self._edges = None
         self._base_offset = float(base_offset)
+        self._baseline = baseline
         self._best_rounds = best_rounds
+        self._cox_slope = float(cox_slope)
+        self._zero_as_missing_labs = bool(zero_as_missing_labs)
         if constant_hazards is not None:
             ch = np.asarray(constant_hazards, dtype=np.float64).copy()
             ch.flags.writeable = False
@@ -1623,6 +2375,40 @@ class SurvivalLightGBMFitted(FittedEstimator):
         """Largest follow-up day supported by this fitted survival model."""
         return self._max_day
 
+    @property
+    def baseline(self) -> BaselineHazard | None:
+        return self._baseline
+
+    @property
+    def baseline_hazard(self) -> pa.Table | None:
+        return None if self._baseline is None else self._baseline.to_arrow()
+
+    def predict_margin(self, features: Features) -> NDArray[np.float64]:
+        """Return raw linear predictor margin for Cox survival models."""
+        if self._method != "cox":
+            raise DataError(
+                message(
+                    f"predict_margin is only supported for method='cox', not {self._method!r}.",
+                    "Discrete and Poisson survival models output per-interval hazards.",
+                    "Use predict_risk(..., horizons=...) instead.",
+                    self._method,
+                )
+            )
+        _validate_tree_predict(features, self._covariate_ids, estimator_name="SurvivalLightGBM")
+        if features.n_rows == 0:
+            return np.empty(0, dtype=np.float64)
+        if self._booster is None or self._n_trees == 0:
+            return np.zeros(features.n_rows, dtype=np.float64)
+        eta = _lightgbm_predict_rows(
+            self._booster,
+            features,
+            n_trees=self._n_trees,
+            feature_perm=self._feature_perm,
+            raw_score=True,
+            zero_as_missing_labs=self._zero_as_missing_labs,
+        )
+        return np.asarray(eta, dtype=np.float64) * self._cox_slope
+
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
     ) -> NDArray[np.float64]:
@@ -1632,6 +2418,31 @@ class SurvivalLightGBMFitted(FittedEstimator):
         n_rows = features.n_rows
         if n_rows == 0:
             return np.empty((0, len(hs)), dtype=np.float64)
+
+        if self._method == "cox":
+            assert self._baseline is not None
+            base_at = self._baseline.at(hs)
+            if self._booster is None or self._n_trees == 0:
+                risk = 1.0 - np.exp(-base_at)
+                return np.broadcast_to(risk[None, :], (n_rows, len(hs))).copy()
+            eta = (
+                _lightgbm_predict_rows(
+                    self._booster,
+                    features,
+                    n_trees=self._n_trees,
+                    feature_perm=self._feature_perm,
+                    raw_score=True,
+                    zero_as_missing_labs=self._zero_as_missing_labs,
+                )
+                * self._cox_slope
+            )
+            rel = np.exp(np.clip(eta, -500.0, 500.0))
+            risks = -np.expm1(-rel[:, None] * base_at[None, :])
+            return _check_survival_risk_matrix(
+                risks, n_rows, len(hs), estimator_name="SurvivalLightGBM"
+            )
+
+        assert self._edges is not None
         if self._booster is None:
             assert self._constant_hazards is not None
             return _constant_risk_matrix(
@@ -1644,16 +2455,68 @@ class SurvivalLightGBMFitted(FittedEstimator):
         k_needed = max(1, min(int(np.searchsorted(edges, max(hs), side="left")), edges.size - 1))
 
         unknown = _absence_is_unknown(features)
+        mat = features.to_csr()
+        cum_neg_log_s = np.zeros((n_rows, len(hs)), dtype=np.float64)
+
+        if self._zero_as_missing_labs:
+            from scipy.sparse import hstack
+
+            chunk_dtype: Literal["float32", "float64"] = (
+                "float32" if mat.data.dtype == np.float32 else "float64"
+            )
+            for start in range(0, n_rows, _PP_CHUNK_ROWS):
+                end = min(start + _PP_CHUNK_ROWS, n_rows)
+                n_sub = end - start
+                sub_cnt, sub_lab = _split_csr_cnt_lab(mat[start:end], unknown, dtype=chunk_dtype)
+                if sub_cnt is None:
+                    sub_cnt = canonical_csr(
+                        np.zeros(n_sub + 1, dtype=np.int64),
+                        np.empty(0, dtype=np.int32),
+                        np.empty(0, dtype=np.float32 if chunk_dtype == "float32" else np.float64),
+                        (n_sub, 0),
+                    )
+                sub_cum = np.zeros((n_sub, len(hs)), dtype=np.float64)
+                for k in range(k_needed):
+                    ct = _append_two_time_cols(
+                        sub_cnt,
+                        np.full(n_sub, mids[k], dtype=np.float64),
+                        np.full(n_sub, log_ws[k], dtype=np.float64),
+                        dtype=chunk_dtype,
+                    )
+                    aug: csr_array = ct if sub_lab is None else hstack([ct, sub_lab], format="csr")
+                    raw_margin = _lgb_predict_csr(
+                        self._booster,
+                        aug,
+                        num_iteration=self._n_trees,
+                        raw_score=True,
+                    )
+                    shifted = raw_margin + self._base_offset
+                    if self._method == "discrete":
+                        pred_k = 1.0 / (1.0 + np.exp(-np.clip(shifted, -500.0, 500.0)))
+                    else:
+                        pred_k = np.exp(np.clip(shifted, -500.0, 50.0))
+                    _accumulate_bin_risk(
+                        sub_cum,
+                        pred_k,
+                        method=self._method,
+                        left=int(edges[k]),
+                        right=int(edges[k + 1]),
+                        hs_arr=hs_arr,
+                    )
+                cum_neg_log_s[start:end] = sub_cum
+            risks = -np.expm1(-cum_neg_log_s)
+            return _check_survival_risk_matrix(
+                risks, n_rows, len(hs), estimator_name="SurvivalLightGBM"
+            )
+
         lab_cols = np.flatnonzero(unknown)
         chunk_rows = (
             max(1, min(_PP_CHUNK_ROWS, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(lab_cols.size))))
             if lab_cols.size > 0
             else _PP_CHUNK_ROWS
         )
-        mat = features.to_csr()
-        cum_neg_log_s = np.zeros((n_rows, len(hs)), dtype=np.float64)
 
-        # Build column reorder index for hybrid layout: [sparse..., time0, time1, labs...]
+        # Build column reorder index for legacy hybrid layout: [sparse..., time0, time1, labs...]
         hybrid_reorder: NDArray[np.int64] | None = None
         if self._feature_perm is not None:
             assert self._n_sparse_cols is not None
@@ -1712,11 +2575,22 @@ class SurvivalLightGBMFitted(FittedEstimator):
         )
 
     def importance(self) -> Mapping[int, float]:
-        if self._booster is None:
+        if self._booster is None or self._n_trees == 0:
             return {}
         gains = self._booster.feature_importance(importance_type="gain", iteration=self._n_trees)
         n_feat = self._covariate_ids.size
         out: dict[int, float] = {}
+        if self._method == "cox":
+            ordered_ids = (
+                self._covariate_ids[self._feature_perm]
+                if self._feature_perm is not None
+                else self._covariate_ids
+            )
+            for cid, raw in zip(ordered_ids.tolist(), gains.tolist(), strict=True):
+                value = float(raw)
+                if value != 0.0 and math.isfinite(value):
+                    out[int(cid)] = value
+            return out
         if self._feature_perm is None:
             for idx in range(n_feat):
                 value = float(gains[idx])
@@ -1739,10 +2613,12 @@ class SurvivalLightGBMFitted(FittedEstimator):
         target = Path(directory)
         _save_tree_covariates(target, self._covariate_ids)
         version: str | None = None
-        if self._booster is not None:
+        if self._booster is not None and self._n_trees > 0:
             lgb = _lightgbm()
             version = str(lgb.__version__)
             self._booster.save_model(str(target / "model.txt"), num_iteration=self._n_trees)
+        if self._baseline is not None:
+            _save_baseline_hazard(target, self._baseline)
         payload: dict[str, Any] = {
             "format": _LGB_FORMAT,
             "method": self._method,
@@ -1750,26 +2626,38 @@ class SurvivalLightGBMFitted(FittedEstimator):
             "n_trees": self._n_trees,
             "max_day": self._max_day,
             "base_offset": self._base_offset,
-            "edges": [int(e) for e in self._edges.tolist()],
+            "edges": None if self._edges is None else [int(e) for e in self._edges.tolist()],
             "constant_hazards": (
                 None
                 if self._constant_hazards is None
                 else [float(h) for h in self._constant_hazards.tolist()]
             ),
-            "has_booster": self._booster is not None,
+            "has_booster": self._booster is not None and self._n_trees > 0,
             "lightgbm_version": version,
         }
         if self._feature_perm is not None:
             payload["feature_permutation"] = [int(i) for i in self._feature_perm.tolist()]
-            payload["n_sparse_cols"] = self._n_sparse_cols
+            if self._n_sparse_cols is not None:
+                payload["n_sparse_cols"] = self._n_sparse_cols
+        if self._method == "cox" and self._cox_slope != 1.0:
+            payload["cox_slope"] = float(self._cox_slope)
+        if self._zero_as_missing_labs:
+            payload["zero_as_missing_labs"] = True
         (target / "estimator.json").write_text(
             json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
         )
 
 
-def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> SurvivalLightGBMFitted:
-    """Fit a survival LightGBM model (``discrete`` or ``poisson``)."""
+def fit_survival_lightgbm(
+    spec: SurvivalLightGBM,
+    training: TrainingData,
+    *,
+    train_init_score: NDArray[np.float64] | None = None,
+    val_init_score: NDArray[np.float64] | None = None,
+    allow_zero_trees: bool = False,
+) -> SurvivalLightGBMFitted:
+    """Fit a survival LightGBM model (``discrete``, ``poisson``, or ``cox``)."""
     covariate_ids = _validate_tree_training(
         spec,
         training,
@@ -1832,13 +2720,269 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
     val_feats = val.features if val is not None else None
     val_days = val.days_at_risk if val is not None else None
     val_out = val.outcome if val is not None else None
-    lgb_cache: dict[Any, Any] | None = getattr(_LIGHTGBM_CACHE, "entries", None)
+    use_cache = train_init_score is None and val_init_score is None
+    lgb_cache: dict[Any, Any] | None = (
+        getattr(_LIGHTGBM_CACHE, "entries", None) if use_cache else None
+    )
     lgb_max_entries = int(getattr(_LIGHTGBM_CACHE, "max_entries", 8))
+
+    if spec.method == "cox":
+        if n_features == 0 or not bool(np.any(outcome)):
+            baseline = breslow(days, outcome, np.zeros(days.size, dtype=np.float64))
+            if max_day > baseline.last_day:
+                baseline = BaselineHazard(
+                    np.append(baseline._days, max_day),
+                    np.append(baseline._cumulative, baseline._cumulative[-1]),
+                )
+            return SurvivalLightGBMFitted(
+                None,
+                method="cox",
+                covariate_ids=covariate_ids,
+                n_trees=0 if allow_zero_trees else 1,
+                max_day=max_day,
+                baseline=baseline,
+                best_rounds=(0 if allow_zero_trees else 1) if has_val else None,
+            )
+        lgb = _lightgbm()
+        use_sparse = (training.features.n_rows * n_features) > _SPARSE_CELL_THRESHOLD
+        dataset_params: dict[str, Any] = {
+            "zero_as_missing": False,
+            "feature_pre_filter": pre_filter,
+            "max_bin": max_bin,
+            "is_enable_sparse": use_sparse,
+            "force_row_wise": True,
+            "deterministic": True,
+            "data_random_seed": seed32,
+            "num_threads": nthread,
+            "verbose": -1,
+        }
+        if pre_filter and pre_filter_mcs is not None:
+            dataset_params["min_data_in_leaf"] = pre_filter_mcs
+        cox_lgb_key = (
+            "surv_lgb_cox",
+            id(training.features),
+            id(val_feats) if val_feats is not None else None,
+            nthread,
+            seed32,
+            max_bin,
+            pre_filter,
+            pre_filter_mcs,
+        )
+        cox_cached = None if lgb_cache is None else lgb_cache.get(cox_lgb_key)
+        if (
+            cox_cached is not None
+            and cox_cached[3] is training.features
+            and cox_cached[4] is val_feats
+            and cox_cached[5] is training.days_at_risk
+            and cox_cached[6] is training.outcome
+            and cox_cached[7] is val_days
+            and cox_cached[8] is val_out
+        ):
+            dtrain, dval, feature_perm = cox_cached[0], cox_cached[1], cox_cached[2]
+        else:
+            if lgb_cache is not None:
+                lgb_cache.pop(cox_lgb_key, None)
+                while len(lgb_cache) >= lgb_max_entries:
+                    lgb_cache.pop(next(iter(lgb_cache)))
+            dtrain, dval, feature_perm = _build_lightgbm_datasets(
+                lgb,
+                training.features,
+                outcome.astype(np.float32),
+                val_feats,
+                val.outcome.astype(np.float32) if val is not None else None,
+                dataset_params=dataset_params,
+                train_init_score=train_init_score,
+                val_init_score=val_init_score,
+            )
+            if lgb_cache is not None:
+                lgb_cache[cox_lgb_key] = (
+                    dtrain,
+                    dval,
+                    feature_perm,
+                    training.features,
+                    val_feats,
+                    training.days_at_risk,
+                    training.outcome,
+                    val_days,
+                    val_out,
+                )
+
+        train_max_day = int(np.max(days))
+        train_order = (
+            None if train_max_day <= _COX_BUCKET_MAX_DAY else np.argsort(days, kind="mergesort")
+        )
+
+        def _lgb_cox_obj(
+            preds: NDArray[Any], _dataset: Any
+        ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+            return _cox_breslow_grad_hess(
+                np.asarray(preds, dtype=np.float64).ravel(),
+                days,
+                outcome,
+                max_day=train_max_day,
+                sorted_order=train_order,
+            )
+
+        zero_as_missing_labs = bool(np.any(_absence_is_unknown(training.features)))
+        train_zero_as_missing = bool(dtrain.params.get("zero_as_missing", False))
+        subsample = float(spec.subsample)
+        train_ds_params = {k: v for k, v in dataset_params.items() if k != "min_data_in_leaf"}
+        train_ds_params["zero_as_missing"] = train_zero_as_missing
+        params: dict[str, Any] = {
+            **train_ds_params,
+            "objective": _lgb_cox_obj,
+            "metric": "None",
+            "boosting_type": "gbdt",
+            "num_leaves": int(spec.num_leaves),
+            "max_depth": -1 if spec.max_depth is None else int(spec.max_depth),
+            "learning_rate": float(spec.learning_rate),
+            "min_child_samples": int(spec.min_child_samples),
+            "min_sum_hessian_in_leaf": float(spec.min_child_weight),
+            "lambda_l2": float(spec.reg_lambda),
+            "bagging_fraction": subsample,
+            "bagging_freq": 1 if subsample < 1.0 else 0,
+            "feature_fraction": float(spec.colsample_bytree),
+            "seed": seed32,
+            "feature_fraction_seed": seed32,
+            "bagging_seed": seed32,
+        }
+        num_rounds = int(spec.n_trees)
+        best_rounds: int | None = None
+        if dval is not None and val is not None and bool(np.any(val.outcome)):
+            v_days = np.asarray(val.days_at_risk, dtype=np.int64)
+            v_out = np.asarray(val.outcome, dtype=np.bool_)
+            v_max_day = int(np.max(v_days))
+            v_order = (
+                None if v_max_day <= _COX_BUCKET_MAX_DAY else np.argsort(v_days, kind="mergesort")
+            )
+
+            def _lgb_cox_eval(preds: NDArray[Any], _dataset: Any) -> tuple[str, float, bool]:
+                return (
+                    "cox-breslow",
+                    _cox_breslow_nll(
+                        np.asarray(preds, dtype=np.float64).ravel(),
+                        v_days,
+                        v_out,
+                        max_day=v_max_day,
+                        sorted_order=v_order,
+                    ),
+                    False,
+                )
+
+            evals_result: dict[str, dict[str, list[float]]] = {}
+            booster = lgb.train(
+                params,
+                dtrain,
+                num_boost_round=num_rounds,
+                valid_sets=[dval],
+                valid_names=["val"],
+                feval=_lgb_cox_eval,
+                callbacks=[
+                    lgb.early_stopping(int(spec.early_stopping_rounds), verbose=False),
+                    lgb.record_evaluation(evals_result),
+                ],
+            )
+            best_rounds = int(booster.best_iteration)
+            if best_rounds <= 0:
+                best_rounds = num_rounds
+            best_rounds = max(1, best_rounds)
+            if allow_zero_trees and val_init_score is not None:
+                zero_nll = _cox_breslow_nll(
+                    np.asarray(val_init_score, dtype=np.float64),
+                    v_days,
+                    v_out,
+                    max_day=v_max_day,
+                    sorted_order=v_order,
+                )
+                val_nlls = evals_result.get("val", {}).get("cox-breslow", [])
+                best_nll = (
+                    float(val_nlls[best_rounds - 1])
+                    if best_rounds - 1 < len(val_nlls)
+                    else float("inf")
+                )
+                if zero_nll <= best_nll:
+                    base_eta = (
+                        np.zeros(days.size, dtype=np.float64)
+                        if train_init_score is None
+                        else np.asarray(train_init_score, dtype=np.float64)
+                    )
+                    _, baseline = _fit_cox_val_calibration(
+                        days,
+                        outcome,
+                        base_eta,
+                        v_days,
+                        v_out,
+                        np.asarray(val_init_score, dtype=np.float64),
+                        max_day=max_day,
+                    )
+                    return SurvivalLightGBMFitted(
+                        None,
+                        method="cox",
+                        covariate_ids=covariate_ids,
+                        n_trees=0,
+                        max_day=max_day,
+                        baseline=baseline,
+                        best_rounds=0,
+                        feature_perm=feature_perm,
+                        zero_as_missing_labs=zero_as_missing_labs,
+                    )
+            used_trees = best_rounds
+        else:
+            booster = lgb.train(params, dtrain, num_boost_round=num_rounds)
+            used_trees = num_rounds
+        eta_train = _lightgbm_predict_rows(
+            booster,
+            training.features,
+            n_trees=used_trees,
+            feature_perm=feature_perm,
+            raw_score=True,
+            zero_as_missing_labs=zero_as_missing_labs,
+        )
+        if train_init_score is not None:
+            eta_train = eta_train + np.asarray(train_init_score, dtype=np.float64)
+        if val is not None and bool(np.any(val.outcome)):
+            eta_val = _lightgbm_predict_rows(
+                booster,
+                val.features,
+                n_trees=used_trees,
+                feature_perm=feature_perm,
+                raw_score=True,
+                zero_as_missing_labs=zero_as_missing_labs,
+            )
+            if val_init_score is not None:
+                eta_val = eta_val + np.asarray(val_init_score, dtype=np.float64)
+            cox_slope, baseline = _fit_cox_val_calibration(
+                days,
+                outcome,
+                eta_train,
+                np.asarray(val.days_at_risk, dtype=np.int64),
+                np.asarray(val.outcome, dtype=np.bool_),
+                eta_val,
+                max_day=max_day,
+            )
+        else:
+            cox_slope, baseline = _fit_cox_val_calibration(
+                days, outcome, eta_train, None, None, None, max_day=max_day
+            )
+        return SurvivalLightGBMFitted(
+            booster,
+            method="cox",
+            covariate_ids=covariate_ids,
+            n_trees=used_trees,
+            max_day=max_day,
+            baseline=baseline,
+            best_rounds=best_rounds,
+            feature_perm=feature_perm,
+            cox_slope=cox_slope if train_init_score is None else 1.0,
+            zero_as_missing_labs=zero_as_missing_labs,
+        )
+
+    pp_method: Literal["discrete", "poisson"] = spec.method
     lgb_key = (
         "surv_lgb_pp",
         id(training.features),
         id(val_feats) if val_feats is not None else None,
-        spec.method,
+        pp_method,
         int(spec.n_intervals),
         spec.binning,
         spec.max_person_periods,
@@ -1875,7 +3019,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             days,
             outcome,
             edges,
-            method=spec.method,
+            method=pp_method,
             max_person_periods=spec.max_person_periods,
             seed=seed32,
         )
@@ -1887,7 +3031,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
         ):
             return SurvivalLightGBMFitted(
                 None,
-                method=spec.method,
+                method=pp_method,
                 covariate_ids=covariate_ids,
                 n_trees=1,
                 max_day=max_day,
@@ -1903,7 +3047,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
                 np.asarray(val.days_at_risk, dtype=np.int64),
                 np.asarray(val.outcome, dtype=np.bool_),
                 edges,
-                method=spec.method,
+                method=pp_method,
                 max_person_periods=spec.max_person_periods,
                 seed=(seed32 ^ 0x5A5A5A5A) & 0x7FFFFFFF,
                 base_offset_override=base_offset,
@@ -1912,7 +3056,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             else None
         )
         use_sparse = (train_plan.patient_idx.size * (n_features + 2)) > _SPARSE_CELL_THRESHOLD
-        dataset_params: dict[str, Any] = {
+        dataset_params = {
             "zero_as_missing": False,
             "feature_pre_filter": pre_filter,
             "max_bin": max_bin,
@@ -1960,8 +3104,9 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
                 val_days,
                 val_out,
             )
+    zero_as_missing_labs = bool(np.any(_absence_is_unknown(training.features)))
     subsample = float(spec.subsample)
-    if spec.method == "discrete":
+    if pp_method == "discrete":
         obj, metric = "binary", "binary_logloss"
     else:
         obj, metric = "poisson", "poisson"
@@ -2000,7 +3145,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
         best_rounds = max(1, best_rounds)
         return SurvivalLightGBMFitted(
             booster,
-            method=spec.method,
+            method=pp_method,
             covariate_ids=covariate_ids,
             n_trees=best_rounds,
             max_day=max_day,
@@ -2009,12 +3154,13 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
             best_rounds=best_rounds,
             feature_perm=feature_perm,
             n_sparse_cols=n_sparse_cols,
+            zero_as_missing_labs=zero_as_missing_labs,
         )
 
     booster = lgb.train(params, dtrain, num_boost_round=num_rounds)
     return SurvivalLightGBMFitted(
         booster,
-        method=spec.method,
+        method=pp_method,
         covariate_ids=covariate_ids,
         n_trees=num_rounds,
         max_day=max_day,
@@ -2023,6 +3169,7 @@ def fit_survival_lightgbm(spec: SurvivalLightGBM, training: TrainingData) -> Sur
         best_rounds=None,
         feature_perm=feature_perm,
         n_sparse_cols=n_sparse_cols,
+        zero_as_missing_labs=zero_as_missing_labs,
     )
 
 
@@ -2032,9 +3179,10 @@ def load_survival_lightgbm(directory: str | os.PathLike[str]) -> SurvivalLightGB
         directory, kind="survival_lightgbm", version=_LGB_FORMAT_VERSION
     )
     method_str, max_day, base_offset, edges, constant_hazards, has_booster = (
-        _validate_survival_header_fields(header, allowed_methods=("discrete", "poisson"))
+        _validate_survival_header_fields(header, allowed_methods=("discrete", "poisson", "cox"))
     )
-    if edges is None:
+    method = cast("Literal['discrete', 'poisson', 'cox']", method_str)
+    if method != "cox" and edges is None:
         raise DataError(
             message(
                 "The saved SurvivalLightGBM header is missing interval edges.",
@@ -2043,7 +3191,24 @@ def load_survival_lightgbm(directory: str | os.PathLike[str]) -> SurvivalLightGB
                 str(source),
             )
         )
-    method = cast("Literal['discrete', 'poisson']", method_str)
+    raw_slope = header.get("cox_slope", 1.0)
+    if (
+        not isinstance(raw_slope, (int, float))
+        or isinstance(raw_slope, bool)
+        or not math.isfinite(float(raw_slope))
+        or float(raw_slope) <= 0.0
+    ):
+        raise DataError(
+            message(
+                "The saved SurvivalLightGBM header has an invalid cox_slope.",
+                "cox_slope must be a positive finite number.",
+                "Load an unmodified model directory written by Model.save.",
+                raw_slope,
+            )
+        )
+    cox_slope = float(raw_slope)
+    zero_as_missing_labs = bool(header.get("zero_as_missing_labs", False))
+    baseline = _load_baseline_hazard(source) if method == "cox" else None
     raw_perm = header.get("feature_permutation")
     feature_perm: NDArray[np.int64] | None = None
     n_sparse_cols: int | None = None
@@ -2063,19 +3228,26 @@ def load_survival_lightgbm(directory: str | os.PathLike[str]) -> SurvivalLightGB
                 )
             )
         feature_perm = np.asarray([int(v) for v in raw_perm], dtype=np.int64)
-        raw_sp = header.get("n_sparse_cols")
-        if not is_int(raw_sp) or not isinstance(raw_sp, int) or not (0 <= int(raw_sp) <= n_feat):
-            raise DataError(
-                message(
-                    "The saved SurvivalLightGBM n_sparse_cols is invalid.",
-                    f"n_sparse_cols must be an integer between 0 and {n_feat}.",
-                    "Load an unmodified model directory written by Model.save.",
-                    raw_sp,
+        if method != "cox":
+            raw_sp = header.get("n_sparse_cols")
+            if (
+                not is_int(raw_sp)
+                or not isinstance(raw_sp, int)
+                or not (0 <= int(raw_sp) <= n_feat)
+            ):
+                raise DataError(
+                    message(
+                        "The saved SurvivalLightGBM n_sparse_cols is invalid.",
+                        f"n_sparse_cols must be an integer between 0 and {n_feat}.",
+                        "Load an unmodified model directory written by Model.save.",
+                        raw_sp,
+                    )
                 )
-            )
-        n_sparse_cols = int(raw_sp)
+            n_sparse_cols = int(raw_sp)
     if not has_booster:
-        if constant_hazards is None or constant_hazards.size != edges.size - 1:
+        if method != "cox" and (
+            edges is None or constant_hazards is None or constant_hazards.size != edges.size - 1
+        ):
             raise DataError(
                 message(
                     "The saved constant SurvivalLightGBM header is missing valid constant_hazards.",
@@ -2092,9 +3264,12 @@ def load_survival_lightgbm(directory: str | os.PathLike[str]) -> SurvivalLightGB
             max_day=max_day,
             edges=edges,
             base_offset=base_offset,
+            baseline=baseline,
             constant_hazards=constant_hazards,
             feature_perm=feature_perm,
             n_sparse_cols=n_sparse_cols,
+            cox_slope=cox_slope,
+            zero_as_missing_labs=zero_as_missing_labs,
         )
     model_file = source / "model.txt"
     if not model_file.is_file():
@@ -2119,7 +3294,7 @@ def load_survival_lightgbm(directory: str | os.PathLike[str]) -> SurvivalLightGB
                 str(model_file),
             )
         ) from error
-    expected_cols = n_feat + 2
+    expected_cols = n_feat if method == "cox" else n_feat + 2
     if int(booster.num_feature()) != expected_cols:
         raise DataError(
             message(
@@ -2147,6 +3322,9 @@ def load_survival_lightgbm(directory: str | os.PathLike[str]) -> SurvivalLightGB
         max_day=max_day,
         edges=edges,
         base_offset=base_offset,
+        baseline=baseline,
         feature_perm=feature_perm,
         n_sparse_cols=n_sparse_cols,
+        cox_slope=cox_slope,
+        zero_as_missing_labs=zero_as_missing_labs,
     )

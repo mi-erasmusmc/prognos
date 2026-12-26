@@ -189,7 +189,9 @@ def test_survival_boosting_specs_and_codec() -> None:
     with pytest.raises(SpecError):
         pg.SurvivalXGBoost(method="invalid")  # type: ignore[arg-type]
     with pytest.raises(SpecError):
-        pg.SurvivalLightGBM(method="cox")  # type: ignore[arg-type]
+        pg.SurvivalLightGBM(method="invalid")  # type: ignore[arg-type]
+    with pytest.raises(SpecError):
+        pg.SurvivalXGBoost(n_basis=0)
     with pytest.raises(SpecError):
         pg.SurvivalXGBoost(n_intervals=0)
     with pytest.raises(SpecError):
@@ -980,3 +982,186 @@ def test_survival_boosting_tier1_options_round_trip(tmp_path: Path) -> None:
                 arr1 = np.asarray(p1.to_arrow().column(f"risk_{h}").to_numpy(), dtype=np.float64)
                 arr2 = np.asarray(p2.to_arrow().column(f"risk_{h}").to_numpy(), dtype=np.float64)
                 assert np.allclose(arr1, arr2, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.boosting
+@pytest.mark.lightgbm
+def test_survival_boosting_tier2_dct_exact_cox_tie_invariance_and_lgb_cox(tmp_path: Path) -> None:
+    """Verify DCT vector-leaf survival, exact Breslow tie math, and LightGBM Cox round-trip."""
+    import warnings
+
+    from prognos._backends.survival_boosting import (
+        _cox_breslow_grad_hess,
+        _cox_breslow_nll,
+        fit_survival_lightgbm,
+        fit_survival_xgboost,
+    )
+
+    # 1. Exact Breslow math: sum(g)==0, tie permutation invariance, FD, bucket vs sorted parity
+    rng = np.random.default_rng(77)
+    n_cox = 200
+    days_tied = rng.integers(1, 25, size=n_cox, dtype=np.int64)
+    ev_tied = rng.random(n_cox) < 0.35
+    eta = rng.normal(0.0, 0.8, size=n_cox)
+    g1, h1 = _cox_breslow_grad_hess(eta, days_tied, ev_tied, max_day=int(days_tied.max()))
+    assert abs(float(np.sum(g1))) < 1e-12
+
+    perm = rng.permutation(n_cox)
+    g_perm, h_perm = _cox_breslow_grad_hess(
+        eta[perm], days_tied[perm], ev_tied[perm], max_day=int(days_tied.max())
+    )
+    assert np.allclose(g1[perm], g_perm, rtol=1e-12, atol=1e-12)
+    assert np.allclose(h1[perm], h_perm, rtol=1e-12, atol=1e-12)
+
+    # Bucketed vs sorted-fallback exact equivalence
+    days_huge = days_tied + 200_000
+    g_sort, h_sort = _cox_breslow_grad_hess(eta, days_huge, ev_tied, max_day=int(days_huge.max()))
+    assert np.allclose(g1, g_sort, rtol=1e-12, atol=1e-12)
+    assert np.allclose(h1, h_sort, rtol=1e-12, atol=1e-12)
+    nll_b = _cox_breslow_nll(eta, days_tied, ev_tied, max_day=int(days_tied.max()))
+    nll_s = _cox_breslow_nll(eta, days_huge, ev_tied, max_day=int(days_huge.max()))
+    assert abs(nll_b - nll_s) < 1e-12
+
+    # Central finite-difference check of gradient (from NLL) & exact diagonal Hessian (from g)
+    n_ev = float(np.count_nonzero(ev_tied))
+    eps_g = 1e-6
+    for idx in (0, 17, 63, 149):
+        e_p = eta.copy()
+        e_m = eta.copy()
+        e_p[idx] += eps_g
+        e_m[idx] -= eps_g
+        nll_p = _cox_breslow_nll(e_p, days_tied, ev_tied, max_day=int(days_tied.max())) * n_ev
+        nll_m = _cox_breslow_nll(e_m, days_tied, ev_tied, max_day=int(days_tied.max())) * n_ev
+        fd_g = (nll_p - nll_m) / (2.0 * eps_g)
+        assert abs(fd_g - g1[idx]) < 1e-7
+
+        g_p, _ = _cox_breslow_grad_hess(e_p, days_tied, ev_tied, max_day=int(days_tied.max()))
+        g_m, _ = _cox_breslow_grad_hess(e_m, days_tied, ev_tied, max_day=int(days_tied.max()))
+        fd_h = (g_p[idx] - g_m[idx]) / (2.0 * eps_g)
+        assert abs(fd_h - h1[idx]) < 1e-8
+
+    # 2. End-to-end SurvivalXGBoost(method="dct", n_basis=2/3), exact Cox XGB, and Cox LightGBM
+    pdata = _synthetic_survival_data(n=320, seed=55, max_follow_up=365, with_labs=True)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+    tier2_estimators: list[tuple[pg.extend.Estimator, str]] = [
+        (
+            pg.SurvivalXGBoost(
+                method="dct",
+                n_intervals=6,
+                n_basis=3,
+                n_trees=20,
+                max_depth=3,
+                learning_rate=0.1,
+                reg_lambda=5.0,
+                colsample_bynode=0.5,
+                max_bin=64,
+            ),
+            "xgb_dct_r3",
+        ),
+        (
+            pg.SurvivalXGBoost(
+                method="dct",
+                n_intervals=6,
+                n_basis=2,
+                n_trees=20,
+                max_depth=3,
+                learning_rate=0.1,
+                reg_lambda=5.0,
+                max_bin=64,
+            ),
+            "xgb_dct_r2",
+        ),
+        (
+            pg.SurvivalXGBoost(
+                method="cox",
+                n_trees=20,
+                max_depth=3,
+                learning_rate=0.1,
+                reg_lambda=5.0,
+                max_bin=64,
+            ),
+            "xgb_cox_exact",
+        ),
+        (
+            pg.SurvivalLightGBM(
+                method="cox",
+                n_trees=20,
+                num_leaves=15,
+                learning_rate=0.1,
+                min_child_samples=10,
+                reg_lambda=5.0,
+                max_bin=63,
+            ),
+            "lgb_cox_exact",
+        ),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for est, tag in tier2_estimators:
+            res = pg.develop(
+                SURV_PROBLEM, pdata, estimator=est, horizons=[90, 180, 365], split=sp, seed=9
+            )
+            save_dir = tmp_path / f"surv_t2_{tag}"
+            res.model.save(save_dir)
+            loaded = pg.Model.load(save_dir)
+            assert loaded.estimator == res.model.estimator
+            p1 = pg.predict(res.model, pdata, rows=res.partition.test, horizons=[90, 180, 365])
+            p2 = pg.predict(loaded, pdata, rows=res.partition.test, horizons=[90, 180, 365])
+            t1 = p1.to_arrow()
+            t2 = p2.to_arrow()
+            r90 = np.asarray(t1.column("risk_90").to_numpy(), dtype=np.float64)
+            r180 = np.asarray(t1.column("risk_180").to_numpy(), dtype=np.float64)
+            r365 = np.asarray(t1.column("risk_365").to_numpy(), dtype=np.float64)
+            # Monotonic survival risk across horizons & exact save/load parity
+            assert np.all(r90 <= r180 + 1e-12)
+            assert np.all(r180 <= r365 + 1e-12)
+            assert np.all((r90 >= 0.0) & (r365 <= 1.0))
+            for h in (90, 180, 365):
+                a1 = np.asarray(t1.column(f"risk_{h}").to_numpy(), dtype=np.float64)
+                a2 = np.asarray(t2.column(f"risk_{h}").to_numpy(), dtype=np.float64)
+                assert np.allclose(a1, a2, rtol=1e-12, atol=1e-12)
+            assert len(res.model.fitted_estimator.importance()) > 0
+            assert res.model.fitted_estimator.importance() == pytest.approx(
+                loaded.fitted_estimator.importance(), rel=1e-12
+            )
+
+    # 3. Cox residual offset + allow_zero_trees on both XGBoost and LightGBM
+    mat_all = pdata.covariate_data.to_csr()
+    ref_all = pdata.covariate_data.reference
+    rids_all = np.asarray(pdata.population.column("row_id").to_numpy(), dtype=np.int64)
+    out_all = np.asarray(pdata.population.column("outcome").to_numpy(), dtype=bool)
+    days_all = np.asarray(pdata.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+    td_va = TrainingData(
+        features=Features.from_csr(mat_all[240:], ref_all, row_ids=rids_all[240:]),
+        outcome=out_all[240:],
+        days_at_risk=days_all[240:],
+        validation=None,
+        seed=5,
+        threads=1,
+    )
+    td_tr = TrainingData(
+        features=Features.from_csr(mat_all[:240], ref_all, row_ids=rids_all[:240]),
+        outcome=out_all[:240],
+        days_at_risk=days_all[:240],
+        validation=td_va,
+        seed=5,
+        threads=1,
+    )
+    f_xgb_cox = fit_survival_xgboost(
+        pg.SurvivalXGBoost(method="cox", n_trees=10, max_depth=3, learning_rate=0.1),
+        td_tr,
+        train_margin=np.zeros(240, dtype=np.float64),
+        val_margin=np.zeros(80, dtype=np.float64),
+        allow_zero_trees=True,
+    )
+    f_lgb_cox = fit_survival_lightgbm(
+        pg.SurvivalLightGBM(
+            method="cox", n_trees=10, num_leaves=15, learning_rate=0.1, min_child_samples=10
+        ),
+        td_tr,
+        train_init_score=np.zeros(240, dtype=np.float64),
+        val_init_score=np.zeros(80, dtype=np.float64),
+        allow_zero_trees=True,
+    )
+    assert f_xgb_cox.predict_margin(td_va.features).shape == (80,)
+    assert f_lgb_cox.predict_margin(td_va.features).shape == (80,)

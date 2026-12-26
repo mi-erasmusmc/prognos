@@ -414,6 +414,7 @@ class XGBoost(Estimator):
     max_depth: int | Search[int] = Choice((4, 6, 8))
     learning_rate: float | Search[float] = Choice((0.05, 0.1))
     min_child_weight: float | Search[float] = 1.0
+    reg_lambda: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
     colsample_bynode: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
@@ -430,6 +431,7 @@ class XGBoost(Estimator):
                 "max_depth": _COUNT,
                 "learning_rate": _SHARE,
                 "min_child_weight": _NON_NEGATIVE,
+                "reg_lambda": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
                 "colsample_bynode": _SHARE,
@@ -648,14 +650,16 @@ class SurvivalXGBoost(Estimator):
     parallel_folds: ClassVar[bool] = True
     validation_fraction: ClassVar[float] = 0.1
 
-    method: Literal["discrete", "poisson", "cox"] = "discrete"
+    method: Literal["discrete", "poisson", "cox", "dct"] = "discrete"
     n_intervals: int = 10
+    n_basis: int = field(default=3, metadata={"omit_if_default": True})
     binning: Literal["quantile", "uniform"] = "quantile"
     max_person_periods: int | None = 5_000_000
     n_trees: int | Search[int] = 300
     max_depth: int | Search[int] = Choice((4, 6, 8))
     learning_rate: float | Search[float] = Choice((0.05, 0.1))
     min_child_weight: float | Search[float] = 1.0
+    reg_lambda: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
     colsample_bynode: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
@@ -664,7 +668,9 @@ class SurvivalXGBoost(Estimator):
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
-        _check_choice("SurvivalXGBoost", "method", self.method, ("discrete", "poisson", "cox"))
+        _check_choice(
+            "SurvivalXGBoost", "method", self.method, ("discrete", "poisson", "cox", "dct")
+        )
         _check_choice("SurvivalXGBoost", "binning", self.binning, ("quantile", "uniform"))
         object.__setattr__(
             self,
@@ -676,10 +682,12 @@ class SurvivalXGBoost(Estimator):
             self,
             {
                 "n_intervals": _COUNT._replace(searchable=False),
+                "n_basis": _Rule(whole=True, low=1, high=10, searchable=False),
                 "n_trees": _COUNT,
                 "max_depth": _COUNT,
                 "learning_rate": _SHARE,
                 "min_child_weight": _NON_NEGATIVE,
+                "reg_lambda": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
                 "colsample_bynode": _SHARE,
@@ -751,7 +759,7 @@ class SurvivalLightGBM(Estimator):
     parallel_folds: ClassVar[bool] = False
     validation_fraction: ClassVar[float] = 0.1
 
-    method: Literal["discrete", "poisson"] = "discrete"
+    method: Literal["discrete", "poisson", "cox"] = "discrete"
     n_intervals: int = 10
     binning: Literal["quantile", "uniform"] = "quantile"
     max_person_periods: int | None = 5_000_000
@@ -768,7 +776,7 @@ class SurvivalLightGBM(Estimator):
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
-        _check_choice("SurvivalLightGBM", "method", self.method, ("discrete", "poisson"))
+        _check_choice("SurvivalLightGBM", "method", self.method, ("discrete", "poisson", "cox"))
         _check_choice("SurvivalLightGBM", "binning", self.binning, ("quantile", "uniform"))
         object.__setattr__(
             self,
