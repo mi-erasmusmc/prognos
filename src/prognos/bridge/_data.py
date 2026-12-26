@@ -730,6 +730,7 @@ def _translate_estimator(
             num_leaves=_lgb_int_hp(num_leaves, 31),
             max_depth=_lgb_depth_hp(max_depth),
             learning_rate=_lgb_float_hp(learn_rate, 0.1),
+            reg_lambda=1.0,
         )
         transferred.append(f"Mapped modelSettings ({model_name}) -> LightGBM")
         return est, False
@@ -755,6 +756,7 @@ def _translate_estimator(
             n_trees=_int_hp(ntrees, 300),
             max_depth=_int_hp(max_depth, 6),
             learning_rate=_float_hp(learn_rate, 0.1),
+            reg_lambda=1.0,
         )
         transferred.append(f"Mapped modelSettings ({model_name}) -> XGBoost")
         return est, False

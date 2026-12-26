@@ -1,9 +1,14 @@
-"""Survival gradient-boosted trees (SurvPE discrete-time, piecewise-exponential, and Cox PH).
+"""Survival gradient-boosted trees (exact Breslow Cox, DCT-VecLeaf, SurvPE, and Poisson).
 
-Implements `SurvivalXGBoost` (``method="discrete" | "poisson" | "cox"``) and
-`SurvivalLightGBM` (``method="discrete" | "poisson"``) on top of the existing sparse
-XGBoost and LightGBM infrastructure.
+Implements `SurvivalXGBoost` (``method="cox" | "dct" | "discrete" | "poisson"``) and
+`SurvivalLightGBM` (``method="cox" | "discrete" | "poisson"``) on top of the existing
+sparse XGBoost and LightGBM infrastructure.
 
+- ``"cox"`` (default on both): exact ``O(N + T_max)`` day-bucketed Breslow Cox partial
+  likelihood on ``N`` unexpanded patient rows, paired with held-out validation baseline
+  recalibration and ``prognos._backends.survival.breslow``.
+- ``"dct"`` (XGBoost NPH): unexpanded ``N``-row vector-leaf (``multi_output_tree``)
+  smooth DCT-II piecewise-exponential Poisson survival across ``K`` intervals.
 - ``"discrete"`` (SurvPE): partitions ``(0, T_max]`` into ``K`` intervals, expands
   person-period rows with interval midpoint and log-width features, and fits binary
   logistic loss for the discrete conditional hazard ``h_k(x)``. When total person-period
@@ -12,8 +17,6 @@ XGBoost and LightGBM infrastructure.
 - ``"poisson"`` (piecewise-exponential): uses the same ``K`` intervals with exact
   continuous-time exposure ``delta_{i,k}`` via offset ``log(delta_{i,k}) + base_offset``
   and Poisson loss (Horvitz-Thompson weight ``1/q`` when subsampled).
-- ``"cox"`` (XGBoost only): fits ``survival:cox`` with ``cox-nloglik`` on ``N`` unexpanded
-  rows and pairs the log-hazard ratios with ``prognos._backends.survival.breslow``.
 """
 
 from __future__ import annotations

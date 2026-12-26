@@ -292,17 +292,40 @@ def test_survival_boosting_all_methods_monotonic_discriminative_and_save_load(
     "estimator",
     [
         pg.SurvivalXGBoost(
-            method="discrete", n_intervals=4, n_trees=5, max_depth=2, learning_rate=0.1
+            method="discrete",
+            n_intervals=4,
+            n_trees=5,
+            max_depth=2,
+            learning_rate=0.1,
+            reg_lambda=1.0,
         ),
         pg.SurvivalXGBoost(
-            method="poisson", n_intervals=4, n_trees=5, max_depth=2, learning_rate=0.1
+            method="poisson",
+            n_intervals=4,
+            n_trees=5,
+            max_depth=2,
+            learning_rate=0.1,
+            reg_lambda=1.0,
         ),
-        pg.SurvivalXGBoost(method="cox", n_trees=5, max_depth=2, learning_rate=0.1),
+        pg.SurvivalXGBoost(method="cox", n_trees=5, max_depth=2, learning_rate=0.1, reg_lambda=1.0),
         pg.SurvivalLightGBM(
-            method="discrete", n_intervals=4, n_trees=5, num_leaves=7, learning_rate=0.1
+            method="discrete",
+            n_intervals=4,
+            n_trees=5,
+            num_leaves=7,
+            learning_rate=0.1,
+            reg_lambda=1.0,
         ),
         pg.SurvivalLightGBM(
-            method="poisson", n_intervals=4, n_trees=5, num_leaves=7, learning_rate=0.1
+            method="poisson",
+            n_intervals=4,
+            n_trees=5,
+            num_leaves=7,
+            learning_rate=0.1,
+            reg_lambda=1.0,
+        ),
+        pg.SurvivalLightGBM(
+            method="cox", n_trees=5, num_leaves=7, learning_rate=0.1, reg_lambda=1.0
         ),
     ],
 )
@@ -388,6 +411,7 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
             n_trees=15,
             max_depth=2,
             learning_rate=0.05,
+            reg_lambda=1.0,
         ),
         pg.SurvivalXGBoost(
             method="poisson",
@@ -396,6 +420,7 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
             n_trees=15,
             max_depth=2,
             learning_rate=0.05,
+            reg_lambda=1.0,
         ),
         pg.SurvivalLightGBM(
             method="discrete",
@@ -404,6 +429,7 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
             n_trees=15,
             num_leaves=4,
             learning_rate=0.05,
+            reg_lambda=1.0,
         ),
         pg.SurvivalLightGBM(
             method="poisson",
@@ -412,6 +438,7 @@ def test_exact_subsampling_calibration_parity_discrete_and_poisson() -> None:
             n_trees=15,
             num_leaves=4,
             learning_rate=0.05,
+            reg_lambda=1.0,
         ),
     ):
         fitted = est.fit(td)
@@ -536,6 +563,7 @@ def test_survival_lightgbm_streamed_validation_with_constant_and_empty_cols(
         n_trees=20,
         num_leaves=15,
         learning_rate=0.1,
+        reg_lambda=1.0,
         early_stopping_rounds=5,
     )
     # Monolithic baseline (with sparse=True enabled)
@@ -578,6 +606,7 @@ def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path)
             n_trees=20,
             max_depth=pg.Choice((2, 4)),
             learning_rate=0.1,
+            reg_lambda=1.0,
         ),
         tuning=pg.Tuning(metric="integrated_brier"),
         split=sp,
@@ -614,6 +643,7 @@ def test_survival_eunomia_recalibrate_integrated_brier_and_study(tmp_path: Path)
             n_trees=20,
             num_leaves=pg.Choice((7, 15)),
             learning_rate=0.1,
+            reg_lambda=1.0,
         )
         m_prep = pg.fit(
             slgb_search,
@@ -716,10 +746,15 @@ def test_survival_xgboost_fold_cache_reuses_matrices(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(sb_mod, "_build_pp_xgboost_matrix", _counting_pp)
     spec_a = pg.SurvivalXGBoost(
-        method="discrete", n_intervals=5, n_trees=8, max_depth=3, learning_rate=0.1
+        method="discrete", n_intervals=5, n_trees=8, max_depth=3, learning_rate=0.1, reg_lambda=1.0
     )
     spec_b = pg.SurvivalXGBoost(
-        method="discrete", n_intervals=5, n_trees=8, max_depth=5, learning_rate=0.05
+        method="discrete",
+        n_intervals=5,
+        n_trees=8,
+        max_depth=5,
+        learning_rate=0.05,
+        reg_lambda=1.0,
     )
     with boosting_fold_cache():
         fit_a = sb_mod.fit_survival_xgboost(spec_a, training)
@@ -743,8 +778,12 @@ def test_survival_xgboost_fold_cache_reuses_matrices(monkeypatch: pytest.MonkeyP
         return orig_cox(*args, **kwargs)
 
     monkeypatch.setattr(sb_mod, "_build_xgboost_matrices", _counting_cox)
-    cox_a = pg.SurvivalXGBoost(method="cox", n_trees=8, max_depth=3, learning_rate=0.1)
-    cox_b = pg.SurvivalXGBoost(method="cox", n_trees=8, max_depth=5, learning_rate=0.05)
+    cox_a = pg.SurvivalXGBoost(
+        method="cox", n_trees=8, max_depth=3, learning_rate=0.1, reg_lambda=1.0
+    )
+    cox_b = pg.SurvivalXGBoost(
+        method="cox", n_trees=8, max_depth=5, learning_rate=0.05, reg_lambda=1.0
+    )
     with boosting_fold_cache():
         sb_mod.fit_survival_xgboost(cox_a, training)
         fit_cox_b = sb_mod.fit_survival_xgboost(cox_b, training)
@@ -796,10 +835,20 @@ def test_survival_lightgbm_fold_cache_reuses_datasets(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(sb_mod, "_build_pp_lightgbm_dataset_pair", _counting_build)
     spec_a = pg.SurvivalLightGBM(
-        method="discrete", n_intervals=5, n_trees=8, num_leaves=15, learning_rate=0.1
+        method="discrete",
+        n_intervals=5,
+        n_trees=8,
+        num_leaves=15,
+        learning_rate=0.1,
+        reg_lambda=1.0,
     )
     spec_b = pg.SurvivalLightGBM(
-        method="discrete", n_intervals=5, n_trees=8, num_leaves=31, learning_rate=0.05
+        method="discrete",
+        n_intervals=5,
+        n_trees=8,
+        num_leaves=31,
+        learning_rate=0.05,
+        reg_lambda=1.0,
     )
     with lightgbm_fold_cache():
         sb_mod.fit_survival_lightgbm(spec_a, training)
@@ -877,11 +926,16 @@ def test_survival_boosting_cache_memory_val_days_and_omp_thread_limit(
     )
     with pytest.raises(DataError, match="days_at_risk"):
         sb_mod.fit_survival_xgboost(
-            pg.SurvivalXGBoost(method="cox", n_trees=5, max_depth=3, learning_rate=0.1), bad_td
+            pg.SurvivalXGBoost(
+                method="cox", n_trees=5, max_depth=3, learning_rate=0.1, reg_lambda=1.0
+            ),
+            bad_td,
         )
     with pytest.raises(DataError, match="days_at_risk"):
         sb_mod.fit_survival_lightgbm(
-            pg.SurvivalLightGBM(method="discrete", n_trees=5, num_leaves=15, learning_rate=0.1),
+            pg.SurvivalLightGBM(
+                method="discrete", n_trees=5, num_leaves=15, learning_rate=0.1, reg_lambda=1.0
+            ),
             bad_td,
         )
 
@@ -907,7 +961,12 @@ def test_survival_boosting_cache_memory_val_days_and_omp_thread_limit(
     with boosting_fold_cache(entries=entries, max_entries=2):
         sb_mod.fit_survival_xgboost(
             pg.SurvivalXGBoost(
-                method="discrete", n_intervals=4, n_trees=5, max_depth=3, learning_rate=0.1
+                method="discrete",
+                n_intervals=4,
+                n_trees=5,
+                max_depth=3,
+                learning_rate=0.1,
+                reg_lambda=1.0,
             ),
             good_td,
         )
@@ -1148,7 +1207,9 @@ def test_survival_boosting_tier2_dct_exact_cox_tie_invariance_and_lgb_cox(tmp_pa
         threads=1,
     )
     f_xgb_cox = fit_survival_xgboost(
-        pg.SurvivalXGBoost(method="cox", n_trees=10, max_depth=3, learning_rate=0.1),
+        pg.SurvivalXGBoost(
+            method="cox", n_trees=10, max_depth=3, learning_rate=0.1, reg_lambda=1.0
+        ),
         td_tr,
         train_margin=np.zeros(240, dtype=np.float64),
         val_margin=np.zeros(80, dtype=np.float64),
@@ -1156,7 +1217,12 @@ def test_survival_boosting_tier2_dct_exact_cox_tie_invariance_and_lgb_cox(tmp_pa
     )
     f_lgb_cox = fit_survival_lightgbm(
         pg.SurvivalLightGBM(
-            method="cox", n_trees=10, num_leaves=15, learning_rate=0.1, min_child_samples=10
+            method="cox",
+            n_trees=10,
+            num_leaves=15,
+            learning_rate=0.1,
+            min_child_samples=10,
+            reg_lambda=1.0,
         ),
         td_tr,
         train_init_score=np.zeros(240, dtype=np.float64),
@@ -1165,3 +1231,45 @@ def test_survival_boosting_tier2_dct_exact_cox_tie_invariance_and_lgb_cox(tmp_pa
     )
     assert f_xgb_cox.predict_margin(td_va.features).shape == (80,)
     assert f_lgb_cox.predict_margin(td_va.features).shape == (80,)
+
+
+@pytest.mark.boosting
+@pytest.mark.lightgbm
+def test_survival_boosting_default_method_is_cox_end_to_end(tmp_path: Path) -> None:
+    """Default SurvivalXGBoost() and SurvivalLightGBM() use exact Cox PH and round-trip cleanly."""
+    import warnings
+
+    pdata = _synthetic_survival_data(n=300, seed=17, max_follow_up=365, with_labs=True)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+
+    for est, expected_cands in (
+        (pg.SurvivalXGBoost(n_trees=20), 4),
+        (pg.SurvivalLightGBM(n_trees=20, min_child_samples=10), 6),
+    ):
+        assert est.method == "cox"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = pg.develop(
+                SURV_PROBLEM,
+                pdata,
+                estimator=est,
+                horizons=[180, 365],
+                split=sp,
+                seed=17,
+            )
+        assert res.model.tuning is not None
+        assert res.model.tuning.num_rows == expected_cands
+        c_idx = res.evaluation["test"].metric("c_index").value
+        assert c_idx is not None and c_idx > 0.65
+
+        save_dir = tmp_path / type(est).__name__
+        res.model.save(save_dir, min_cell_count=0)
+        loaded = pg.Model.load(save_dir)
+        p1 = pg.predict(res.model, pdata, rows=res.partition.test, horizons=[180, 365]).to_arrow()
+        p2 = pg.predict(loaded, pdata, rows=res.partition.test, horizons=[180, 365]).to_arrow()
+        for h in (180, 365):
+            np.testing.assert_allclose(
+                p1.column(f"risk_{h}").to_numpy(),
+                p2.column(f"risk_{h}").to_numpy(),
+                atol=1e-12,
+            )

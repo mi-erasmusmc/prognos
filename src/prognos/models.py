@@ -30,6 +30,7 @@ from prognos.preprocessing import (
     Normalize,
     PreprocessingStep,
     RemoveRareCovariates,
+    RemoveRedundantCovariates,
 )
 from prognos.preprocessing import linear as _linear_preprocessing
 
@@ -229,6 +230,32 @@ _NEURAL_PREPROCESSING: tuple[PreprocessingStep, ...] = (
     Impute(),
 )
 
+_TREE_PREPROCESSING: tuple[PreprocessingStep, ...] = (
+    RemoveRareCovariates(),
+    RemoveRedundantCovariates(one_hot=False, duplicates=True),
+)
+
+
+def _check_min_child_weight(owner: str, value: object) -> object:
+    if value == "auto":
+        return "auto"
+    return _check_hyperparameter(owner, "min_child_weight", value, _NON_NEGATIVE)
+
+
+def _check_binary_tree_calibration(owner: str, calibrate: object, bagging_folds: int) -> None:
+    _check_choice(owner, "calibrate", calibrate, ("platt", "none"))
+    if calibrate == "platt" and bagging_folds < 2:
+        raise SpecError(
+            message(
+                f"{owner} calibrate='platt' requires bagging_folds >= 2.",
+                "Out-of-fold Platt recalibration needs at least 2 internal bagging folds "
+                "to compute distribution-matched out-of-fold margins.",
+                "Set bagging_folds >= 2 (default 5) or pass calibrate='none' for a single "
+                "unbagged fit.",
+                {"calibrate": calibrate, "bagging_folds": bagging_folds},
+            )
+        )
+
 
 class SklearnLike(Protocol):
     """What `SklearnClassifier` needs from a classifier: the scikit-learn API."""
@@ -382,67 +409,88 @@ class CoxRegression(Estimator):
 class XGBoost(Estimator):
     """Gradient-boosted trees, fitted by XGBoost. Needs the ``prognos[xgboost]`` extra.
 
-    Default preprocessing: ``RemoveRareCovariates()``. Missing values are handled by the
-    trees themselves.
+    Default preprocessing: ``RemoveRareCovariates()``, followed by
+    ``RemoveRedundantCovariates(one_hot=False, duplicates=True)``. Missing values are
+    handled natively by the trees.
+
+    By default, the final model fits a 5-fold person-grouped bagged ensemble
+    (``bagging_folds=5``) with nested early stopping per fold and 2-parameter out-of-fold
+    Platt recalibration (``calibrate="platt"``), plus prevalence-scaled
+    ``min_child_weight="auto"`` (``max(1.0, min(25.0, 0.1 * n) * p * (1 - p))``). Pass
+    ``bagging_folds=1, calibrate="none"`` for a single uncalibrated booster refit.
 
     Args:
         n_trees: Upper limit on the number of trees; early stopping may use fewer.
         max_depth: Maximum depth of a tree.
         learning_rate: Shrinkage applied to each tree.
-        min_child_weight: Minimum total weight in a leaf.
+        min_child_weight: Minimum total Hessian weight in a leaf, or ``"auto"`` (default)
+            to scale with training outcome prevalence as
+            ``max(1.0, min(25.0, 0.1 * n) * p * (1 - p))``.
+        reg_lambda: L2 leaf weight regularisation.
         subsample: Share of rows used for each tree.
         colsample_bytree: Share of features considered for each tree.
-        colsample_bynode: Share of features considered at each split node. Lowering this
-            (e.g. ``0.2``) accelerates split evaluation on wide sparse OMOP matrices
-            while preserving tree-level feature interactions.
-        max_bin: Maximum histogram bins per continuous/count feature (default ``256``).
-            Binary indicator features always use 1 bin; lowering to ``64`` keeps wide
-            mixed-type histograms L2/L3-resident.
+        colsample_bynode: Share of features considered at each split node (default ``0.2``
+            to accelerate split evaluation on wide sparse OMOP matrices while preserving
+            tree-level feature interactions).
+        max_bin: Maximum histogram bins per continuous/count feature (default ``64`` so
+            wide mixed-type histograms remain cache-resident; binary indicators always use
+            1 bin).
         device: Training device: ``"cpu"`` (default), ``"auto"``, ``"cuda"``, or
             ``"cuda:<index>"``. GPU training automatically checks estimated ELLPACK VRAM
             before allocating and falls back to CPU if the matrix would exceed free VRAM.
         early_stopping_rounds: Stop when the validation score has not improved for this
-            many trees. During the search, 10% of the training rows are set aside, by
-            person, as validation rows. The final model is fitted on all training rows
-            with the median best number of trees found in the search.
+            many trees.
+        bagging_folds: Number of person-grouped stratified folds bagged into the final
+            ensemble (default ``5``). Set ``1`` (with ``calibrate="none"``) for a single
+            booster refit.
+        calibrate: Post-hoc risk calibration: ``"platt"`` (default, 2-parameter logistic
+            recalibration fitted on the bagged out-of-fold margins) or ``"none"``.
     """
 
     parallel_folds: ClassVar[bool] = True
     validation_fraction: ClassVar[float] = 0.1
 
     n_trees: int | Search[int] = 300
-    max_depth: int | Search[int] = Choice((4, 6, 8))
-    learning_rate: float | Search[float] = Choice((0.05, 0.1))
-    min_child_weight: float | Search[float] = 1.0
-    reg_lambda: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
+    max_depth: int | Search[int] = Choice((4, 6))
+    learning_rate: float | Search[float] = 0.05
+    min_child_weight: float | Search[float] | Literal["auto"] = "auto"
+    reg_lambda: float | Search[float] = Choice((1.0, 5.0, 20.0))
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
-    colsample_bynode: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
-    max_bin: int = field(default=256, metadata={"omit_if_default": True})
+    colsample_bynode: float | Search[float] = 0.2
+    max_bin: int = 64
     device: str = field(default="cpu", metadata={"omit_if_default": True})
     early_stopping_rounds: int = 25
+    bagging_folds: int = 5
+    calibrate: Literal["platt", "none"] = "platt"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device", _check_xgboost_device("XGBoost", self.device))
+        object.__setattr__(
+            self,
+            "min_child_weight",
+            _check_min_child_weight("XGBoost", self.min_child_weight),
+        )
         _check_rules(
             self,
             {
                 "n_trees": _COUNT,
                 "max_depth": _COUNT,
                 "learning_rate": _SHARE,
-                "min_child_weight": _NON_NEGATIVE,
                 "reg_lambda": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
                 "colsample_bynode": _SHARE,
                 "max_bin": _MAX_BIN,
                 "early_stopping_rounds": _COUNT._replace(searchable=False),
+                "bagging_folds": _COUNT._replace(searchable=False),
             },
         )
+        _check_binary_tree_calibration("XGBoost", self.calibrate, self.bagging_folds)
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``RemoveRareCovariates()``; the trees handle missing values."""
-        return (RemoveRareCovariates(),)
+        """Return rare-feature removal and exact-duplicate deduplication."""
+        return _TREE_PREPROCESSING
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit binary gradient-boosted trees with XGBoost; see `Estimator.fit`."""
@@ -457,7 +505,13 @@ class XGBoost(Estimator):
         return load_boosting(directory)
 
     def with_rounds(self, rounds: int) -> XGBoost:
-        """Return a copy capped at ``rounds`` trees for early-stopping refit."""
+        """Return a copy capped at ``rounds`` trees for unbagged early-stopping refit.
+
+        When ``bagging_folds >= 2``, each internal bag runs its own nested early stopping
+        up to ``n_trees``, so ``self`` is returned unchanged.
+        """
+        if self.bagging_folds >= 2:
+            return self
         bound = int(self.n_trees) if isinstance(self.n_trees, int) else rounds
         return _replace(self, n_trees=max(1, min(int(rounds), bound)))
 
@@ -505,10 +559,17 @@ def _check_lightgbm_max_depth(value: object, *, owner: str = "LightGBM") -> obje
 class LightGBM(Estimator):
     """Gradient-boosted decision trees, fitted by LightGBM. Needs ``prognos[lightgbm]``.
 
-    Default preprocessing: ``RemoveRareCovariates()``. Missing values on
-    ``missing_means_zero=False`` covariates are handed explicitly as ``NaN``; absent
-    entries on ``missing_means_zero=True`` covariates stay implicit ``0.0`` without
-    densifying non-binary count columns.
+    Default preprocessing: ``RemoveRareCovariates()``, followed by
+    ``RemoveRedundantCovariates(one_hot=False, duplicates=True)``. Count and binary
+    covariates keep implicit zeros (``zero_as_missing=False``) while measurement
+    covariates use zero-``NaN`` ``LGBM_DatasetAddFeaturesFrom`` with
+    ``zero_as_missing=True`` (shifting stored readings within ``1e-35`` to ``1e-30``).
+
+    By default, the final model fits a 5-fold person-grouped bagged ensemble
+    (``bagging_folds=5``) with nested early stopping per fold and 2-parameter out-of-fold
+    Platt recalibration (``calibrate="platt"``), plus prevalence-scaled
+    ``min_child_weight="auto"``. Pass ``bagging_folds=1, calibrate="none"`` for a single
+    uncalibrated booster refit.
 
     Args:
         n_trees: Upper limit on the number of trees; early stopping may use fewer.
@@ -517,15 +578,21 @@ class LightGBM(Estimator):
         learning_rate: Shrinkage applied to each tree.
         min_child_samples: Minimum number of rows in one leaf.
         min_child_weight: Minimum total Hessian weight in a leaf
-            (``min_sum_hessian_in_leaf``).
+            (``min_sum_hessian_in_leaf``), or ``"auto"`` (default) to scale with
+            training outcome prevalence as
+            ``max(1.0, min(25.0, 0.1 * n) * p * (1 - p))``.
         reg_lambda: L2 leaf weight regularization (``lambda_l2``).
         subsample: Share of rows bagged for each tree iteration.
         colsample_bytree: Share of features considered for each tree.
-        max_bin: Maximum histogram bins per continuous/count feature (default ``255``).
-            Lowering to ``63`` keeps wide mixed-type LightGBM sparse bin tables in
-            16-bit indices instead of 32-bit.
+        max_bin: Maximum histogram bins per continuous/count feature (default ``63`` so
+            wide mixed-type LightGBM sparse bin tables stay compact).
         early_stopping_rounds: Stop when the validation score has not improved for this
             many trees.
+        bagging_folds: Number of person-grouped stratified folds bagged into the final
+            ensemble (default ``5``). Set ``1`` (with ``calibrate="none"``) for a single
+            booster refit.
+        calibrate: Post-hoc risk calibration: ``"platt"`` (default, 2-parameter logistic
+            recalibration fitted on the bagged out-of-fold margins) or ``"none"``.
     """
 
     # LightGBM's C++ library / OpenMP pool is unsafe under concurrent in-process
@@ -534,19 +601,26 @@ class LightGBM(Estimator):
     validation_fraction: ClassVar[float] = 0.1
 
     n_trees: int | Search[int] = 300
-    num_leaves: int | Search[int] = Choice((15, 31, 63))
+    num_leaves: int | Search[int] = Choice((15, 31))
     max_depth: int | Search[int | None] | None = None
-    learning_rate: float | Search[float] = Choice((0.05, 0.1))
+    learning_rate: float | Search[float] = 0.05
     min_child_samples: int | Search[int] = 20
-    min_child_weight: float | Search[float] = 1.0
-    reg_lambda: float | Search[float] = 1.0
+    min_child_weight: float | Search[float] | Literal["auto"] = "auto"
+    reg_lambda: float | Search[float] = Choice((1.0, 5.0, 20.0))
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
-    max_bin: int = field(default=255, metadata={"omit_if_default": True})
+    max_bin: int = 63
     early_stopping_rounds: int = 25
+    bagging_folds: int = 5
+    calibrate: Literal["platt", "none"] = "platt"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "max_depth", _check_lightgbm_max_depth(self.max_depth))
+        object.__setattr__(
+            self,
+            "min_child_weight",
+            _check_min_child_weight("LightGBM", self.min_child_weight),
+        )
         _check_rules(
             self,
             {
@@ -554,18 +628,19 @@ class LightGBM(Estimator):
                 "num_leaves": _Rule(whole=True, low=2),
                 "learning_rate": _SHARE,
                 "min_child_samples": _COUNT,
-                "min_child_weight": _NON_NEGATIVE,
                 "reg_lambda": _NON_NEGATIVE,
                 "subsample": _SHARE,
                 "colsample_bytree": _SHARE,
                 "max_bin": _MAX_BIN,
                 "early_stopping_rounds": _COUNT._replace(searchable=False),
+                "bagging_folds": _COUNT._replace(searchable=False),
             },
         )
+        _check_binary_tree_calibration("LightGBM", self.calibrate, self.bagging_folds)
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``RemoveRareCovariates()``; the trees handle missing values."""
-        return (RemoveRareCovariates(),)
+        """Return rare-feature removal and exact-duplicate deduplication."""
+        return _TREE_PREPROCESSING
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit binary gradient-boosted trees with LightGBM; see `Estimator.fit`."""
@@ -580,7 +655,13 @@ class LightGBM(Estimator):
         return load_lightgbm(directory)
 
     def with_rounds(self, rounds: int) -> LightGBM:
-        """Return a copy capped at ``rounds`` trees for early-stopping refit."""
+        """Return a copy capped at ``rounds`` trees for unbagged early-stopping refit.
+
+        When ``bagging_folds >= 2``, each internal bag runs its own nested early stopping
+        up to ``n_trees``, so ``self`` is returned unchanged.
+        """
+        if self.bagging_folds >= 2:
+            return self
         bound = int(self.n_trees) if isinstance(self.n_trees, int) else rounds
         return _replace(self, n_trees=max(1, min(int(rounds), bound)))
 
@@ -607,18 +688,22 @@ class SurvivalXGBoost(Estimator):
 
     Models time-to-event outcomes and predicts cumulative risk at any horizon within the
     fitted follow-up window ``[1, max_day]``. Default preprocessing:
-    ``RemoveRareCovariates()``.
+    ``RemoveRareCovariates()``, followed by
+    ``RemoveRedundantCovariates(one_hot=False, duplicates=True)``.
 
-    Supports three survival formulations via ``method``:
+    Supports four survival formulations via ``method``:
 
-    - ``"discrete"`` (default, MEDS-Tab SurvPE): partitions ``(0, max_day]`` into
-      ``n_intervals`` intervals, appends interval midpoint and log-width features, and
-      fits binary logistic trees for the discrete conditional hazard ``h_k(x)``. Allows
-      non-proportional hazards and time-by-covariate interactions.
+    - ``"cox"`` (default): exact ``O(N + T_max)`` day-bucketed Breslow Cox partial
+      likelihood on unexpanded patient rows, paired with held-out validation baseline
+      recalibration and a Breslow baseline hazard.
+    - ``"dct"`` (non-proportional hazards): unexpanded ``N``-row vector-leaf
+      (``multi_output_tree``) smooth DCT-II piecewise-exponential Poisson survival across
+      ``n_intervals`` intervals with ``n_basis`` cosine basis functions.
+    - ``"discrete"`` (MEDS-Tab SurvPE): partitions ``(0, max_day]`` into ``n_intervals``
+      intervals, appends interval midpoint and log-width features, and fits binary
+      logistic trees for the discrete conditional hazard ``h_k(x)``.
     - ``"poisson"`` (piecewise-exponential): uses the same intervals with exact
       continuous-time exposure offset ``log(delta_{i,k})`` under Poisson loss.
-    - ``"cox"``: fits ``survival:cox`` with ``cox-nloglik`` on unexpanded patient rows
-      and pairs the log-hazard ratio with a Breslow baseline hazard.
 
     When total person-period rows exceed ``max_person_periods`` (for ``"discrete"`` and
     ``"poisson"``), 100% of event rows are retained and non-event rows are subsampled at
@@ -626,8 +711,12 @@ class SurvivalXGBoost(Estimator):
     Horvitz-Thompson Poisson weights).
 
     Args:
-        method: Survival objective: ``"discrete"`` (default), ``"poisson"``, or ``"cox"``.
-        n_intervals: Number of follow-up intervals for ``"discrete"`` and ``"poisson"``.
+        method: Survival objective: ``"cox"`` (default), ``"dct"``, ``"discrete"``, or
+            ``"poisson"``.
+        n_intervals: Number of follow-up intervals for ``"dct"``, ``"discrete"``, and
+            ``"poisson"``.
+        n_basis: Number of DCT-II cosine basis coefficients (``1..10``) for
+            ``method="dct"`` (default ``3``).
         binning: How interval boundaries are chosen: ``"quantile"`` (event-time quantiles,
             default) or ``"uniform"`` (equal-width day bins).
         max_person_periods: Maximum person-period rows before exact non-event subsampling,
@@ -636,10 +725,11 @@ class SurvivalXGBoost(Estimator):
         max_depth: Maximum depth of a tree.
         learning_rate: Shrinkage applied to each tree.
         min_child_weight: Minimum total weight in a leaf.
+        reg_lambda: L2 leaf weight regularisation.
         subsample: Share of rows used for each tree.
         colsample_bytree: Share of features considered for each tree.
-        colsample_bynode: Share of features considered at each split node.
-        max_bin: Maximum histogram bins per continuous/count feature (default ``256``).
+        colsample_bynode: Share of features considered at each split node (default ``0.2``).
+        max_bin: Maximum histogram bins per continuous/count feature (default ``64``).
         device: Training device: ``"cpu"`` (default), ``"auto"``, ``"cuda"``, or
             ``"cuda:<index>"`` (with upfront ELLPACK VRAM guard and CPU fallback).
         early_stopping_rounds: Stop when the validation score has not improved for this
@@ -650,20 +740,20 @@ class SurvivalXGBoost(Estimator):
     parallel_folds: ClassVar[bool] = True
     validation_fraction: ClassVar[float] = 0.1
 
-    method: Literal["discrete", "poisson", "cox", "dct"] = "discrete"
+    method: Literal["discrete", "poisson", "cox", "dct"] = "cox"
     n_intervals: int = 10
     n_basis: int = field(default=3, metadata={"omit_if_default": True})
     binning: Literal["quantile", "uniform"] = "quantile"
     max_person_periods: int | None = 5_000_000
     n_trees: int | Search[int] = 300
-    max_depth: int | Search[int] = Choice((4, 6, 8))
-    learning_rate: float | Search[float] = Choice((0.05, 0.1))
+    max_depth: int | Search[int] = Choice((4, 6))
+    learning_rate: float | Search[float] = 0.05
     min_child_weight: float | Search[float] = 1.0
-    reg_lambda: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
+    reg_lambda: float | Search[float] = Choice((1.0, 5.0))
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
-    colsample_bynode: float | Search[float] = field(default=1.0, metadata={"omit_if_default": True})
-    max_bin: int = field(default=256, metadata={"omit_if_default": True})
+    colsample_bynode: float | Search[float] = 0.2
+    max_bin: int = 64
     device: str = field(default="cpu", metadata={"omit_if_default": True})
     early_stopping_rounds: int = 25
 
@@ -697,8 +787,8 @@ class SurvivalXGBoost(Estimator):
         )
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``RemoveRareCovariates()``; the trees handle missing values."""
-        return (RemoveRareCovariates(),)
+        """Return rare-feature removal and exact-duplicate deduplication."""
+        return _TREE_PREPROCESSING
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit survival gradient-boosted trees with XGBoost; see `Estimator.fit`."""
@@ -724,16 +814,19 @@ class SurvivalLightGBM(Estimator):
 
     Models time-to-event outcomes and predicts cumulative risk at any horizon within the
     fitted follow-up window ``[1, max_day]``. Default preprocessing:
-    ``RemoveRareCovariates()``.
+    ``RemoveRareCovariates()``, followed by
+    ``RemoveRedundantCovariates(one_hot=False, duplicates=True)``.
 
-    Supports ``method="discrete"`` (default, MEDS-Tab SurvPE discrete-time conditional
-    hazard) and ``method="poisson"`` (piecewise-exponential hazard with exact
-    continuous-time exposure offset). Non-event person-period rows are subsampled with
-    exact likelihood correction when total expanded rows exceed ``max_person_periods``.
+    Supports ``method="cox"`` (default, exact ``O(N + T_max)`` day-bucketed Breslow Cox
+    partial likelihood on unexpanded patient rows), ``method="discrete"`` (MEDS-Tab
+    SurvPE discrete-time conditional hazard), and ``method="poisson"`` (piecewise-
+    exponential hazard with exact continuous-time exposure offset). Non-event
+    person-period rows are subsampled with exact likelihood correction when total
+    expanded rows exceed ``max_person_periods``.
 
     Args:
-        method: Survival objective: ``"discrete"`` (default) or ``"poisson"``.
-        n_intervals: Number of follow-up intervals.
+        method: Survival objective: ``"cox"`` (default), ``"discrete"``, or ``"poisson"``.
+        n_intervals: Number of follow-up intervals for ``"discrete"`` and ``"poisson"``.
         binning: How interval boundaries are chosen: ``"quantile"`` (event-time quantiles,
             default) or ``"uniform"`` (equal-width day bins).
         max_person_periods: Maximum person-period rows before exact non-event subsampling,
@@ -748,7 +841,7 @@ class SurvivalLightGBM(Estimator):
         reg_lambda: L2 leaf weight regularization (``lambda_l2``).
         subsample: Share of rows bagged for each tree iteration.
         colsample_bytree: Share of features considered for each tree.
-        max_bin: Maximum histogram bins per continuous/count feature (default ``255``).
+        max_bin: Maximum histogram bins per continuous/count feature (default ``63``).
         early_stopping_rounds: Stop when the validation score has not improved for this
             many trees.
     """
@@ -759,20 +852,20 @@ class SurvivalLightGBM(Estimator):
     parallel_folds: ClassVar[bool] = False
     validation_fraction: ClassVar[float] = 0.1
 
-    method: Literal["discrete", "poisson", "cox"] = "discrete"
+    method: Literal["discrete", "poisson", "cox"] = "cox"
     n_intervals: int = 10
     binning: Literal["quantile", "uniform"] = "quantile"
     max_person_periods: int | None = 5_000_000
     n_trees: int | Search[int] = 300
     num_leaves: int | Search[int] = Choice((15, 31, 63))
     max_depth: int | Search[int | None] | None = None
-    learning_rate: float | Search[float] = Choice((0.05, 0.1))
+    learning_rate: float | Search[float] = 0.05
     min_child_samples: int | Search[int] = 20
     min_child_weight: float | Search[float] = 1.0
-    reg_lambda: float | Search[float] = 1.0
+    reg_lambda: float | Search[float] = Choice((1.0, 5.0))
     subsample: float | Search[float] = 1.0
     colsample_bytree: float | Search[float] = 1.0
-    max_bin: int = field(default=255, metadata={"omit_if_default": True})
+    max_bin: int = 63
     early_stopping_rounds: int = 25
 
     def __post_init__(self) -> None:
@@ -806,8 +899,8 @@ class SurvivalLightGBM(Estimator):
         )
 
     def default_preprocessing(self) -> Sequence[PreprocessingStep]:
-        """Return ``RemoveRareCovariates()``; the trees handle missing values."""
-        return (RemoveRareCovariates(),)
+        """Return rare-feature removal and exact-duplicate deduplication."""
+        return _TREE_PREPROCESSING
 
     def fit(self, training: TrainingData) -> FittedEstimator:
         """Fit survival gradient-boosted trees with LightGBM; see `Estimator.fit`."""

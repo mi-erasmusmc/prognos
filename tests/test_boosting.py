@@ -203,6 +203,9 @@ def test_early_stopping_and_hyperparameter_search() -> None:
         n_trees=150,
         max_depth=pg.Choice([2, 4]),
         learning_rate=pg.Choice([0.1, 0.3]),
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
         early_stopping_rounds=5,
     )
     model = pg.fit(estimator, data, partition, seed=5)
@@ -299,8 +302,12 @@ def test_boosting_edge_cases_and_persistence(tmp_path: Path) -> None:
     assert np.allclose(p_orig, p_re)
     assert reloaded_empty.importance is not None and reloaded_empty.importance.num_rows == 0
 
-    # Normal fit persistence: JSON + Parquet only, exact risk parity, strict format checks.
-    model = pg.fit(pg.XGBoost(n_trees=20, max_depth=3), data, seed=3)
+    # Unbagged persistence: JSON + Parquet only, exact risk parity, strict format checks.
+    model = pg.fit(
+        pg.XGBoost(n_trees=20, max_depth=3, reg_lambda=1.0, bagging_folds=1, calibrate="none"),
+        data,
+        seed=3,
+    )
     model.save(tmp_path / "xgb_model", min_cell_count=0)
     est_dir = tmp_path / "xgb_model" / "estimator"
     files = {p.name for p in est_dir.iterdir()}
@@ -350,7 +357,14 @@ def test_boosting_edge_cases_and_persistence(tmp_path: Path) -> None:
     from prognos.extend import TrainingData
 
     with pytest.raises(DataError, match="both outcomes and non-outcomes"):
-        pg.XGBoost(n_trees=5, max_depth=3, learning_rate=0.1).fit(
+        pg.XGBoost(
+            n_trees=5,
+            max_depth=3,
+            learning_rate=0.1,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
+        ).fit(
             TrainingData(
                 features=single,
                 outcome=np.ones(n, dtype=bool),
@@ -398,7 +412,14 @@ def test_missing_xgboost_dependency_gives_install_command(
     monkeypatch.delitem(sys.modules, "xgboost", raising=False)
     monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(MissingDependencyError, match=r"prognos\[xgboost\]"):
-        pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1).fit(training)
+        pg.XGBoost(
+            n_trees=5,
+            max_depth=2,
+            learning_rate=0.1,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
+        ).fit(training)
     with pytest.raises(MissingDependencyError, match=r"prognos\[xgboost\]"):
         pg.XGBoost().load_fitted(model_dir / "estimator")
 
@@ -498,7 +519,14 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
         ref,
         row_ids=np.arange(n, dtype=np.int64),
     )
-    fitted = pg.XGBoost(n_trees=20, max_depth=2, learning_rate=0.2).fit(
+    fitted = pg.XGBoost(
+        n_trees=20,
+        max_depth=2,
+        learning_rate=0.2,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    ).fit(
         TrainingData(
             features=train_feat,
             outcome=y,
@@ -551,7 +579,13 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
         seed=0,
         threads=1,
     )
-    es_fitted = pg.XGBoost(n_trees=80, max_depth=2, learning_rate=0.3, early_stopping_rounds=2).fit(
+    es_fitted = pg.XGBoost(
+        n_trees=80,
+        max_depth=2,
+        learning_rate=0.3,
+        reg_lambda=1.0,
+        early_stopping_rounds=2,
+    ).fit(
         TrainingData(
             features=train_feat,
             outcome=y,
@@ -568,7 +602,14 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
 
     # 5. Outcome/validation shape mismatch -> DataError; early_stopping_rounds not searchable.
     with pytest.raises(DataError, match="different numbers of rows"):
-        pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1).fit(
+        pg.XGBoost(
+            n_trees=5,
+            max_depth=2,
+            learning_rate=0.1,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
+        ).fit(
             TrainingData(
                 features=train_feat,
                 outcome=y[:10],
@@ -590,7 +631,10 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
             n_trees=pg.Choice([20, 40]),
             max_depth=3,
             learning_rate=0.2,
+            reg_lambda=1.0,
             subsample=0.8,
+            bagging_folds=1,
+            calibrate="none",
             early_stopping_rounds=5,
         ),
         data,
@@ -603,7 +647,10 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
             n_trees=pg.Choice([20, 40]),
             max_depth=3,
             learning_rate=0.2,
+            reg_lambda=1.0,
             subsample=0.8,
+            bagging_folds=1,
+            calibrate="none",
             early_stopping_rounds=5,
         ),
         data,
@@ -651,8 +698,8 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
 
     # 8. cross_validate does not select a NaN-scoring candidate.
     opts = [
-        Candidate(pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1), {"a": 1}),
-        Candidate(pg.XGBoost(n_trees=5, max_depth=3, learning_rate=0.1), {"a": 2}),
+        Candidate(pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1, reg_lambda=1.0), {"a": 1}),
+        Candidate(pg.XGBoost(n_trees=5, max_depth=3, learning_rate=0.1, reg_lambda=1.0), {"a": 2}),
     ]
     calls = 0
 
@@ -684,7 +731,7 @@ def test_boosting_non_binary_zero_materialization_nan_slice_and_hardening(tmp_pa
     empty_val = Features.from_csr(
         csr_array((0, 0), dtype=np.float32), empty_ref, row_ids=np.arange(0, dtype=np.int64)
     )
-    zero_fit = pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1).fit(
+    zero_fit = pg.XGBoost(n_trees=5, max_depth=2, learning_rate=0.1, reg_lambda=1.0).fit(
         TrainingData(
             features=empty_train,
             outcome=y,
@@ -740,7 +787,10 @@ def test_quantile_dmatrix_fold_cache_and_inplace_predict(monkeypatch: pytest.Mon
     monkeypatch.setattr(xgb, "DMatrix", counting_dm)
 
     opts = [
-        Candidate(pg.XGBoost(n_trees=6, max_depth=d, learning_rate=0.2), {"max_depth": d})
+        Candidate(
+            pg.XGBoost(n_trees=6, max_depth=d, learning_rate=0.2, reg_lambda=1.0),
+            {"max_depth": d},
+        )
         for d in (2, 3, 4)
     ]
     folds = [np.arange(0, 100, dtype=np.int64), np.arange(100, 200, dtype=np.int64)]
@@ -763,7 +813,14 @@ def test_quantile_dmatrix_fold_cache_and_inplace_predict(monkeypatch: pytest.Mon
     assert getattr(boost_mod._BOOSTING_CACHE, "entries", None) is None
 
     # inplace_predict matches DMatrix predict bit-for-bit on explicit 0.0 and missing NaN entries.
-    fitted = pg.XGBoost(n_trees=8, max_depth=2, learning_rate=0.2).fit(
+    fitted = pg.XGBoost(
+        n_trees=8,
+        max_depth=2,
+        learning_rate=0.2,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    ).fit(
         TrainingData(
             features=features,
             outcome=outcome,
@@ -869,7 +926,14 @@ def test_prepare_csr_chunked_merge_and_predict_cache_reuse(
     ]
 
     # Verify boosting_fold_cache caches _prepare_csr across predict_risk calls too.
-    fitted = pg.XGBoost(n_trees=4, max_depth=2, learning_rate=0.2).fit(
+    fitted = pg.XGBoost(
+        n_trees=4,
+        max_depth=2,
+        learning_rate=0.2,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    ).fit(
         TrainingData(
             features=feat,
             outcome=np.array([True, False, True, False], dtype=np.bool_),
@@ -1211,3 +1275,147 @@ def test_xgboost_tier2_reg_lambda_margin_and_allow_zero_trees(tmp_path: Path) ->
     )
     res_m = fit_m.predict_margin(f_va)
     assert abs(float(np.mean(res_m))) < 0.25
+
+
+def test_xgboost_tier2_defaults_bagging_platt_and_auto_mcw(tmp_path: Path) -> None:
+    """Verify auto min_child_weight, safeguarded Platt, person-grouped bagging, and persistence."""
+    pytest.importorskip("xgboost")
+    from prognos._backends.boosting import (
+        BoostingFitted,
+        _fit_platt_2param,
+        _person_stratified_bag_folds,
+        _resolve_min_child_weight,
+        load_boosting,
+    )
+    from prognos.extend import TrainingData
+
+    # 1. Prevalence-scaled min_child_weight formula across rare, common, balanced, and tiny N
+    y_rare = np.zeros(10_000, dtype=np.bool_)
+    y_rare[:10] = True
+    assert _resolve_min_child_weight("auto", y_rare) == 1.0
+    y_common = np.zeros(1_000, dtype=np.bool_)
+    y_common[:250] = True
+    assert _resolve_min_child_weight("auto", y_common) == pytest.approx(
+        25.0 * 0.25 * 0.75, rel=1e-12
+    )
+    y_tiny = np.array([True, False] * 10, dtype=np.bool_)
+    assert _resolve_min_child_weight("auto", y_tiny) == 1.0
+    assert _resolve_min_child_weight(3.5, y_common) == 3.5
+
+    # 2. Safeguarded 2-parameter Platt recovers miscalibrated slope & guards edge cases
+    rng = np.random.default_rng(123)
+    raw_m = rng.normal(0.0, 1.0, size=4_000)
+    true_logit = -0.5 + 1.6 * raw_m
+    y_sim = rng.random(4_000) < (1.0 / (1.0 + np.exp(-true_logit)))
+    a_hat, b_hat = _fit_platt_2param(raw_m, y_sim)
+    assert abs(a_hat - (-0.5)) < 0.12
+    assert abs(b_hat - 1.6) < 0.15
+
+    # Anti-correlated noisy margin never inverts rank ordering (b > 0)
+    a_bad, b_bad = _fit_platt_2param(-raw_m, y_sim)
+    assert b_bad > 0.0 and np.isfinite(a_bad)
+    # Constant margin & single-class guards
+    a_const, b_const = _fit_platt_2param(np.zeros(100), y_sim[:100])
+    assert b_const == 1.0 and np.isfinite(a_const)
+    assert _fit_platt_2param(raw_m[:10], np.ones(10, dtype=np.bool_)) == (0.0, 1.0)
+
+    # 3. Person-grouped bagging never splits one person across train/val folds
+    person_ids = np.repeat(np.arange(50, dtype=np.int64), 3)
+    y_multi = np.zeros(150, dtype=np.bool_)
+    y_multi[::6] = True  # 25 positive persons, 25 negative persons
+    folds = _person_stratified_bag_folds(y_multi, person_ids, 5, seed=7)
+    assert len(folds) == 5
+    covered = np.zeros(150, dtype=np.int64)
+    for tr_idx, va_idx in folds:
+        assert set(person_ids[tr_idx]).isdisjoint(set(person_ids[va_idx]))
+        covered[va_idx] += 1
+    assert np.all(covered == 1)
+
+    # 4. End-to-end default XGBoost (bagging_folds=5, calibrate='platt', min_child_weight='auto')
+    data = _synthetic_prediction_data(n=320, seed=42, with_measurement=True)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dev = pg.develop(
+            PROBLEM,
+            data,
+            estimator=pg.XGBoost(n_trees=25),
+            split=sp,
+            seed=42,
+        )
+    fitted = dev.model.fitted_estimator
+    assert isinstance(fitted, BoostingFitted)
+    assert fitted.n_bags == 5
+    assert fitted.platt_calibration is not None
+    assert fitted.platt_calibration[1] > 0.0
+    assert dev.model.tuning is not None and dev.model.tuning.num_rows == 6
+
+    # PreparedSplit parity with default XGBoost
+    with pg.prepare(
+        data, dev.partition, preprocessing=pg.XGBoost().default_preprocessing(), seed=42
+    ) as prep:
+        m_prep = pg.fit(pg.XGBoost(n_trees=25), prep, seed=42)
+    p_dev = np.asarray(
+        pg.predict(dev.model, data, rows=dev.partition.test).to_arrow().column("risk").to_numpy()
+    )
+    p_prep = np.asarray(
+        pg.predict(m_prep, data, rows=dev.partition.test).to_arrow().column("risk").to_numpy()
+    )
+    assert np.allclose(p_dev, p_prep, atol=1e-12)
+
+    # Save / reload round-trip of multi-bag + Platt artifact
+    save_dir = tmp_path / "xgb_bagged"
+    dev.model.save(save_dir, min_cell_count=0)
+    est_dir = save_dir / "estimator"
+    expected_files = {
+        "estimator.json",
+        "covariates.parquet",
+        *(f"model_{k}.json" for k in range(5)),
+    }
+    assert {p.name for p in est_dir.iterdir()} == expected_files
+    loaded = pg.Model.load(save_dir)
+    assert isinstance(loaded.fitted_estimator, BoostingFitted)
+    assert loaded.fitted_estimator.n_bags == 5
+    assert loaded.fitted_estimator.platt_calibration == pytest.approx(fitted.platt_calibration)
+    p_loaded = np.asarray(
+        pg.predict(loaded, data, rows=dev.partition.test).to_arrow().column("risk").to_numpy()
+    )
+    assert np.allclose(p_dev, p_loaded, atol=1e-12)
+    assert loaded.importance is not None and dev.model.importance is not None
+    assert loaded.importance.equals(dev.model.importance)
+
+    # Tampering checks on multi-bag artifact (missing model_2.json, invalid platt)
+    missing_bag = tmp_path / "missing_bag"
+    fitted.save(missing_bag)
+    (missing_bag / "model_2.json").unlink()
+    with pytest.raises(DataError, match=r"model_2\.json"):
+        load_boosting(missing_bag)
+
+    bad_platt = tmp_path / "bad_platt"
+    fitted.save(bad_platt)
+    hdr = json.loads((bad_platt / "estimator.json").read_text())
+    hdr["platt"] = [0.0, "bad"]
+    (bad_platt / "estimator.json").write_text(json.dumps(hdr))
+    with pytest.raises(DataError, match="Platt"):
+        load_boosting(bad_platt)
+
+    # 5. Degenerate tiny dataset (only 1 positive person) falls back cleanly without crashing
+    ref_one = data.covariate_data.reference.take([0])
+    tiny_feats = Features.from_csr(
+        csr_array((np.ones(6), (np.arange(6), np.zeros(6, dtype=np.int32))), shape=(6, 1)),
+        ref_one,
+        row_ids=np.arange(6, dtype=np.int64),
+    )
+    tiny_fit = pg.XGBoost(n_trees=4, max_depth=2, reg_lambda=1.0).fit(
+        TrainingData(
+            features=tiny_feats,
+            outcome=np.array([True, False, False, False, False, False], dtype=np.bool_),
+            days_at_risk=np.full(6, 365, dtype=np.int64),
+            validation=None,
+            seed=0,
+            threads=1,
+        )
+    )
+    assert isinstance(tiny_fit, BoostingFitted)
+    assert tiny_fit.n_bags == 1
+    assert np.all(np.isfinite(tiny_fit.predict_risk(tiny_feats)))

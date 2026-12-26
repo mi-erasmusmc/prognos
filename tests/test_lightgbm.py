@@ -188,6 +188,9 @@ def test_lightgbm_early_stopping_and_hyperparameter_search() -> None:
         max_depth=pg.Choice([None, 4]),
         learning_rate=pg.Choice([0.1, 0.3]),
         min_child_samples=pg.Choice([5, 20]),
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
         early_stopping_rounds=5,
     )
     model = pg.fit(estimator, data, partition, seed=5)
@@ -268,7 +271,14 @@ def test_lightgbm_missing_values_preserve_explicit_zero_vs_missing_and_dense_zer
         row_ids=np.arange(n, dtype=np.int64),
     )
     fitted = pg.LightGBM(
-        n_trees=20, num_leaves=7, max_depth=2, learning_rate=0.2, min_child_samples=5
+        n_trees=20,
+        num_leaves=7,
+        max_depth=2,
+        learning_rate=0.2,
+        min_child_samples=5,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
     ).fit(
         TrainingData(
             features=train_feat,
@@ -320,9 +330,19 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
     assert np.allclose(p_orig, p_re)
     assert reloaded_empty.importance is not None and reloaded_empty.importance.num_rows == 0
 
-    # Normal persistence: estimator.json + model.txt + covariates.parquet only, exact round-trip.
+    # Unbagged persistence: estimator.json + model.txt + covariates.parquet, exact round-trip.
     model = pg.fit(
-        pg.LightGBM(n_trees=20, num_leaves=15, max_depth=3, min_child_samples=5), data, seed=3
+        pg.LightGBM(
+            n_trees=20,
+            num_leaves=15,
+            max_depth=3,
+            min_child_samples=5,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
+        ),
+        data,
+        seed=3,
     )
     model.save(tmp_path / "lgb_model", min_cell_count=0)
     est_dir = tmp_path / "lgb_model" / "estimator"
@@ -434,6 +454,7 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
         max_depth=2,
         learning_rate=0.3,
         min_child_samples=5,
+        reg_lambda=1.0,
         early_stopping_rounds=2,
     ).fit(
         TrainingData(
@@ -465,7 +486,7 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
     )
 
     empty_ref = one_ref.slice(0, 0)
-    zero_fit = pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1).fit(
+    zero_fit = pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1, reg_lambda=1.0).fit(
         TrainingData(
             features=Features.from_csr(
                 csr_array((n, 0), dtype=np.float32),
@@ -494,7 +515,15 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
 
     # Validation / spec / single-class checks.
     with pytest.raises(DataError, match="both outcomes and non-outcomes"):
-        pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1, min_child_samples=1).fit(
+        pg.LightGBM(
+            n_trees=5,
+            num_leaves=7,
+            learning_rate=0.1,
+            min_child_samples=1,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
+        ).fit(
             TrainingData(
                 features=train_feat,
                 outcome=np.ones(n, dtype=bool),
@@ -505,7 +534,14 @@ def test_lightgbm_edge_cases_and_persistence(tmp_path: Path) -> None:
             )
         )
     with pytest.raises(DataError, match="different numbers of rows"):
-        pg.LightGBM(n_trees=5, num_leaves=7, learning_rate=0.1).fit(
+        pg.LightGBM(
+            n_trees=5,
+            num_leaves=7,
+            learning_rate=0.1,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
+        ).fit(
             TrainingData(
                 features=train_feat,
                 outcome=y[:10],
@@ -583,7 +619,14 @@ def test_missing_lightgbm_dependency_gives_install_command(
     monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(MissingDependencyError, match=r"prognos\[lightgbm\]"):
         pg.LightGBM(
-            n_trees=5, num_leaves=7, max_depth=2, learning_rate=0.1, min_child_samples=1
+            n_trees=5,
+            num_leaves=7,
+            max_depth=2,
+            learning_rate=0.1,
+            min_child_samples=1,
+            reg_lambda=1.0,
+            bagging_folds=1,
+            calibrate="none",
         ).fit(training)
     with pytest.raises(MissingDependencyError, match=r"prognos\[lightgbm\]"):
         pg.LightGBM().load_fitted(model_dir / "estimator")
@@ -636,7 +679,9 @@ def test_lightgbm_fold_cache_and_nan_candidate_skip(monkeypatch: pytest.MonkeyPa
     # Decreasing min_child_samples explicitly tests feature_pre_filter=False on reused Datasets.
     opts = [
         Candidate(
-            pg.LightGBM(n_trees=6, num_leaves=7, learning_rate=0.2, min_child_samples=m),
+            pg.LightGBM(
+                n_trees=6, num_leaves=7, learning_rate=0.2, min_child_samples=m, reg_lambda=1.0
+            ),
             {"min_child_samples": m},
         )
         for m in (25, 10, 5)
@@ -663,7 +708,15 @@ def test_lightgbm_fold_cache_and_nan_candidate_skip(monkeypatch: pytest.MonkeyPa
     assert getattr(lgb_mod._LIGHTGBM_CACHE, "entries", None) is None
 
     # predict_risk inside lightgbm_fold_cache reuses prepared CSR; NaN candidate is skipped.
-    fitted = pg.LightGBM(n_trees=8, num_leaves=7, learning_rate=0.2, min_child_samples=5).fit(
+    fitted = pg.LightGBM(
+        n_trees=8,
+        num_leaves=7,
+        learning_rate=0.2,
+        min_child_samples=5,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    ).fit(
         TrainingData(
             features=features,
             outcome=outcome,
@@ -984,6 +1037,7 @@ def test_lightgbm_tier2_zero_nan_labs_parity_all_lab_and_residual_offset(tmp_pat
         num_leaves=15,
         learning_rate=0.1,
         min_child_samples=10,
+        min_child_weight=1.0,
         reg_lambda=1.0,
         max_bin=63,
         early_stopping_rounds=10,
@@ -1076,6 +1130,8 @@ def test_lightgbm_tier2_zero_nan_labs_parity_all_lab_and_residual_offset(tmp_pat
             num_leaves=15,
             learning_rate=0.3,
             min_child_samples=5,
+            min_child_weight=1.0,
+            reg_lambda=1.0,
             early_stopping_rounds=5,
         ),
         TrainingData(
@@ -1105,3 +1161,64 @@ def test_lightgbm_tier2_zero_nan_labs_parity_all_lab_and_residual_offset(tmp_pat
     z_loaded = load_lightgbm(z_dir)
     assert z_loaded.n_trees == 0
     assert np.all(z_loaded.predict_margin(nf_va) == 0.0)
+
+
+def test_lightgbm_tier2_defaults_bagging_platt_and_auto_mcw(tmp_path: Path) -> None:
+    """Default LightGBM runs 5-fold person-grouped bagging + OOF Platt + zero-NaN persistence."""
+    pytest.importorskip("lightgbm")
+    from prognos._backends.lightgbm import LightGBMFitted, load_lightgbm
+
+    data = _synthetic_prediction_data(n=320, seed=42, with_measurement=True)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+    spec = pg.LightGBM(n_trees=25, min_child_samples=5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dev = pg.develop(PROBLEM, data, estimator=spec, split=sp, seed=42)
+    fitted = dev.model.fitted_estimator
+    assert isinstance(fitted, LightGBMFitted)
+    assert fitted.n_bags == 5
+    assert fitted.platt_calibration is not None
+    assert fitted.platt_calibration[1] > 0.0
+    assert fitted._zero_as_missing_labs is True
+    assert dev.model.tuning is not None and dev.model.tuning.num_rows == 6
+
+    # PreparedSplit parity with default LightGBM
+    with pg.prepare(
+        data, dev.partition, preprocessing=spec.default_preprocessing(), seed=42
+    ) as prep:
+        m_prep = pg.fit(spec, prep, seed=42)
+    p_dev = np.asarray(
+        pg.predict(dev.model, data, rows=dev.partition.test).to_arrow().column("risk").to_numpy()
+    )
+    p_prep = np.asarray(
+        pg.predict(m_prep, data, rows=dev.partition.test).to_arrow().column("risk").to_numpy()
+    )
+    assert np.allclose(p_dev, p_prep, atol=1e-12)
+
+    # Save / reload round-trip of multi-bag + Platt + zero_as_missing_labs artifact
+    save_dir = tmp_path / "lgb_bagged"
+    dev.model.save(save_dir, min_cell_count=0)
+    est_dir = save_dir / "estimator"
+    expected_files = {
+        "estimator.json",
+        "covariates.parquet",
+        *(f"model_{k}.txt" for k in range(5)),
+    }
+    assert {p.name for p in est_dir.iterdir()} == expected_files
+    loaded = pg.Model.load(save_dir)
+    assert isinstance(loaded.fitted_estimator, LightGBMFitted)
+    assert loaded.fitted_estimator.n_bags == 5
+    assert loaded.fitted_estimator.platt_calibration == pytest.approx(fitted.platt_calibration)
+    p_loaded = np.asarray(
+        pg.predict(loaded, data, rows=dev.partition.test).to_arrow().column("risk").to_numpy()
+    )
+    assert np.allclose(p_dev, p_loaded, atol=1e-12)
+    assert loaded.importance is not None and dev.model.importance is not None
+    assert loaded.importance.equals(dev.model.importance)
+
+    # Missing model_3.txt raises DataError
+    missing_bag = tmp_path / "missing_lgb_bag"
+    fitted.save(missing_bag)
+    (missing_bag / "model_3.txt").unlink()
+    with pytest.raises(DataError, match=r"model_3\.txt"):
+        load_lightgbm(missing_bag)

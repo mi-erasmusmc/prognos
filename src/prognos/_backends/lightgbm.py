@@ -18,10 +18,17 @@ from prognos._backends.boosting import (
     _MAX_DENSE_ZERO_COLUMNS,
     _MAX_DENSE_ZERO_ELEMENTS,
     _check_predicted_risks,
+    _fit_platt_2param,
     _load_tree_header,
+    _parse_tree_ensemble_metadata,
+    _person_stratified_bag_folds,
+    _person_stratified_es_split,
     _prepare_csr_filled,
     _prepare_csr_slice,
+    _resolve_min_child_weight,
     _save_tree_covariates,
+    _sigmoid_margin,
+    _take_feature_rows,
     _validate_tree_predict,
     _validate_tree_training,
     _warn_if_omp_throttled,
@@ -29,6 +36,7 @@ from prognos._backends.boosting import (
 from prognos._backends.steps import _absence_is_unknown
 from prognos._engine.native import canonical_csr
 from prognos._errors import DataError, MissingDependencyError, message
+from prognos._seeds import derive_seed
 from prognos._tuning import Search
 from prognos.extend import Features, FittedEstimator, TrainingData
 
@@ -853,15 +861,18 @@ def _lightgbm() -> Any:
 
 
 class LightGBMFitted(FittedEstimator):
-    """Fitted state of a `LightGBM` model."""
+    """Fitted state of a `LightGBM` model (single booster or bagged + Platt ensemble)."""
 
     __slots__ = (
         "_best_rounds",
         "_booster",
+        "_boosters",
         "_constant_risk",
         "_covariate_ids",
         "_feature_perm",
+        "_fold_n_trees",
         "_n_trees",
+        "_platt",
         "_zero_as_missing_labs",
     )
 
@@ -875,8 +886,22 @@ class LightGBMFitted(FittedEstimator):
         constant_risk: float | None = None,
         feature_perm: NDArray[np.int64] | None = None,
         zero_as_missing_labs: bool = False,
+        boosters: Sequence[Any] | None = None,
+        fold_n_trees: Sequence[int] | None = None,
+        platt: tuple[float, float] | None = None,
     ) -> None:
-        self._booster = booster
+        if boosters is not None:
+            self._boosters: tuple[Any, ...] = tuple(boosters)
+            self._booster = self._boosters[0] if self._boosters else None
+        else:
+            self._booster = booster
+            self._boosters = (booster,) if booster is not None else ()
+        if fold_n_trees is not None:
+            self._fold_n_trees: tuple[int, ...] = tuple(int(t) for t in fold_n_trees)
+        elif self._boosters:
+            self._fold_n_trees = (int(n_trees),) * len(self._boosters)
+        else:
+            self._fold_n_trees = ()
         self._covariate_ids = np.asarray(covariate_ids, dtype=np.int64)
         self._covariate_ids.flags.writeable = False
         self._n_trees = int(n_trees)
@@ -889,6 +914,7 @@ class LightGBMFitted(FittedEstimator):
         else:
             self._feature_perm = None
         self._zero_as_missing_labs = bool(zero_as_missing_labs)
+        self._platt = None if platt is None else (float(platt[0]), float(platt[1]))
 
     @property
     def best_rounds(self) -> int | None:
@@ -897,28 +923,58 @@ class LightGBMFitted(FittedEstimator):
 
     @property
     def n_trees(self) -> int:
-        """Number of trees used when predicting."""
+        """Number of trees used when predicting (median across folds when bagged)."""
         return self._n_trees
 
+    @property
+    def n_bags(self) -> int:
+        """Number of bagged boosters in this fitted ensemble."""
+        return len(self._boosters)
+
+    @property
+    def platt_calibration(self) -> tuple[float, float] | None:
+        """Fitted Platt ``(intercept, slope)`` on averaged margins, or ``None``."""
+        return self._platt
+
     def predict_margin(self, features: Features) -> NDArray[np.float64]:
-        """Return raw log-odds margin predictions for each row, in order."""
+        """Return log-odds margin predictions (Platt-calibrated when enabled)."""
         _validate_tree_predict(features, self._covariate_ids, estimator_name="LightGBM")
         if features.n_rows == 0:
             return np.empty(0, dtype=np.float64)
         if self._constant_risk is not None:
             p = min(max(self._constant_risk, 1e-12), 1.0 - 1e-12)
             return np.full(features.n_rows, math.log(p / (1.0 - p)), dtype=np.float64)
-        if self._n_trees == 0:
+        if not self._boosters or self._n_trees == 0:
             return np.zeros(features.n_rows, dtype=np.float64)
-        assert self._booster is not None
-        return _lightgbm_predict_rows(
-            self._booster,
-            features,
-            n_trees=self._n_trees,
-            feature_perm=self._feature_perm,
-            raw_score=True,
-            zero_as_missing_labs=self._zero_as_missing_labs,
-        )
+        if len(self._boosters) == 1:
+            margin = _lightgbm_predict_rows(
+                self._boosters[0],
+                features,
+                n_trees=self._fold_n_trees[0],
+                feature_perm=self._feature_perm,
+                raw_score=True,
+                zero_as_missing_labs=self._zero_as_missing_labs,
+            )
+        else:
+            margin = np.zeros(features.n_rows, dtype=np.float64)
+            scale = 1.0 / len(self._boosters)
+            for booster, nt in zip(self._boosters, self._fold_n_trees, strict=True):
+                if nt > 0:
+                    margin += (
+                        _lightgbm_predict_rows(
+                            booster,
+                            features,
+                            n_trees=nt,
+                            feature_perm=self._feature_perm,
+                            raw_score=True,
+                            zero_as_missing_labs=self._zero_as_missing_labs,
+                        )
+                        * scale
+                    )
+        if self._platt is not None:
+            a, b = self._platt
+            margin = a + b * margin
+        return margin
 
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
@@ -929,16 +985,18 @@ class LightGBMFitted(FittedEstimator):
             return np.empty(0, dtype=np.float64)
         if self._constant_risk is not None:
             return np.full(features.n_rows, self._constant_risk, dtype=np.float64)
-        if self._n_trees == 0:
+        if not self._boosters or self._n_trees == 0:
             return np.full(features.n_rows, 0.5, dtype=np.float64)
-        assert self._booster is not None
-        predicted = _lightgbm_predict_rows(
-            self._booster,
-            features,
-            n_trees=self._n_trees,
-            feature_perm=self._feature_perm,
-            zero_as_missing_labs=self._zero_as_missing_labs,
-        )
+        if len(self._boosters) == 1 and self._platt is None:
+            predicted = _lightgbm_predict_rows(
+                self._boosters[0],
+                features,
+                n_trees=self._fold_n_trees[0],
+                feature_perm=self._feature_perm,
+                zero_as_missing_labs=self._zero_as_missing_labs,
+            )
+        else:
+            predicted = _sigmoid_margin(self.predict_margin(features))
         return _check_predicted_risks(
             predicted,
             features.n_rows,
@@ -947,31 +1005,44 @@ class LightGBMFitted(FittedEstimator):
         )
 
     def importance(self) -> Mapping[int, float]:
-        """Return ``covariate_id -> total_gain`` for covariates used in any split."""
-        if self._booster is None or self._n_trees == 0:
+        """Return ``covariate_id -> total_gain`` (averaged across bags when bagged)."""
+        if not self._boosters or self._n_trees == 0:
             return {}
-        gains = self._booster.feature_importance(importance_type="gain", iteration=self._n_trees)
         ordered_ids = (
             self._covariate_ids[self._feature_perm]
             if self._feature_perm is not None
             else self._covariate_ids
         )
         out: dict[int, float] = {}
-        for cid, raw in zip(ordered_ids.tolist(), gains.tolist(), strict=True):
-            value = float(raw)
-            if value != 0.0 and math.isfinite(value):
-                out[int(cid)] = value
+        inv_bags = 1.0 / len(self._boosters)
+        for booster, nt in zip(self._boosters, self._fold_n_trees, strict=True):
+            if nt <= 0:
+                continue
+            gains = booster.feature_importance(importance_type="gain", iteration=nt)
+            for cid, raw in zip(ordered_ids.tolist(), gains.tolist(), strict=True):
+                value = float(raw)
+                if value != 0.0 and math.isfinite(value):
+                    key = int(cid)
+                    out[key] = out.get(key, 0.0) + value * inv_bags
         return out
 
     def save(self, directory: str | os.PathLike[str]) -> None:
-        """Write the fitted LightGBM model and covariate ids without pickle."""
+        """Write the fitted LightGBM model(s) and covariate ids without pickle."""
         target = Path(directory)
         _save_tree_covariates(target, self._covariate_ids)
         version: str | None = None
-        if self._booster is not None and self._n_trees > 0:
+        if self._boosters and self._n_trees > 0:
             lgb = _lightgbm()
             version = str(lgb.__version__)
-            self._booster.save_model(str(target / "model.txt"), num_iteration=self._n_trees)
+            if len(self._boosters) == 1:
+                self._boosters[0].save_model(
+                    str(target / "model.txt"), num_iteration=self._fold_n_trees[0]
+                )
+            else:
+                for idx, (booster, nt) in enumerate(
+                    zip(self._boosters, self._fold_n_trees, strict=True)
+                ):
+                    booster.save_model(str(target / f"model_{idx}.txt"), num_iteration=nt)
         payload: dict[str, Any] = {
             "format": _FORMAT,
             "n_features": int(self._covariate_ids.size),
@@ -979,6 +1050,11 @@ class LightGBMFitted(FittedEstimator):
             "constant_risk": self._constant_risk,
             "lightgbm_version": version,
         }
+        if len(self._boosters) > 1:
+            payload["n_bags"] = len(self._boosters)
+            payload["fold_n_trees"] = list(self._fold_n_trees)
+        if self._platt is not None:
+            payload["platt"] = [float(self._platt[0]), float(self._platt[1])]
         if self._feature_perm is not None:
             payload["feature_permutation"] = [int(i) for i in self._feature_perm.tolist()]
         if self._zero_as_missing_labs:
@@ -994,49 +1070,26 @@ def _binary_logloss_from_margin(margin: NDArray[np.float64], y: NDArray[np.float
     return float(np.mean(np.logaddexp(0.0, clipped) - y * clipped))
 
 
-def fit_lightgbm(
+def _fit_single_lightgbm(
     spec: LightGBM,
     training: TrainingData,
     *,
+    covariate_ids: NDArray[np.int64],
+    min_child_weight: float,
     train_init_score: NDArray[np.float64] | None = None,
     val_init_score: NDArray[np.float64] | None = None,
     allow_zero_trees: bool = False,
+    use_cache: bool = True,
 ) -> LightGBMFitted:
-    """Fit a binary LightGBM model on sparse covariates."""
-    covariate_ids = _validate_tree_training(
-        spec,
-        training,
-        estimator_name="LightGBM",
-        param_names=(
-            "n_trees",
-            "num_leaves",
-            "max_depth",
-            "learning_rate",
-            "min_child_samples",
-            "min_child_weight",
-            "reg_lambda",
-            "subsample",
-            "colsample_bytree",
-        ),
-    )
+    """Fit a single binary LightGBM booster (used inside CV folds, bags, and unbagged fits)."""
     assert not isinstance(spec.n_trees, Search)
     assert not isinstance(spec.num_leaves, Search)
     assert not isinstance(spec.max_depth, Search)
     assert not isinstance(spec.learning_rate, Search)
     assert not isinstance(spec.min_child_samples, Search)
-    assert not isinstance(spec.min_child_weight, Search)
     assert not isinstance(spec.reg_lambda, Search)
     assert not isinstance(spec.subsample, Search)
     assert not isinstance(spec.colsample_bytree, Search)
-    if covariate_ids.size == 0:
-        has_val = training.validation is not None and training.validation.features.n_rows > 0
-        return LightGBMFitted(
-            None,
-            covariate_ids=covariate_ids,
-            n_trees=0 if allow_zero_trees else 1,
-            best_rounds=(0 if allow_zero_trees else 1) if has_val else None,
-            constant_risk=None if allow_zero_trees else float(np.mean(training.outcome)),
-        )
 
     lgb = _lightgbm()
     nthread = int(training.threads)
@@ -1045,7 +1098,11 @@ def fit_lightgbm(
     val = training.validation if has_val else None
     seed32 = int(training.seed % (2**31 - 1))
     max_bin = int(spec.max_bin)
-    pre_filter, pre_filter_mcs = _resolve_lgb_pre_filter(int(spec.min_child_samples))
+    pre_filter, pre_filter_mcs = (
+        _resolve_lgb_pre_filter(int(spec.min_child_samples))
+        if use_cache
+        else (True, int(spec.min_child_samples))
+    )
     use_sparse = (training.features.n_rows * training.features.shape[1]) > _SPARSE_CELL_THRESHOLD
     dataset_params: dict[str, Any] = {
         "zero_as_missing": False,
@@ -1060,8 +1117,10 @@ def fit_lightgbm(
     }
     if pre_filter and pre_filter_mcs is not None:
         dataset_params["min_data_in_leaf"] = pre_filter_mcs
-    use_cache = train_init_score is None and val_init_score is None
-    cache: dict[Any, Any] | None = getattr(_LIGHTGBM_CACHE, "entries", None) if use_cache else None
+    allow_cache = use_cache and train_init_score is None and val_init_score is None
+    cache: dict[Any, Any] | None = (
+        getattr(_LIGHTGBM_CACHE, "entries", None) if allow_cache else None
+    )
     max_entries = int(getattr(_LIGHTGBM_CACHE, "max_entries", 8))
     cache_key = (
         id(training.features),
@@ -1115,7 +1174,7 @@ def fit_lightgbm(
         "max_depth": -1 if spec.max_depth is None else int(spec.max_depth),
         "learning_rate": float(spec.learning_rate),
         "min_child_samples": int(spec.min_child_samples),
-        "min_sum_hessian_in_leaf": float(spec.min_child_weight),
+        "min_sum_hessian_in_leaf": float(min_child_weight),
         "lambda_l2": float(spec.reg_lambda),
         "bagging_fraction": subsample,
         "bagging_freq": 1 if subsample < 1.0 else 0,
@@ -1191,12 +1250,221 @@ def fit_lightgbm(
     )
 
 
+def fit_lightgbm(
+    spec: LightGBM,
+    training: TrainingData,
+    *,
+    train_init_score: NDArray[np.float64] | None = None,
+    val_init_score: NDArray[np.float64] | None = None,
+    allow_zero_trees: bool = False,
+) -> LightGBMFitted:
+    """Fit a binary LightGBM model on sparse covariates.
+
+    When ``training.validation`` is provided (during hyperparameter search / CV) or when
+    ``train_init_score`` is supplied (residual boosting) or ``spec.bagging_folds == 1``,
+    fits a single booster. Otherwise fits a person-grouped stratified
+    ``spec.bagging_folds`` bagged ensemble with nested early stopping per bag and optional
+    2-parameter out-of-fold Platt recalibration (``spec.calibrate == "platt"``).
+    """
+    covariate_ids = _validate_tree_training(
+        spec,
+        training,
+        estimator_name="LightGBM",
+        param_names=(
+            "n_trees",
+            "num_leaves",
+            "max_depth",
+            "learning_rate",
+            "min_child_samples",
+            "min_child_weight",
+            "reg_lambda",
+            "subsample",
+            "colsample_bytree",
+        ),
+    )
+    assert not isinstance(spec.min_child_weight, Search)
+    if covariate_ids.size == 0:
+        has_val = training.validation is not None and training.validation.features.n_rows > 0
+        return LightGBMFitted(
+            None,
+            covariate_ids=covariate_ids,
+            n_trees=0 if allow_zero_trees else 1,
+            best_rounds=(0 if allow_zero_trees else 1) if has_val else None,
+            constant_risk=None if allow_zero_trees else float(np.mean(training.outcome)),
+        )
+
+    has_val = training.validation is not None and training.validation.features.n_rows > 0
+    if has_val or train_init_score is not None or spec.bagging_folds < 2:
+        mcw = _resolve_min_child_weight(spec.min_child_weight, training.outcome)
+        return _fit_single_lightgbm(
+            spec,
+            training,
+            covariate_ids=covariate_ids,
+            min_child_weight=mcw,
+            train_init_score=train_init_score,
+            val_init_score=val_init_score,
+            allow_zero_trees=allow_zero_trees,
+            use_cache=True,
+        )
+
+    folds = _person_stratified_bag_folds(
+        training.outcome,
+        training.person_ids,
+        spec.bagging_folds,
+        derive_seed(training.seed, "lightgbm.bag.folds"),
+    )
+    if not folds:
+        mcw = _resolve_min_child_weight(spec.min_child_weight, training.outcome)
+        return _fit_single_lightgbm(
+            spec,
+            training,
+            covariate_ids=covariate_ids,
+            min_child_weight=mcw,
+            use_cache=False,
+        )
+
+    oof_margin = np.empty(training.features.n_rows, dtype=np.float64)
+    boosters: list[Any] = []
+    fold_trees: list[int] = []
+    feature_perm: NDArray[np.int64] | None = None
+    zero_as_missing_labs = False
+    for k, (tr_idx, val_idx) in enumerate(folds):
+        y_bag = training.outcome[tr_idx]
+        d_bag = training.days_at_risk[tr_idx]
+        p_bag = None if training.person_ids is None else training.person_ids[tr_idx]
+        es_tr, es_va = _person_stratified_es_split(
+            y_bag,
+            p_bag,
+            0.1,
+            derive_seed(training.seed, f"lightgbm.bag.{k}.es"),
+        )
+        bag_seed = derive_seed(training.seed, f"lightgbm.bag.{k}.fit")
+        if es_va.size > 0:
+            tr_rows = tr_idx[es_tr]
+            va_rows = tr_idx[es_va]
+            val_td = TrainingData(
+                features=_take_feature_rows(training.features, va_rows),
+                outcome=training.outcome[va_rows],
+                days_at_risk=training.days_at_risk[va_rows],
+                validation=None,
+                seed=bag_seed,
+                threads=training.threads,
+                outcome_type=training.outcome_type,
+            )
+            bag_td = TrainingData(
+                features=_take_feature_rows(training.features, tr_rows),
+                outcome=training.outcome[tr_rows],
+                days_at_risk=training.days_at_risk[tr_rows],
+                validation=val_td,
+                seed=bag_seed,
+                threads=training.threads,
+                outcome_type=training.outcome_type,
+            )
+        else:
+            bag_td = TrainingData(
+                features=_take_feature_rows(training.features, tr_idx),
+                outcome=y_bag,
+                days_at_risk=d_bag,
+                validation=None,
+                seed=bag_seed,
+                threads=training.threads,
+                outcome_type=training.outcome_type,
+            )
+        mcw_k = _resolve_min_child_weight(spec.min_child_weight, bag_td.outcome)
+        fitted_bag = _fit_single_lightgbm(
+            spec,
+            bag_td,
+            covariate_ids=covariate_ids,
+            min_child_weight=mcw_k,
+            use_cache=False,
+        )
+        del bag_td
+        oof_features = _take_feature_rows(training.features, val_idx)
+        oof_margin[val_idx] = fitted_bag.predict_margin(oof_features)
+        del oof_features
+        if k == 0:
+            feature_perm = fitted_bag._feature_perm
+            zero_as_missing_labs = fitted_bag._zero_as_missing_labs
+        assert fitted_bag._booster is not None
+        boosters.append(fitted_bag._booster)
+        fold_trees.append(fitted_bag.n_trees)
+
+    platt = _fit_platt_2param(oof_margin, training.outcome) if spec.calibrate == "platt" else None
+    median_trees = max(1, round(float(np.median(fold_trees))))
+    return LightGBMFitted(
+        boosters[0],
+        boosters=tuple(boosters),
+        fold_n_trees=tuple(fold_trees),
+        covariate_ids=covariate_ids,
+        n_trees=median_trees,
+        best_rounds=None,
+        feature_perm=feature_perm,
+        zero_as_missing_labs=zero_as_missing_labs,
+        platt=platt,
+    )
+
+
+def _load_one_lgb_booster(
+    lgb: Any,
+    lgb_error: type[BaseException],
+    model_file: Path,
+    *,
+    n_feat: int,
+    declared_trees: int,
+) -> Any:
+    if not model_file.is_file():
+        raise DataError(
+            message(
+                f"The saved LightGBM directory has no {model_file.name}.",
+                f"The fitted LightGBM trees are stored in {model_file.name}.",
+                "Copy the whole saved model directory together.",
+                str(model_file),
+            )
+        )
+    try:
+        booster = lgb.Booster(model_file=str(model_file))
+    except (OSError, ValueError, TypeError, RuntimeError, lgb_error) as error:
+        raise DataError(
+            message(
+                f"The saved LightGBM {model_file.name} could not be loaded.",
+                f"LightGBM raised {type(error).__name__}: {error}",
+                "Save the model again with Model.save and copy the whole directory.",
+                str(model_file),
+            )
+        ) from error
+    if int(booster.num_feature()) != n_feat:
+        raise DataError(
+            message(
+                "The saved LightGBM model feature count disagrees with covariates.parquet.",
+                f"{model_file.name} expects {booster.num_feature()} features "
+                f"and covariates.parquet lists {n_feat}.",
+                "Copy the whole saved model directory together.",
+                (int(booster.num_feature()), n_feat),
+            )
+        )
+    boosted_rounds = int(booster.num_trees())
+    if boosted_rounds < declared_trees:
+        raise DataError(
+            message(
+                "The saved LightGBM model has fewer trees than estimator.json declares.",
+                f"{model_file.name} holds {boosted_rounds} trees and estimator.json asks "
+                f"for {declared_trees}.",
+                "Load an unmodified model directory written by Model.save.",
+                {"model_trees": boosted_rounds, "declared_trees": declared_trees},
+            )
+        )
+    return booster
+
+
 def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
     """Rebuild a `LightGBMFitted` saved by `LightGBMFitted.save`."""
     source, n_feat, n_tr, constant_risk, ids = _load_tree_header(
         directory, kind="lightgbm", version=_FORMAT_VERSION
     )
     header = json.loads((source / "estimator.json").read_text(encoding="utf-8"))
+    n_bags, fold_trees, platt = _parse_tree_ensemble_metadata(
+        header, n_tr=n_tr, estimator_name="LightGBM"
+    )
     zero_as_missing_labs = bool(header.get("zero_as_missing_labs", False))
     raw_perm = header.get("feature_permutation")
     feature_perm: NDArray[np.int64] | None = None
@@ -1225,55 +1493,45 @@ def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
             constant_risk=constant_risk,
             feature_perm=feature_perm,
             zero_as_missing_labs=zero_as_missing_labs,
-        )
-    model_file = source / "model.txt"
-    if not model_file.is_file():
-        raise DataError(
-            message(
-                "The saved LightGBM directory has no model.txt.",
-                "The fitted LightGBM trees are stored in model.txt.",
-                "Copy the whole saved model directory together.",
-                str(model_file),
-            )
+            platt=platt,
         )
     lgb = _lightgbm()
     lgb_error = getattr(getattr(lgb, "basic", None), "LightGBMError", RuntimeError)
-    try:
-        booster = lgb.Booster(model_file=str(model_file))
-    except (OSError, ValueError, TypeError, RuntimeError, lgb_error) as error:
-        raise DataError(
-            message(
-                "The saved LightGBM model.txt could not be loaded.",
-                f"LightGBM raised {type(error).__name__}: {error}",
-                "Save the model again with Model.save and copy the whole directory.",
-                str(model_file),
-            )
-        ) from error
-    if int(booster.num_feature()) != n_feat:
-        raise DataError(
-            message(
-                "The saved LightGBM model feature count disagrees with covariates.parquet.",
-                f"model.txt expects {booster.num_feature()} features "
-                f"and covariates.parquet lists {n_feat}.",
-                "Copy the whole saved model directory together.",
-                (int(booster.num_feature()), n_feat),
-            )
+    if n_bags == 1:
+        booster = _load_one_lgb_booster(
+            lgb,
+            lgb_error,
+            source / "model.txt",
+            n_feat=n_feat,
+            declared_trees=fold_trees[0],
         )
-    boosted_rounds = int(booster.num_trees())
-    if boosted_rounds < n_tr:
-        raise DataError(
-            message(
-                "The saved LightGBM model has fewer trees than estimator.json declares.",
-                f"model.txt holds {boosted_rounds} trees and estimator.json asks for {n_tr}.",
-                "Load an unmodified model directory written by Model.save.",
-                {"model_trees": boosted_rounds, "declared_trees": n_tr},
-            )
+        return LightGBMFitted(
+            booster,
+            covariate_ids=ids,
+            n_trees=n_tr,
+            best_rounds=None,
+            feature_perm=feature_perm,
+            zero_as_missing_labs=zero_as_missing_labs,
+            platt=platt,
         )
+    boosters = tuple(
+        _load_one_lgb_booster(
+            lgb,
+            lgb_error,
+            source / f"model_{idx}.txt",
+            n_feat=n_feat,
+            declared_trees=fold_trees[idx],
+        )
+        for idx in range(n_bags)
+    )
     return LightGBMFitted(
-        booster,
+        boosters[0],
+        boosters=boosters,
+        fold_n_trees=fold_trees,
         covariate_ids=ids,
         n_trees=n_tr,
         best_rounds=None,
         feature_perm=feature_perm,
         zero_as_missing_labs=zero_as_missing_labs,
+        platt=platt,
     )

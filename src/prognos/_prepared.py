@@ -1826,6 +1826,7 @@ def prepare(
         seed=derive_seed(seed, "fit.final"),
         threads=threads,
         outcome_type=prep_outcome_type,
+        person_ids=persons,
     )
 
     return PreparedSplit(

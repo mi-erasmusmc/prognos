@@ -557,6 +557,9 @@ class TrainingData:
         outcome_type: ``"binary"`` or ``"survival"``, indicating how outcome-aware
             preprocessing steps (such as `ScreenedInteractions`) should model ``outcome``
             and ``days_at_risk``. Defaults to ``"binary"``.
+        person_ids: Optional person id aligned with each training row so estimators that
+            perform internal bagging or nested early stopping keep all rows of one person
+            together.
     """
 
     features: Features
@@ -566,6 +569,7 @@ class TrainingData:
     seed: int
     threads: int
     outcome_type: OutcomeType = "binary"
+    person_ids: NDArray[np.int64] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

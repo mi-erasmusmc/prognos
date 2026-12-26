@@ -10,10 +10,10 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
 |---|---|---|---|---|
 | `pg.LogisticRegression` | Binary | `cyclops` | `pg.preprocessing.linear()` *(optional `interactions=True`)* | Yes |
 | `pg.CoxRegression` | Survival | `cyclops` | `pg.preprocessing.linear()` *(optional `interactions=True`)* | Yes |
-| `pg.XGBoost` | Binary | `xgboost` | Rare removal *(native `NaN` handling)* | Yes |
-| `pg.LightGBM` | Binary | `lightgbm` | Rare removal *(native `NaN` handling)* | Yes |
-| `pg.SurvivalXGBoost` | Survival | `xgboost` | Rare removal *(native `NaN` handling)* | Yes |
-| `pg.SurvivalLightGBM` | Survival | `lightgbm` | Rare removal *(native `NaN` handling)* | Yes |
+| `pg.XGBoost` | Binary | `xgboost` | Rare + duplicate removal *(native `NaN`, 5-fold bagged + Platt)* | Yes |
+| `pg.LightGBM` | Binary | `lightgbm` | Rare + duplicate removal *(zero-`NaN` labs, 5-fold bagged + Platt)* | Yes |
+| `pg.SurvivalXGBoost` | Survival | `xgboost` | Rare + duplicate removal *(default exact Breslow Cox; optional `method="dct"` NPH)* | Yes |
+| `pg.SurvivalLightGBM` | Survival | `lightgbm` | Rare + duplicate removal *(default exact Breslow Cox; zero-`NaN` labs)* | Yes |
 | `pg.MLP` / `pg.ResNet` | Binary | `torch` | Rare removal, Normalize, Impute | Yes |
 | `pg.Transformer` | Binary | `torch` | Rare removal, Normalize, Impute | Yes |
 | `pg.SklearnClassifier` | Binary | `sklearn` | None *(pass `preprocessing=...` if needed)* | **Local only** |
@@ -46,9 +46,12 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
 
     Both tree backends hold out 10% of each fold's training people (strictly by `person_id`) for
     early stopping, keep binary covariates sparse, preserve missing measurement values natively,
-    and save pure JSON/text models without pickle. For time-to-event survival outcomes, use
-    `pg.SurvivalXGBoost` (`method="discrete" | "poisson" | "cox"`) or `pg.SurvivalLightGBM`
-    (`method="discrete" | "poisson"`):
+    and save pure JSON/text models without pickle. By default, binary `XGBoost` and `LightGBM`
+    use prevalence-scaled `min_child_weight="auto"`, `max_bin=64/63`, `reg_lambda` tuning, and a
+    5-fold person-grouped bagged ensemble with out-of-fold Platt recalibration (`bagging_folds=5`,
+    `calibrate="platt"`). For time-to-event survival outcomes, use `pg.SurvivalXGBoost`
+    (`method="cox"` default, or `"dct"` for unexpanded non-proportional hazards, `"discrete"`,
+    `"poisson"`) or `pg.SurvivalLightGBM` (`method="cox"` default, `"discrete"`, `"poisson"`):
 
     ```python
     import prognos as pg

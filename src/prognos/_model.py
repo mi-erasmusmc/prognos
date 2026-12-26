@@ -2206,6 +2206,7 @@ def fit(
                     seed=derive_seed(seed, "fit.final.estimator"),
                     threads=threads,
                     outcome_type=type(final_estimator).outcome_type,
+                    person_ids=person_ids,
                 )
                 final_cache = streamed_final.cache
                 del streamed_final, raw
@@ -2244,6 +2245,7 @@ def fit(
                     seed=derive_seed(seed, "fit.final.estimator"),
                     threads=threads,
                     outcome_type=type(final_estimator).outcome_type,
+                    person_ids=person_ids,
                 )
                 del features
                 final_cache, final_training = preload_cyclops_training(
