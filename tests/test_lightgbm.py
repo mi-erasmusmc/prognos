@@ -758,7 +758,7 @@ def test_lightgbm_eunomia_end_to_end_validate_recalibrate_export_and_report(
     assert len(collected.developments) == 1
 
 
-def test_lightgbm_tier1_parallel_folds_max_bin_float32_and_pre_filter(
+def test_lightgbm_tier1_serial_folds_max_bin_float32_and_pre_filter(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     pytest.importorskip("lightgbm")
@@ -767,7 +767,7 @@ def test_lightgbm_tier1_parallel_folds_max_bin_float32_and_pre_filter(
     import prognos._backends.lightgbm as lgb_mod
     import prognos._fitting as fitting
 
-    # 1. Parallel folds run via ThreadPoolExecutor and match serial predictions
+    # 1. LightGBM keeps CV folds serial (no concurrent C++ threads) even at threads=6
     monkeypatch.setattr(fitting, "_available_memory_bytes", lambda: 64 * 1024**3)
     pool_workers: list[int | None] = []
     orig_pool = fitting.ThreadPoolExecutor
@@ -791,18 +791,18 @@ def test_lightgbm_tier1_parallel_folds_max_bin_float32_and_pre_filter(
         warnings.simplefilter("ignore")
         m_seq = pg.fit(spec, data, partition, seed=11, threads=1)
         assert pool_workers == []
-        m_par = pg.fit(spec, data, partition, seed=11, threads=6)
-        assert pool_workers == [3]
+        m_multi = pg.fit(spec, data, partition, seed=11, threads=6)
+        assert pool_workers == []
 
     p_seq = np.asarray(
         pg.predict(m_seq, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
         dtype=np.float64,
     )
-    p_par = np.asarray(
-        pg.predict(m_par, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
+    p_multi = np.asarray(
+        pg.predict(m_multi, data, rows=partition.test).to_arrow().column("risk").to_numpy(),
         dtype=np.float64,
     )
-    assert np.allclose(p_seq, p_par, rtol=1e-12, atol=1e-12)
+    assert np.allclose(p_seq, p_multi, rtol=1e-12, atol=1e-12)
 
     save_dir = tmp_path / "lgb_tier1"
     m_seq.save(save_dir)

@@ -303,8 +303,8 @@ def test_an_extension_without_fit_says_what_to_write() -> None:
 
 
 def test_tree_tier1_fields_omit_if_default_and_parallel_folds() -> None:
-    assert LightGBM.parallel_folds is True
-    assert SurvivalLightGBM.parallel_folds is True
+    assert LightGBM.parallel_folds is False
+    assert SurvivalLightGBM.parallel_folds is False
 
     enc_xgb_default = _codec.encode(XGBoost())
     for key in ("colsample_bynode", "max_bin", "device"):

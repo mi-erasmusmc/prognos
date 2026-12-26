@@ -526,7 +526,9 @@ class LightGBM(Estimator):
             many trees.
     """
 
-    parallel_folds: ClassVar[bool] = True
+    # LightGBM's C++ library / OpenMP pool is unsafe under concurrent in-process
+    # threads (observed signal crashes and 3x RSS spikes on wide MIMIC matrices).
+    parallel_folds: ClassVar[bool] = False
     validation_fraction: ClassVar[float] = 0.1
 
     n_trees: int | Search[int] = 300
@@ -744,7 +746,9 @@ class SurvivalLightGBM(Estimator):
     """
 
     outcome_type: ClassVar[OutcomeType] = "survival"
-    parallel_folds: ClassVar[bool] = True
+    # LightGBM's C++ library / OpenMP pool is unsafe under concurrent in-process
+    # threads (observed signal crashes and 3x RSS spikes on wide MIMIC matrices).
+    parallel_folds: ClassVar[bool] = False
     validation_fraction: ClassVar[float] = 0.1
 
     method: Literal["discrete", "poisson"] = "discrete"
