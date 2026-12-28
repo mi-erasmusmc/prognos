@@ -54,6 +54,60 @@ model before recalibration.
 
 _RECALIBRATION_FILE = "recalibration.json"
 
+# Concrete pre-Tier-2 defaults for GBDT fields that were added or changed defaults
+# (including fields whose dataclass default became a Search object). Applied ONLY
+# when loading saved models and ONLY for keys absent from model.json["estimator"].
+_LEGACY_ESTIMATOR_DEFAULTS: dict[str, Mapping[str, Any]] = {
+    "XGBoost": {
+        "reg_lambda": 1.0,
+        "colsample_bynode": 1.0,
+        "max_bin": 256,
+        "bagging_folds": 1,
+        "calibrate": "none",
+        "min_child_weight": 1.0,
+        "max_depth": 6,
+        "learning_rate": 0.1,
+    },
+    "LightGBM": {
+        "reg_lambda": 1.0,
+        "max_bin": 255,
+        "bagging_folds": 1,
+        "calibrate": "none",
+        "min_child_weight": 1.0,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+    },
+    "SurvivalXGBoost": {
+        "method": "discrete",
+        "reg_lambda": 1.0,
+        "colsample_bynode": 1.0,
+        "max_bin": 256,
+        "max_depth": 6,
+        "learning_rate": 0.1,
+    },
+    "SurvivalLightGBM": {
+        "method": "discrete",
+        "reg_lambda": 1.0,
+        "max_bin": 255,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+    },
+}
+
+
+def _normalize_legacy_estimator_payload(raw_estimator: dict[str, Any]) -> dict[str, Any]:
+    """Backfill absent pre-Tier-2 GBDT keys with their historical concrete defaults."""
+    est_type = raw_estimator.get("type")
+    if not isinstance(est_type, str):
+        return raw_estimator
+    defaults = _LEGACY_ESTIMATOR_DEFAULTS.get(est_type)
+    if defaults is None:
+        return raw_estimator
+    missing = {key: value for key, value in defaults.items() if key not in raw_estimator}
+    if not missing:
+        return raw_estimator
+    return {**raw_estimator, **missing}
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Adjustment:
@@ -493,7 +547,12 @@ def _read_parts(
                     str(source),
                 )
             )
-        estimator = decode(raw_estimator, Estimator)
+        normalized_estimator = (
+            _normalize_legacy_estimator_payload(raw_estimator)
+            if isinstance(raw_estimator, dict)
+            else raw_estimator
+        )
+        estimator = decode(normalized_estimator, Estimator)
         if estimator.outcome_type != outcome_type:
             raise ValueError(
                 f"model outcome_type {outcome_type!r} does not match estimator "

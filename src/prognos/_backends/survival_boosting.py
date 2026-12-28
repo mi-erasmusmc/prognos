@@ -207,6 +207,64 @@ def _cox_breslow_nll(
     return float(-np.sum(eta_s[order][e_ord] - log_r) / float(n_ev))
 
 
+def _cox_breslow_1d_grad_hess(
+    eta_c: NDArray[np.float64],
+    gamma: float,
+    days: NDArray[np.int64],
+    outcome: NDArray[np.bool_],
+    *,
+    max_day: int,
+    sorted_order: NDArray[np.int64] | None = None,
+) -> tuple[float, float]:
+    """Exact shift-invariant 1D Breslow Cox gradient and Hessian with respect to ``gamma``."""
+    n = eta_c.size
+    if n == 0 or not bool(np.any(outcome)):
+        return 0.0, 0.0
+    scaled = gamma * eta_c
+    shift = float(np.max(scaled))
+    w = np.exp(np.clip(scaled - shift, -50.0, 50.0))
+    w_eta = w * eta_c
+    w_eta2 = w_eta * eta_c
+    ev_f = outcome.astype(np.float64)
+    ev_eta_sum = float(np.sum(eta_c[outcome]))
+
+    if max_day <= _COX_BUCKET_MAX_DAY:
+        sum_w = np.bincount(days, weights=w, minlength=max_day + 1)
+        sum_w1 = np.bincount(days, weights=w_eta, minlength=max_day + 1)
+        sum_w2 = np.bincount(days, weights=w_eta2, minlength=max_day + 1)
+        d_cnt = np.bincount(days, weights=ev_f, minlength=max_day + 1)
+        s0 = np.cumsum(sum_w[::-1])[::-1]
+        s1 = np.cumsum(sum_w1[::-1])[::-1]
+        s2 = np.cumsum(sum_w2[::-1])[::-1]
+        nz = (d_cnt > 0.0) & (s0 > 0.0)
+        mean_eta = s1[nz] / s0[nz]
+        var_eta = np.maximum(s2[nz] / s0[nz] - mean_eta * mean_eta, 0.0)
+        grad_1d = float(np.sum(d_cnt[nz] * mean_eta)) - ev_eta_sum
+        hess_1d = float(np.sum(d_cnt[nz] * var_eta))
+        return grad_1d, max(hess_1d, 0.0)
+
+    order = np.argsort(days, kind="mergesort") if sorted_order is None else sorted_order
+    d_s = days[order]
+    change = np.empty(n + 1, dtype=np.bool_)
+    change[0] = True
+    change[-1] = True
+    change[1:-1] = d_s[1:] != d_s[:-1]
+    starts = np.flatnonzero(change)[:-1]
+    grp_w = np.add.reduceat(w[order], starts)
+    grp_w1 = np.add.reduceat(w_eta[order], starts)
+    grp_w2 = np.add.reduceat(w_eta2[order], starts)
+    grp_d = np.add.reduceat(ev_f[order], starts)
+    s0 = np.cumsum(grp_w[::-1])[::-1]
+    s1 = np.cumsum(grp_w1[::-1])[::-1]
+    s2 = np.cumsum(grp_w2[::-1])[::-1]
+    nz = (grp_d > 0.0) & (s0 > 0.0)
+    mean_eta = s1[nz] / s0[nz]
+    var_eta = np.maximum(s2[nz] / s0[nz] - mean_eta * mean_eta, 0.0)
+    grad_1d = float(np.sum(grp_d[nz] * mean_eta)) - ev_eta_sum
+    hess_1d = float(np.sum(grp_d[nz] * var_eta))
+    return grad_1d, max(hess_1d, 0.0)
+
+
 def _fit_cox_val_calibration(
     days_train: NDArray[np.int64],
     outcome_train: NDArray[np.bool_],
@@ -216,16 +274,19 @@ def _fit_cox_val_calibration(
     eta_val: NDArray[np.float64] | None,
     *,
     max_day: int,
+    fit_slope: bool = True,
 ) -> tuple[float, BaselineHazard]:
     """Fit held-out validation Cox slope and O/E-calibrated smooth Breslow baseline."""
     gamma = 1.0
     if (
-        days_val is not None
+        fit_slope
+        and days_val is not None
         and outcome_val is not None
         and eta_val is not None
         and bool(np.any(outcome_val))
         and float(np.std(eta_val)) > 1e-12
     ):
+        eta_c = eta_val - float(np.mean(eta_val))
         val_max = int(np.max(days_val))
         val_order = (
             None if val_max <= _COX_BUCKET_MAX_DAY else np.argsort(days_val, kind="mergesort")
@@ -233,15 +294,16 @@ def _fit_cox_val_calibration(
         prior_tau = 2.0
         g_cur = 1.0
         for _ in range(6):
-            g_vec, h_vec = _cox_breslow_grad_hess(
-                g_cur * eta_val,
+            g_1d, h_1d = _cox_breslow_1d_grad_hess(
+                eta_c,
+                g_cur,
                 days_val,
                 outcome_val,
                 max_day=val_max,
                 sorted_order=val_order,
             )
-            grad_1d = float(np.dot(g_vec, eta_val)) + prior_tau * (g_cur - 1.0)
-            hess_1d = float(np.dot(h_vec, eta_val * eta_val)) + prior_tau
+            grad_1d = g_1d + prior_tau * (g_cur - 1.0)
+            hess_1d = max(h_1d, 0.0) + prior_tau
             if not math.isfinite(grad_1d) or not math.isfinite(hess_1d) or hess_1d <= 1e-12:
                 break
             step = max(-0.5, min(0.5, grad_1d / hess_1d))
@@ -266,9 +328,16 @@ def _fit_cox_val_calibration(
     ):
         b_days = baseline._days
         b_cum = baseline._cumulative
-        pos = np.searchsorted(b_days, days_val, side="right") - 1
-        h0_val = np.where(pos >= 0, b_cum[np.clip(pos, 0, b_cum.size - 1)], 0.0)
-        exp_val = float(np.sum(np.exp(np.clip(gamma * eta_val, -50.0, 50.0)) * h0_val))
+        idx = np.searchsorted(b_days, days_val, side="right") - 1
+        h0_val = np.where(idx >= 0, b_cum[np.clip(idx, 0, b_cum.size - 1)], 0.0)
+        pos = h0_val > 0.0
+        exp_val = (
+            float(
+                np.sum(np.exp(np.clip(np.log(h0_val[pos]) + gamma * eta_val[pos], -700.0, 700.0)))
+            )
+            if bool(np.any(pos))
+            else 0.0
+        )
         obs_val = float(np.sum(outcome_val))
         if math.isfinite(exp_val) and exp_val > 0.0:
             scale = max(0.25, min(4.0, (obs_val + 0.5) / (exp_val + 0.5)))
@@ -306,7 +375,6 @@ def _build_interval_exposure_events(
     last_bin = np.clip(np.searchsorted(edges, clipped, side="left") - 1, 0, k_bins - 1)
     is_event_in_range = outcome & (days_at_risk <= max_day)
 
-    exposure = np.zeros((n, k_bins), dtype=np.float64)
     events = np.zeros((n, k_bins), dtype=np.float64)
     k_grid = np.arange(k_bins, dtype=np.int64)[None, :]
     full_mask = k_grid < last_bin[:, None]
@@ -635,7 +703,21 @@ def _check_survival_horizons(
                 horizons,
             )
         )
-    hs = tuple(int(h) for h in horizons)
+    items = list(horizons)
+    invalid = [
+        h for h in items if isinstance(h, (bool, np.bool_)) or not isinstance(h, (int, np.integer))
+    ]
+    if invalid:
+        raise DataError(
+            message(
+                f"{estimator_name} horizons must be whole integers.",
+                "Horizon h means by the end of the h-th day at risk; booleans and "
+                "non-integer floats are not valid day horizons.",
+                "Pass positive whole numbers of days, such as horizons=[180, 365].",
+                invalid,
+            )
+        )
+    hs = tuple(int(h) for h in items)
     bad = [h for h in hs if h < 1 or h > max_day]
     if bad:
         raise DataError(
@@ -868,9 +950,9 @@ class SurvivalXGBoostFitted(FittedEstimator):
 
         if self._method == "cox":
             assert self._baseline is not None
-            base_at = self._baseline.at(hs)
             if self._booster is None or self._n_trees == 0:
-                risk = 1.0 - np.exp(-base_at)
+                base_at = self._baseline.at(hs)
+                risk = -np.expm1(-base_at)
                 return np.broadcast_to(risk[None, :], (n_rows, len(hs))).copy()
             eta = (
                 _xgboost_predict_rows(
@@ -878,8 +960,7 @@ class SurvivalXGBoostFitted(FittedEstimator):
                 )
                 * self._cox_slope
             )
-            rel = np.exp(np.clip(eta, -500.0, 500.0))
-            risks = -np.expm1(-rel[:, None] * base_at[None, :])
+            risks = self._baseline.risk(eta, hs)
             return _check_survival_risk_matrix(
                 risks, n_rows, len(hs), estimator_name="SurvivalXGBoost"
             )
@@ -989,7 +1070,7 @@ class SurvivalXGBoostFitted(FittedEstimator):
         return _check_survival_risk_matrix(risks, n_rows, len(hs), estimator_name="SurvivalXGBoost")
 
     def importance(self) -> Mapping[int, float]:
-        if self._booster is None:
+        if self._booster is None or self._n_trees == 0:
             return {}
         from prognos._backends.boosting import _FEATURE_NAME
 
@@ -1372,6 +1453,7 @@ def fit_survival_xgboost(
                         v_out,
                         np.asarray(val_margin, dtype=np.float64),
                         max_day=max_day,
+                        fit_slope=False,
                     )
                     return SurvivalXGBoostFitted(
                         None,
@@ -1410,6 +1492,7 @@ def fit_survival_xgboost(
                 np.asarray(val.outcome, dtype=np.bool_),
                 eta_val,
                 max_day=max_day,
+                fit_slope=train_margin is None,
             )
         else:
             cox_slope, baseline = _fit_cox_val_calibration(
@@ -1423,7 +1506,7 @@ def fit_survival_xgboost(
             max_day=max_day,
             baseline=baseline,
             best_rounds=best_rounds,
-            cox_slope=cox_slope if train_margin is None else 1.0,
+            cox_slope=cox_slope,
         )
 
     if spec.method == "dct":
@@ -1434,7 +1517,14 @@ def fit_survival_xgboost(
             np.sum(y_train, axis=0),
             np.maximum(np.sum(e_train, axis=0), 1.0),
         )
-        beta0 = np.log((np.sum(y_train, axis=0) + 0.5) / (np.sum(e_train, axis=0) + 0.5))
+        total_y = float(np.sum(y_train))
+        total_e = float(np.sum(e_train))
+        rate0 = max((total_y + 0.5) / max(total_e, 1.0), 1e-9)
+        prior_events = 0.5
+        prior_exposure = prior_events / rate0
+        beta0 = np.log(
+            (np.sum(y_train, axis=0) + prior_events) / (np.sum(e_train, axis=0) + prior_exposure)
+        )
         if n_features == 0 or not bool(np.any(y_train > 0.5)):
             return SurvivalXGBoostFitted(
                 None,
@@ -1980,26 +2070,56 @@ def load_survival_xgboost(directory: str | os.PathLike[str]) -> SurvivalXGBoostF
         k_bins = edges.size - 1
         raw_u = header.get("dct_basis")
         raw_b0 = header.get("base_log_hazards")
+
+        def _is_finite_real(value: object) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            )
+
+        row_len = (
+            len(raw_u[0]) if isinstance(raw_u, list) and raw_u and isinstance(raw_u[0], list) else 0
+        )
         if (
             not isinstance(raw_u, list)
             or len(raw_u) != k_bins
-            or not all(isinstance(row, list) and len(row) >= 1 for row in raw_u)
+            or row_len < 1
+            or not all(
+                isinstance(row, list)
+                and len(row) == row_len
+                and all(_is_finite_real(v) for v in row)
+                for row in raw_u
+            )
             or not isinstance(raw_b0, list)
             or len(raw_b0) != k_bins
+            or not all(_is_finite_real(v) for v in raw_b0)
         ):
             raise DataError(
                 message(
                     "The saved DCT SurvivalXGBoost header has invalid basis metadata.",
-                    "dct_basis and base_log_hazards must match the number of intervals.",
+                    "dct_basis and base_log_hazards must be finite numeric arrays matching "
+                    "the number of intervals.",
                     "Load an unmodified model directory written by Model.save.",
                     str(source),
                 )
             )
-        dct_basis = np.asarray(raw_u, dtype=np.float64)
-        base_log_hazards = np.asarray(raw_b0, dtype=np.float64)
+        try:
+            dct_basis = np.asarray(raw_u, dtype=np.float64)
+            base_log_hazards = np.asarray(raw_b0, dtype=np.float64)
+        except (TypeError, ValueError) as error:
+            raise DataError(
+                message(
+                    "The saved DCT SurvivalXGBoost header has invalid basis metadata.",
+                    f"Could not convert dct_basis or base_log_hazards to float arrays: {error}.",
+                    "Load an unmodified model directory written by Model.save.",
+                    str(source),
+                )
+            ) from error
         if (
             dct_basis.ndim != 2
-            or dct_basis.shape[0] != k_bins
+            or dct_basis.shape != (k_bins, row_len)
+            or base_log_hazards.shape != (k_bins,)
             or not bool(np.all(np.isfinite(dct_basis)))
             or not bool(np.all(np.isfinite(base_log_hazards)))
         ):
@@ -2291,6 +2411,15 @@ def _build_pp_lightgbm_dataset_pair(
             chunk_rows=chunk_rows,
             n_dense_sample_cols=2,
         )
+        # LGBM_DatasetCreateByReference allocates a zero-filled C++ weight buffer when the
+        # reference dataset carries weights, and lgb.Dataset.set_weight(ones) is a no-op
+        # (LightGBM drops all-ones arrays without clearing the C++ buffer). Explicitly clear
+        # the C++ weight field when validation is unweighted or all-ones.
+        if train_plan.weight is not None and (
+            val_plan.weight is None or bool(np.all(val_plan.weight == 1.0))
+        ):
+            dval.set_field("weight", None)
+            dval.weight = None
     return dtrain, dval, feature_perm
 
 
@@ -2424,9 +2553,9 @@ class SurvivalLightGBMFitted(FittedEstimator):
 
         if self._method == "cox":
             assert self._baseline is not None
-            base_at = self._baseline.at(hs)
             if self._booster is None or self._n_trees == 0:
-                risk = 1.0 - np.exp(-base_at)
+                base_at = self._baseline.at(hs)
+                risk = -np.expm1(-base_at)
                 return np.broadcast_to(risk[None, :], (n_rows, len(hs))).copy()
             eta = (
                 _lightgbm_predict_rows(
@@ -2439,8 +2568,7 @@ class SurvivalLightGBMFitted(FittedEstimator):
                 )
                 * self._cox_slope
             )
-            rel = np.exp(np.clip(eta, -500.0, 500.0))
-            risks = -np.expm1(-rel[:, None] * base_at[None, :])
+            risks = self._baseline.risk(eta, hs)
             return _check_survival_risk_matrix(
                 risks, n_rows, len(hs), estimator_name="SurvivalLightGBM"
             )
@@ -2836,6 +2964,7 @@ def fit_survival_lightgbm(
             "objective": _lgb_cox_obj,
             "metric": "None",
             "boosting_type": "gbdt",
+            "max_delta_step": 1.0,
             "num_leaves": int(spec.num_leaves),
             "max_depth": -1 if spec.max_depth is None else int(spec.max_depth),
             "learning_rate": float(spec.learning_rate),
@@ -2917,6 +3046,7 @@ def fit_survival_lightgbm(
                         v_out,
                         np.asarray(val_init_score, dtype=np.float64),
                         max_day=max_day,
+                        fit_slope=False,
                     )
                     return SurvivalLightGBMFitted(
                         None,
@@ -2962,6 +3092,7 @@ def fit_survival_lightgbm(
                 np.asarray(val.outcome, dtype=np.bool_),
                 eta_val,
                 max_day=max_day,
+                fit_slope=train_init_score is None,
             )
         else:
             cox_slope, baseline = _fit_cox_val_calibration(
@@ -2976,7 +3107,7 @@ def fit_survival_lightgbm(
             baseline=baseline,
             best_rounds=best_rounds,
             feature_perm=feature_perm,
-            cox_slope=cox_slope if train_init_score is None else 1.0,
+            cox_slope=cox_slope,
             zero_as_missing_labs=zero_as_missing_labs,
         )
 

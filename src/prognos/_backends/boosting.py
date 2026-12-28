@@ -52,6 +52,7 @@ __all__ = [
     "_save_tree_covariates",
     "_sigmoid_margin",
     "_take_feature_rows",
+    "_validate_residual_margins",
     "_validate_tree_predict",
     "_validate_tree_training",
     "boosting_fold_cache",
@@ -363,18 +364,25 @@ def boosting_fold_cache(
     prepared: dict[Any, Any] | None = None,
     *,
     max_entries: int = 8,
+    max_prepared: int | None = None,
 ) -> Generator[None, None, None]:
     """Cache prepared CSRs, ``QuantileDMatrix``, and validation ``DMatrix`` objects in a fold."""
     previous = getattr(_BOOSTING_CACHE, "entries", None)
     previous_prepared = getattr(_BOOSTING_CACHE, "prepared", None)
     previous_max = getattr(_BOOSTING_CACHE, "max_entries", 8)
+    previous_max_prepared = getattr(_BOOSTING_CACHE, "max_prepared", 16)
     owned_entries = entries is None
     owned_prepared = prepared is None
     cache: dict[Any, Any] = {} if entries is None else entries
     prep: dict[Any, Any] = {} if prepared is None else prepared
+    eff_max_entries = max(1, int(max_entries))
+    eff_max_prepared = (
+        max(16, 2 * eff_max_entries) if max_prepared is None else max(1, int(max_prepared))
+    )
     _BOOSTING_CACHE.entries = cache
     _BOOSTING_CACHE.prepared = prep
-    _BOOSTING_CACHE.max_entries = max(1, int(max_entries))
+    _BOOSTING_CACHE.max_entries = eff_max_entries
+    _BOOSTING_CACHE.max_prepared = eff_max_prepared
     try:
         yield
     finally:
@@ -385,10 +393,13 @@ def boosting_fold_cache(
         _BOOSTING_CACHE.entries = previous
         _BOOSTING_CACHE.prepared = previous_prepared
         _BOOSTING_CACHE.max_entries = previous_max
+        _BOOSTING_CACHE.max_prepared = previous_max_prepared
 
 
-def _prepare_csr_cached(features: Features) -> csr_array:
+def _prepare_csr_cached(features: Features, *, use_cache: bool = True) -> csr_array:
     """Return ``_prepare_csr(features)``, cached per thread during one CV fold."""
+    if not use_cache:
+        return _prepare_csr(features)
     prepared_cache: dict[tuple[int, int, int], tuple[csr_array, Features]] | None = getattr(
         _BOOSTING_CACHE, "prepared", None
     )
@@ -399,6 +410,10 @@ def _prepare_csr_cached(features: Features) -> csr_array:
     if cached is not None and cached[1] is features:
         return cached[0]
     matrix = _prepare_csr(features)
+    max_prepared = max(1, int(getattr(_BOOSTING_CACHE, "max_prepared", 16)))
+    if key not in prepared_cache:
+        while len(prepared_cache) >= max_prepared:
+            prepared_cache.pop(next(iter(prepared_cache)))
     prepared_cache[key] = (matrix, features)
     return matrix
 
@@ -858,6 +873,7 @@ def _xgboost_predict_rows(
     *,
     n_trees: int,
     output_margin: bool = False,
+    use_cache: bool = True,
 ) -> NDArray[np.float64]:
     """Run ``inplace_predict``, chunking rows automatically when dense fills exceed 50M cells."""
     fill_mask, drop_zero = _xgboost_fill_masks(features)
@@ -874,7 +890,7 @@ def _xgboost_predict_rows(
         )
     predict_type = "margin" if output_margin else "value"
     if int(features.n_rows) * int(fill_cols.size) <= _MAX_DENSE_ZERO_ELEMENTS:
-        prepared = _prepare_csr_cached(features)
+        prepared = _prepare_csr_cached(features, use_cache=use_cache)
         return np.asarray(
             booster.inplace_predict(
                 prepared,
@@ -1006,6 +1022,17 @@ def _validate_tree_training(
                 (training.outcome.shape, training.features.n_rows),
             )
         )
+    if training.person_ids is not None:
+        pids = np.asarray(training.person_ids)
+        if pids.ndim != 1 or pids.shape != (training.outcome.size,):
+            raise DataError(
+                message(
+                    "The person_ids and outcome arrays have different shapes.",
+                    "When provided, person_ids must be 1D with one entry per training row.",
+                    "Pass 1D person_ids matching the rows of training.features.",
+                    (pids.shape, training.outcome.size),
+                )
+            )
     if not training.outcome.any() or bool(training.outcome.all()):
         raise DataError(
             message(
@@ -1027,6 +1054,17 @@ def _validate_tree_training(
                     (val.outcome.shape, val.features.n_rows),
                 )
             )
+        if val.person_ids is not None:
+            val_pids = np.asarray(val.person_ids)
+            if val_pids.ndim != 1 or val_pids.shape != (val.outcome.size,):
+                raise DataError(
+                    message(
+                        "The validation person_ids and outcome arrays have different shapes.",
+                        "When provided, validation person_ids must be 1D with one entry per row.",
+                        "Pass 1D person_ids matching training.validation.features.",
+                        (val_pids.shape, val.outcome.size),
+                    )
+                )
         if val.features.shape[1] != training.features.shape[1] or not np.array_equal(
             _covariate_ids(val.features), covariate_ids
         ):
@@ -1039,6 +1077,112 @@ def _validate_tree_training(
                 )
             )
     return covariate_ids
+
+
+def _validate_residual_vector(
+    values: Any,
+    *,
+    expected_len: int,
+    name: str,
+    estimator_name: str,
+) -> NDArray[np.float64]:
+    raw = np.asarray(values)
+    if np.issubdtype(raw.dtype, np.bool_):
+        raise DataError(
+            message(
+                f"{estimator_name} received a boolean {name} array.",
+                f"{name} must be a 1D array of finite floating-point log-odds margins.",
+                f"Pass a 1D float array of length {expected_len} for {name}.",
+                str(raw.dtype),
+            )
+        )
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise DataError(
+            message(
+                f"{estimator_name} received a non-numeric {name} array.",
+                f"{name} must be a 1D array of finite floating-point log-odds margins.",
+                f"Pass a 1D float array of length {expected_len} for {name}.",
+                str(error),
+            )
+        ) from error
+    if arr.ndim != 1 or arr.shape != (expected_len,):
+        raise DataError(
+            message(
+                f"{estimator_name} {name} length does not match the number of rows.",
+                f"{name} must be a 1D array of length {expected_len}, got shape {arr.shape}.",
+                f"Align {name} with the rows of the feature matrix.",
+                {"expected": expected_len, "shape": arr.shape},
+            )
+        )
+    if arr.size and not bool(np.all(np.isfinite(arr))):
+        raise DataError(
+            message(
+                f"{estimator_name} {name} contains non-finite values.",
+                f"All entries in {name} must be finite numbers (no NaN or +/-inf).",
+                f"Clean or clip non-finite values in {name} before fitting.",
+                "non-finite",
+            )
+        )
+    return arr
+
+
+def _validate_residual_margins(
+    training: TrainingData,
+    train_offset: NDArray[np.float64] | None,
+    val_offset: NDArray[np.float64] | None,
+    *,
+    train_name: str,
+    val_name: str,
+    estimator_name: str,
+) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None]:
+    """Validate optional residual boosting offset vectors for training and validation."""
+    if train_offset is None:
+        if val_offset is not None:
+            raise DataError(
+                message(
+                    f"{estimator_name} received {val_name} without {train_name}.",
+                    f"{val_name} can only be provided together with {train_name}.",
+                    f"Pass both {train_name} and {val_name}, or omit both.",
+                    val_name,
+                )
+            )
+        return None, None
+    tr_arr = _validate_residual_vector(
+        train_offset,
+        expected_len=int(training.outcome.size),
+        name=train_name,
+        estimator_name=estimator_name,
+    )
+    if training.validation is not None:
+        if val_offset is None:
+            raise DataError(
+                message(
+                    f"{estimator_name} requires {val_name} when {train_name} and validation data "
+                    "are both provided.",
+                    "Early-stopping validation requires an aligned residual offset vector.",
+                    f"Pass {val_name} with length {int(training.validation.outcome.size)}.",
+                    val_name,
+                )
+            )
+        va_arr = _validate_residual_vector(
+            val_offset,
+            expected_len=int(training.validation.outcome.size),
+            name=val_name,
+            estimator_name=estimator_name,
+        )
+        return tr_arr, va_arr
+    if val_offset is not None:
+        raise DataError(
+            message(
+                f"{estimator_name} received {val_name} without validation data.",
+                f"{val_name} is only valid when training.validation is provided.",
+                f"Omit {val_name} when training.validation is None.",
+                val_name,
+            )
+        )
+    return tr_arr, None
 
 
 def _load_tree_header(
@@ -1109,6 +1253,8 @@ def _load_tree_header(
             )
         ) from error
     if n_feat == 0:
+        if constant_risk is None and n_tr == 0:
+            return source, n_feat, n_tr, None, ids
         if (
             not isinstance(constant_risk, (int, float))
             or isinstance(constant_risk, bool)
@@ -1155,6 +1301,16 @@ def _resolve_min_child_weight(
     return max(1.0, min(25.0, 0.1 * n) * prev * (1.0 - prev))
 
 
+def _expit(z: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Overflow-safe logistic sigmoid without clipping the input."""
+    out = np.empty_like(z, dtype=np.float64)
+    pos = z >= 0.0
+    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+    ez = np.exp(z[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+
+
 def _sigmoid_margin(margin: NDArray[np.float64]) -> NDArray[np.float64]:
     """Numerically stable logistic sigmoid on log-odds margins."""
     clipped = np.clip(margin, -50.0, 50.0)
@@ -1170,15 +1326,54 @@ def _fit_platt_intercept_only(
     lam: float = 1e-6,
 ) -> float:
     """Fit 1-parameter Platt intercept ``a`` holding slope ``b`` fixed."""
-    a = 0.0
-    for _ in range(40):
-        z = np.clip(a + slope * margin, -50.0, 50.0)
-        p = 1.0 / (1.0 + np.exp(-z))
+    bm = slope * margin
+    prev = float(np.clip(np.mean(y), 1e-6, 1.0 - 1e-6))
+    a0 = float(math.log(prev / (1.0 - prev)) - float(np.mean(bm)))
+    if not math.isfinite(a0):
+        a0 = 0.0
+
+    def _obj(aa: float) -> float:
+        z = aa + bm
+        return float(np.mean(np.logaddexp(0.0, z) - y * z)) + 0.5 * lam * aa * aa
+
+    a = a0
+    cur_obj = _obj(a)
+    zero_obj = _obj(0.0)
+    if not math.isfinite(cur_obj) or (math.isfinite(zero_obj) and zero_obj < cur_obj):
+        a = 0.0
+        cur_obj = zero_obj
+
+    for _ in range(80):
+        z = a + bm
+        p = _expit(z)
         g = float(np.mean(p - y)) + lam * a
-        h = float(np.mean(np.maximum(p * (1.0 - p), 1e-12))) + lam
-        step = g / h
-        a -= step
-        if abs(step) < 1e-10:
+        if not math.isfinite(g) or abs(g) < 1e-12:
+            break
+        h = float(np.mean(p * (1.0 - p))) + lam
+        if not math.isfinite(h) or h <= 0.0:
+            break
+        delta = float(np.clip(g / h, -20.0, 20.0))
+        if abs(delta) < 1e-12:
+            break
+        alpha = 1.0
+        accepted = False
+        g_dot_d = g * delta
+        for _ in range(40):
+            cand_a = a - alpha * delta
+            cand_obj = _obj(cand_a)
+            if math.isfinite(cand_obj) and cand_obj <= cur_obj - 1e-4 * alpha * g_dot_d:
+                a, cur_obj = cand_a, cand_obj
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            cand_a = a - alpha * delta
+            cand_obj = _obj(cand_a)
+            if math.isfinite(cand_obj) and cand_obj < cur_obj:
+                a, cur_obj = cand_a, cand_obj
+            else:
+                break
+        if abs(alpha * delta) < 1e-10:
             break
     return float(a)
 
@@ -1207,7 +1402,7 @@ def _fit_platt_2param(
     lam = 1e-6
 
     def _raw_loss(aa: float, bb: float) -> float:
-        z = np.clip(aa + bb * m, -50.0, 50.0)
+        z = aa + bb * m
         return float(np.mean(np.logaddexp(0.0, z) - y * z))
 
     def _pen_loss(aa: float, bb: float) -> float:
@@ -1216,9 +1411,9 @@ def _fit_platt_2param(
     a, b = 0.0, 1.0
     base_raw = _raw_loss(0.0, 1.0)
     cur_obj = _pen_loss(a, b)
-    for _ in range(50):
-        z = np.clip(a + b * m, -50.0, 50.0)
-        p = 1.0 / (1.0 + np.exp(-z))
+    for _ in range(60):
+        z = a + b * m
+        p = _expit(z)
         r = p - y
         w = np.maximum(p * (1.0 - p), 1e-12)
         g_a = float(np.mean(r)) + lam * a
@@ -1233,18 +1428,34 @@ def _fit_platt_2param(
         db = (-h_ab * g_a + h_aa * g_b) / det
         if not (math.isfinite(da) and math.isfinite(db)):
             break
+        max_delta = max(abs(da), abs(db))
+        if max_delta > 50.0:
+            scale = 50.0 / max_delta
+            da *= scale
+            db *= scale
+        directional = g_a * da + g_b * db
+        if not math.isfinite(directional) or directional <= 0.0:
+            break
         step = 1.0
         accepted = False
-        for _ in range(25):
+        for _ in range(40):
             cand_a = a - step * da
             cand_b = b - step * db
             cand_obj = _pen_loss(cand_a, cand_b)
-            if math.isfinite(cand_obj) and cand_obj <= cur_obj:
+            if math.isfinite(cand_obj) and cand_obj <= cur_obj - 1e-4 * step * directional:
                 a, b, cur_obj = cand_a, cand_b, cand_obj
                 accepted = True
                 break
             step *= 0.5
-        if not accepted or max(abs(step * da), abs(step * db)) < 1e-10:
+        if not accepted:
+            cand_a = a - step * da
+            cand_b = b - step * db
+            cand_obj = _pen_loss(cand_a, cand_b)
+            if math.isfinite(cand_obj) and cand_obj < cur_obj:
+                a, b, cur_obj = cand_a, cand_b, cand_obj
+            else:
+                break
+        if max(abs(step * da), abs(step * db)) < 1e-10:
             break
 
     if not (math.isfinite(a) and math.isfinite(b)):
@@ -1255,7 +1466,11 @@ def _fit_platt_2param(
     elif b > 20.0:
         b = 20.0
         a = _fit_platt_intercept_only(m, y, b, lam=lam)
-    if not (math.isfinite(a) and math.isfinite(b)) or _raw_loss(a, b) > base_raw + 1e-12:
+    final_raw = _raw_loss(a, b)
+    if (
+        not (math.isfinite(a) and math.isfinite(b) and math.isfinite(final_raw))
+        or final_raw > base_raw + 1e-12
+    ):
         return 0.0, 1.0
     return float(a), float(b)
 
@@ -1407,11 +1622,12 @@ def _parse_tree_ensemble_metadata(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
                 for v in raw_platt
             )
+            or float(raw_platt[1]) <= 0.0
         ):
             raise DataError(
                 message(
                     f"The saved {estimator_name} Platt calibration parameters are invalid.",
-                    "platt must be a pair [intercept, slope] of finite numbers.",
+                    "platt must be a pair [intercept, slope] of finite numbers with slope > 0.",
                     "Load an unmodified model directory written by Model.save.",
                     raw_platt,
                 )
@@ -1485,7 +1701,7 @@ class BoostingFitted(FittedEstimator):
         """Fitted Platt ``(intercept, slope)`` on averaged margins, or ``None``."""
         return self._platt
 
-    def predict_margin(self, features: Features) -> NDArray[np.float64]:
+    def predict_margin(self, features: Features, *, use_cache: bool = True) -> NDArray[np.float64]:
         """Return log-odds margin predictions (Platt-calibrated when enabled)."""
         _validate_tree_predict(features, self._covariate_ids, estimator_name="XGBoost")
         if features.n_rows == 0:
@@ -1501,6 +1717,7 @@ class BoostingFitted(FittedEstimator):
                 features,
                 n_trees=self._fold_n_trees[0],
                 output_margin=True,
+                use_cache=use_cache,
             )
         else:
             margin = np.zeros(features.n_rows, dtype=np.float64)
@@ -1508,7 +1725,13 @@ class BoostingFitted(FittedEstimator):
             for booster, nt in zip(self._boosters, self._fold_n_trees, strict=True):
                 if nt > 0:
                     margin += (
-                        _xgboost_predict_rows(booster, features, n_trees=nt, output_margin=True)
+                        _xgboost_predict_rows(
+                            booster,
+                            features,
+                            n_trees=nt,
+                            output_margin=True,
+                            use_cache=use_cache,
+                        )
                         * scale
                     )
         if self._platt is not None:
@@ -1655,6 +1878,28 @@ def _fit_single_boosting(
     ):
         dtrain, dval = cached[0], cached[1]
     else:
+        tr_m32 = None if train_margin is None else np.asarray(train_margin, dtype=np.float32)
+        if tr_m32 is not None and tr_m32.size and not bool(np.all(np.isfinite(tr_m32))):
+            raise DataError(
+                message(
+                    "XGBoost train_margin overflows float32.",
+                    "XGBoost base_margin values must remain finite in float32.",
+                    "Clip extreme train_margin values before fitting.",
+                    "float32-overflow",
+                )
+            )
+        va_m32 = (
+            None if val is None or val_margin is None else np.asarray(val_margin, dtype=np.float32)
+        )
+        if va_m32 is not None and va_m32.size and not bool(np.all(np.isfinite(va_m32))):
+            raise DataError(
+                message(
+                    "XGBoost val_margin overflows float32.",
+                    "XGBoost base_margin values must remain finite in float32.",
+                    "Clip extreme val_margin values before fitting.",
+                    "float32-overflow",
+                )
+            )
         dtrain, dval = _build_xgboost_matrices(
             xgb,
             training.features,
@@ -1663,10 +1908,8 @@ def _fit_single_boosting(
             val.outcome.astype(np.float32) if val is not None else None,
             nthread=nthread,
             max_bin=max_bin,
-            train_margin=(
-                None if train_margin is None else np.asarray(train_margin, dtype=np.float32)
-            ),
-            val_margin=None if val_margin is None else np.asarray(val_margin, dtype=np.float32),
+            train_margin=tr_m32,
+            val_margin=va_m32,
         )
         if cache is not None:
             while len(cache) >= max_entries:
@@ -1792,6 +2035,14 @@ def fit_boosting(
             "colsample_bynode",
         ),
     )
+    train_margin_arr, val_margin_arr = _validate_residual_margins(
+        training,
+        train_margin,
+        val_margin,
+        train_name="train_margin",
+        val_name="val_margin",
+        estimator_name="XGBoost",
+    )
     assert not isinstance(spec.min_child_weight, Search)
     n_features = covariate_ids.size
     if n_features == 0:
@@ -1805,15 +2056,15 @@ def fit_boosting(
         )
 
     has_val = training.validation is not None and training.validation.features.n_rows > 0
-    if has_val or train_margin is not None or spec.bagging_folds < 2:
+    if has_val or train_margin_arr is not None or spec.bagging_folds < 2:
         mcw = _resolve_min_child_weight(spec.min_child_weight, training.outcome)
         return _fit_single_boosting(
             spec,
             training,
             covariate_ids=covariate_ids,
             min_child_weight=mcw,
-            train_margin=train_margin,
-            val_margin=val_margin,
+            train_margin=train_margin_arr,
+            val_margin=val_margin_arr,
             allow_zero_trees=allow_zero_trees,
             use_cache=True,
         )
@@ -1889,7 +2140,7 @@ def fit_boosting(
         )
         del bag_td
         oof_features = _take_feature_rows(training.features, val_idx)
-        oof_margin[val_idx] = fitted_bag.predict_margin(oof_features)
+        oof_margin[val_idx] = fitted_bag.predict_margin(oof_features, use_cache=False)
         del oof_features
         assert fitted_bag._booster is not None
         boosters.append(fitted_bag._booster)

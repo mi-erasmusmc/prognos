@@ -466,7 +466,11 @@ def _split_validation_rows(
 ) -> TrainingData:
     """Set aside person-level validation rows for early stopping when requested."""
     if fraction <= 0:
-        return base_training
+        return (
+            base_training
+            if base_training.person_ids is not None
+            else dataclasses.replace(base_training, person_ids=fitting_persons)
+        )
     keep, aside = _set_aside(
         fitting_persons,
         fraction,
@@ -474,12 +478,17 @@ def _split_validation_rows(
         outcome=fitting_outcome,
     )
     if aside.size == 0:
-        return base_training
+        return (
+            base_training
+            if base_training.person_ids is not None
+            else dataclasses.replace(base_training, person_ids=fitting_persons)
+        )
     return dataclasses.replace(
         base_training,
         features=take_rows(fit_features, keep),
         outcome=fitting_outcome[keep],
         days_at_risk=fitting_days[keep],
+        person_ids=fitting_persons[keep],
         validation=TrainingData(
             features=take_rows(fit_features, aside),
             outcome=fitting_outcome[aside],
@@ -488,6 +497,7 @@ def _split_validation_rows(
             seed=base_training.seed,
             threads=fold_threads,
             outcome_type=base_training.outcome_type,
+            person_ids=fitting_persons[aside],
         ),
     )
 
@@ -893,6 +903,7 @@ def cross_validate(
                 seed=estimator_seed,
                 threads=fold_threads,
                 outcome_type=cv_outcome_type,
+                person_ids=person_ids[fitting],
             )
             fold_cache = streamed.cache
             del streamed
@@ -1003,6 +1014,7 @@ def cross_validate(
                 seed=derive_seed(seed, f"{step}.preprocessing"),
                 threads=fold_threads,
                 outcome_type=cv_outcome_type,
+                person_ids=person_ids[fitting],
             ),
         )
         base_training = TrainingData(
@@ -1013,6 +1025,7 @@ def cross_validate(
             seed=estimator_seed,
             threads=fold_threads,
             outcome_type=cv_outcome_type,
+            person_ids=person_ids[fitting],
         )
 
         if len(options) == 1:
@@ -1504,6 +1517,7 @@ def auto_search_variance(
                 seed=derive_seed(seed, f"{step}.estimator"),
                 threads=fold_threads,
                 outcome_type=type(estimator).outcome_type,
+                person_ids=person_ids[fitting],
             )
             cache = streamed.cache
             fold_start = streamed.start_variance
@@ -1536,6 +1550,7 @@ def auto_search_variance(
                 seed=derive_seed(seed, f"{step}.preprocessing"),
                 threads=fold_threads,
                 outcome_type=est_outcome_type,
+                person_ids=person_ids[fitting],
             ),
         )
         base_training = TrainingData(
@@ -1546,6 +1561,7 @@ def auto_search_variance(
             seed=derive_seed(seed, f"{step}.estimator"),
             threads=fold_threads,
             outcome_type=est_outcome_type,
+            person_ids=person_ids[fitting],
         )
         training = _split_validation_rows(
             base_training,

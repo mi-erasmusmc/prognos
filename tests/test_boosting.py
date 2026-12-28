@@ -1419,3 +1419,236 @@ def test_xgboost_tier2_defaults_bagging_platt_and_auto_mcw(tmp_path: Path) -> No
     assert isinstance(tiny_fit, BoostingFitted)
     assert tiny_fit.n_bags == 1
     assert np.all(np.isfinite(tiny_fit.predict_risk(tiny_feats)))
+
+
+def test_platt_rare_outcome_clamped_slope_converges_without_oscillation() -> None:
+    """Rare-outcome under-dispersed margins hitting slope=20 converge cleanly on intercept."""
+    from prognos._backends.boosting import (
+        _expit,
+        _fit_platt_2param,
+        _fit_platt_intercept_only,
+    )
+
+    rng = np.random.default_rng(7)
+    n = 20_000
+    x = rng.normal(0.0, 1.0, size=n)
+    # True prevalence ~ 1%, strong signal; raw margin is under-dispersed around -4.6
+    # so true slope is 30 > 20 upper clamp.
+    raw_m = -4.6 + 0.1 * x
+    true_logit = -7.8 + 3.0 * x
+    y = rng.random(n) < _expit(true_logit)
+    y_f = y.astype(np.float64)
+    assert 0.005 < float(np.mean(y_f)) < 0.02
+
+    a_hat, b_hat = _fit_platt_2param(raw_m, y)
+    assert b_hat == pytest.approx(20.0, abs=1e-12)
+    assert (a_hat, b_hat) != (0.0, 1.0)
+    assert np.isfinite(a_hat) and abs(a_hat) > 50.0
+
+    def _logloss(z: np.ndarray) -> float:
+        return float(np.mean(np.logaddexp(0.0, z) - y_f * z))
+
+    base_loss = _logloss(raw_m)
+    cal_z = a_hat + b_hat * raw_m
+    cal_loss = _logloss(cal_z)
+    assert cal_loss < base_loss - 1e-3
+    # Calibrated mean probability matches observed prevalence closely.
+    assert abs(float(np.mean(_expit(cal_z))) - float(np.mean(y_f))) < 1e-3
+
+    # Direct 1-param intercept fit at slope=20 matches and does not oscillate.
+    a_direct = _fit_platt_intercept_only(raw_m, y_f, 20.0)
+    assert a_direct == pytest.approx(a_hat, rel=1e-6, abs=1e-6)
+    g_at_opt = float(np.mean(_expit(a_direct + 20.0 * raw_m) - y_f)) + 1e-6 * a_direct
+    assert abs(g_at_opt) < 1e-6
+
+
+def test_xgboost_bagging_fold_cache_no_oof_leak_and_prepared_cap() -> None:
+    """Bagged XGBoost must not leak ephemeral oof_features into shared prepared cache."""
+    pytest.importorskip("xgboost")
+    from prognos._backends.boosting import boosting_fold_cache, fit_boosting
+    from prognos.extend import TrainingData
+
+    data = _synthetic_prediction_data(n=180, seed=5, with_measurement=True)
+    row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+    person_ids = np.asarray(data.population.column("person_id").to_numpy(), dtype=np.int64)
+    outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.bool_)
+    days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+    feats = Features.from_csr(
+        data.covariate_data.to_csr(), data.covariate_data.reference, row_ids=row_ids
+    )
+    td = TrainingData(
+        features=feats,
+        outcome=outcome,
+        days_at_risk=days,
+        person_ids=person_ids,
+        validation=None,
+        seed=5,
+        threads=1,
+    )
+    spec = pg.XGBoost(
+        n_trees=8,
+        max_depth=2,
+        learning_rate=0.2,
+        reg_lambda=1.0,
+        bagging_folds=3,
+        calibrate="platt",
+    )
+    shared_entries: dict[Any, Any] = {}
+    shared_prepared: dict[Any, Any] = {}
+    with boosting_fold_cache(entries=shared_entries, prepared=shared_prepared, max_prepared=2):
+        fitted = fit_boosting(spec, td)
+        assert len(shared_prepared) == 0
+        assert len(shared_entries) == 0
+
+        # Defense-in-depth FIFO cap bounds prepared cache on distinct Features objects.
+        f1 = Features.from_csr(feats.to_csr(), feats.reference, row_ids=row_ids)
+        f2 = Features.from_csr(feats.to_csr(), feats.reference, row_ids=row_ids)
+        f3 = Features.from_csr(feats.to_csr(), feats.reference, row_ids=row_ids)
+        fitted.predict_risk(f1)
+        fitted.predict_risk(f2)
+        assert len(shared_prepared) == 2
+        fitted.predict_risk(f3)
+        assert len(shared_prepared) == 2
+        keys = set(shared_prepared.keys())
+        assert (id(f1), f1.n_rows, f1.shape[1]) not in keys
+        assert (id(f3), f3.n_rows, f3.shape[1]) in keys
+
+
+def test_xgboost_zero_feature_allow_zero_trees_roundtrip_and_guards(tmp_path: Path) -> None:
+    """Verify n_features=0 + allow_zero_trees save/load, residual hooks, person_ids, and platt."""
+    pytest.importorskip("xgboost")
+    from prognos._backends.boosting import fit_boosting, load_boosting
+    from prognos.extend import TrainingData
+
+    data = _synthetic_prediction_data(n=80, seed=11)
+    row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+    outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.bool_)
+    days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+    ref = data.covariate_data.reference
+    empty_ref = ref.slice(0, 0)
+    empty_feats = Features.from_csr(
+        csr_array((80, 0), dtype=np.float32), empty_ref, row_ids=row_ids
+    )
+    spec = pg.XGBoost(
+        n_trees=5,
+        max_depth=2,
+        learning_rate=0.1,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    )
+
+    # 1. n_features == 0 with allow_zero_trees=True save/load round-trip.
+    z_fit = fit_boosting(
+        spec,
+        TrainingData(
+            features=empty_feats,
+            outcome=outcome,
+            days_at_risk=days,
+            validation=None,
+            seed=0,
+            threads=1,
+        ),
+        allow_zero_trees=True,
+    )
+    assert z_fit.n_trees == 0
+    z_dir = tmp_path / "xgb_zero_feat_zero_trees"
+    z_fit.save(z_dir)
+    z_loaded = load_boosting(z_dir)
+    assert z_loaded.n_trees == 0
+    assert np.all(z_loaded.predict_margin(empty_feats) == 0.0)
+    assert np.all(z_loaded.predict_risk(empty_feats) == 0.5)
+    assert z_loaded.importance() == {}
+
+    # n_features == 0 with n_trees > 0 and constant_risk=None is still refused.
+    bad_const = tmp_path / "xgb_zero_feat_null_risk"
+    z_fit.save(bad_const)
+    hdr = json.loads((bad_const / "estimator.json").read_text())
+    hdr["n_trees"] = 1
+    (bad_const / "estimator.json").write_text(json.dumps(hdr))
+    with pytest.raises(DataError, match="invalid risk"):
+        load_boosting(bad_const)
+
+    # 2. Residual hook validation (train_margin / val_margin).
+    feats = Features.from_csr(data.covariate_data.to_csr(), ref, row_ids=row_ids)
+    f_tr = Features.from_csr(data.covariate_data.to_csr()[:60], ref, row_ids=row_ids[:60])
+    f_va = Features.from_csr(data.covariate_data.to_csr()[60:], ref, row_ids=row_ids[60:])
+    td_no_val = TrainingData(
+        features=feats, outcome=outcome, days_at_risk=days, validation=None, seed=0, threads=1
+    )
+    td_val = TrainingData(
+        features=f_va,
+        outcome=outcome[60:],
+        days_at_risk=days[60:],
+        validation=None,
+        seed=0,
+        threads=1,
+    )
+    td_with_val = TrainingData(
+        features=f_tr,
+        outcome=outcome[:60],
+        days_at_risk=days[:60],
+        validation=td_val,
+        seed=0,
+        threads=1,
+    )
+    with pytest.raises(DataError, match="val_margin"):
+        fit_boosting(spec, td_with_val, val_margin=np.zeros(20))
+    with pytest.raises(DataError, match="val_margin"):
+        fit_boosting(spec, td_with_val, train_margin=np.zeros(60))
+    with pytest.raises(DataError, match="val_margin"):
+        fit_boosting(spec, td_no_val, train_margin=np.zeros(80), val_margin=np.zeros(20))
+    with pytest.raises(DataError, match="train_margin"):
+        fit_boosting(spec, td_no_val, train_margin=np.zeros((80, 1)))
+    with pytest.raises(DataError, match="train_margin"):
+        fit_boosting(spec, td_no_val, train_margin=np.zeros(10))
+    for bad in (np.nan, np.inf, -np.inf):
+        m_bad = np.zeros(80, dtype=np.float64)
+        m_bad[0] = bad
+        with pytest.raises(DataError, match="non-finite"):
+            fit_boosting(spec, td_no_val, train_margin=m_bad)
+    with pytest.raises(DataError, match="val_margin"):
+        fit_boosting(spec, td_with_val, train_margin=np.zeros(60), val_margin=np.zeros(5))
+    v_bad = np.zeros(20, dtype=np.float64)
+    v_bad[0] = np.nan
+    with pytest.raises(DataError, match="non-finite"):
+        fit_boosting(spec, td_with_val, train_margin=np.zeros(60), val_margin=v_bad)
+
+    # 3. person_ids shape validation in _validate_tree_training.
+    with pytest.raises(DataError, match="person_ids"):
+        fit_boosting(
+            spec,
+            TrainingData(
+                features=feats,
+                outcome=outcome,
+                days_at_risk=days,
+                person_ids=np.arange(10, dtype=np.int64),
+                validation=None,
+                seed=0,
+                threads=1,
+            ),
+        )
+    with pytest.raises(DataError, match="person_ids"):
+        fit_boosting(
+            spec,
+            TrainingData(
+                features=feats,
+                outcome=outcome,
+                days_at_risk=days,
+                person_ids=np.arange(80, dtype=np.int64).reshape(80, 1),
+                validation=None,
+                seed=0,
+                threads=1,
+            ),
+        )
+
+    # 4. Non-positive Platt slope refused on load.
+    fitted = fit_boosting(spec, td_no_val)
+    for bad_slope in (0.0, -0.5):
+        bad_dir = tmp_path / f"xgb_bad_platt_{bad_slope}"
+        fitted.save(bad_dir)
+        p_hdr = json.loads((bad_dir / "estimator.json").read_text())
+        p_hdr["platt"] = [0.0, bad_slope]
+        (bad_dir / "estimator.json").write_text(json.dumps(p_hdr))
+        with pytest.raises(DataError, match="Platt"):
+            load_boosting(bad_dir)

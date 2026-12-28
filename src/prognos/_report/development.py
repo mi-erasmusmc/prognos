@@ -1149,6 +1149,21 @@ class _Report:
             body += self._hidden_evaluation_note()
         return "filled", body
 
+    def _importance_table(self, importance: pa.Table) -> str:
+        label = _analysis_labels(self.model)
+        gains = [
+            (
+                _e(r["name"]),
+                _e(label(r["analysis"], r["name"])),
+                _e(r["concept_id"]),
+                f"{r['value']:.6g}",
+            )
+            for r in importance.to_pylist()
+        ]
+        return _p("Importance of each covariate the model uses:") + _table(
+            ("covariate", "analysis", "concept id", "importance"), gains, numeric=(3,)
+        )
+
     def item_22(self) -> tuple[Status, str]:
         from prognos.models import SklearnClassifier
 
@@ -1165,25 +1180,36 @@ class _Report:
             )
             + " Restrictions on access or re-use are for the authors."
         )
-        if (
-            self.model.outcome_type == "survival"
-            and baseline_hazard is not None
-            and importance is not None
-        ):
-            body = _p(
-                f"Model: {_code(repr(self.model.estimator))}. The predicted risk by day t at risk "
-                "is 1 - exp(-H0(t) &#215; exp(LP)), where H0(t) is the Breslow cumulative "
-                "baseline hazard and the linear predictor LP is the sum, over the covariates "
-                "below, of each log-hazard coefficient times the covariate after the preprocessing "
-                "shown for it. A covariate not listed has a coefficient of zero."
+        if self.model.outcome_type == "survival" and baseline_hazard is not None:
+            is_linear_cox = (
+                self.model.fitted_estimator.linear_weights() is not None
+                or is_from_coefficients(self.model)
             )
-            if importance.num_rows == 0:
-                body += _p(
-                    "The model keeps no covariate: every entry has linear predictor 0, so it "
-                    "predicts the baseline risk 1 - exp(-H0(t))."
+            if is_linear_cox and importance is not None:
+                body = _p(
+                    f"Model: {_code(repr(self.model.estimator))}. The predicted risk by day t at "
+                    "risk is 1 - exp(-H0(t) &#215; exp(LP)), where H0(t) is the Breslow "
+                    "cumulative baseline hazard and the linear predictor LP is the sum, over the "
+                    "covariates below, of each log-hazard coefficient times the covariate after "
+                    "the preprocessing shown for it. A covariate not listed has a coefficient of "
+                    "zero."
                 )
+                if importance.num_rows == 0:
+                    body += _p(
+                        "The model keeps no covariate: every entry has linear predictor 0, so it "
+                        "predicts the baseline risk 1 - exp(-H0(t))."
+                    )
+                else:
+                    body += _coefficient_table(self.model, importance)
             else:
-                body += _coefficient_table(self.model, importance)
+                body = _p(
+                    f"Model: {_code(repr(self.model.estimator))}. The predicted risk by day t at "
+                    "risk is 1 - exp(-H0(t) &#215; exp(f(x))), where H0(t) is the Breslow "
+                    "cumulative baseline hazard and f(x) is the non-linear log-partial-hazard "
+                    "score predicted from the preprocessed covariates."
+                )
+                if importance is not None and importance.num_rows:
+                    body += self._importance_table(importance)
             horizons = _horizons_of(self.main) or list(self.model.horizons)
             if horizons:
                 days = np.asarray(baseline_hazard.column("day").to_numpy(), dtype=np.int64)
@@ -1223,20 +1249,7 @@ class _Report:
         if intercept is None or importance is None:
             body = _p(f"Model: {_code(repr(self.model.estimator))}.")
             if importance is not None and importance.num_rows:
-                label = _analysis_labels(self.model)
-                gains = [
-                    (
-                        _e(r["name"]),
-                        _e(label(r["analysis"], r["name"])),
-                        _e(r["concept_id"]),
-                        f"{r['value']:.6g}",
-                    )
-                    for r in importance.to_pylist()
-                ]
-                body += _p("Importance of each covariate the model uses:")
-                body += _table(
-                    ("covariate", "analysis", "concept id", "importance"), gains, numeric=(3,)
-                )
+                body += self._importance_table(importance)
             return "partly", body + closing
         body = _p(
             f"Model: {_code(repr(self.model.estimator))}. The predicted risk is "

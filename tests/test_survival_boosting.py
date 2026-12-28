@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from pathlib import Path
 from typing import Any
 
@@ -466,11 +467,21 @@ def test_survival_lightgbm_streamed_csr_matches_monolithic_with_validation(
         .to_numpy()
     )
 
-    monkeypatch.setattr(sb_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
+    orig_stream = sb_mod._build_streamed_lgb_dataset
+    stream_calls = 0
+
+    def _counting_stream(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal stream_calls
+        stream_calls += 1
+        return orig_stream(*args, **kwargs)
+
+    monkeypatch.setattr(sb_mod, "_PP_STREAM_ROWS", 100)
     monkeypatch.setattr(sb_mod, "_SPARSE_CELL_THRESHOLD", 0)
+    monkeypatch.setattr(sb_mod, "_build_streamed_lgb_dataset", _counting_stream)
     res_stream = pg.develop(
         SURV_PROBLEM, data, estimator=spec, horizons=[180, 365], split=sp, seed=4
     )
+    assert stream_calls > 0
     p_stream = (
         pg.predict(res_stream.model, data, horizons=[180, 365], label="train")
         .to_arrow()
@@ -571,11 +582,22 @@ def test_survival_lightgbm_streamed_validation_with_constant_and_empty_cols(
     fit_mono = spec.fit(td_tr)
     r_mono = fit_mono.predict_risk(f_va, horizons=[90, 180, 365])
 
-    # Streamed CSR path (with sparse=True enabled and tiny dense cap)
-    monkeypatch.setattr(sb_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
+    # Streamed CSR path (with sparse=True enabled and tiny stream row threshold)
+    orig_stream = sb_mod._build_streamed_lgb_dataset
+    stream_calls = 0
+
+    def _counting_stream(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal stream_calls
+        stream_calls += 1
+        return orig_stream(*args, **kwargs)
+
+    monkeypatch.setattr(sb_mod, "_PP_STREAM_ROWS", 100)
+    monkeypatch.setattr(sb_mod, "_build_streamed_lgb_dataset", _counting_stream)
     fit_stream = spec.fit(td_tr)
     r_stream = fit_stream.predict_risk(f_va, horizons=[90, 180, 365])
     monkeypatch.undo()
+
+    assert stream_calls > 0
 
     assert np.all(np.isfinite(r_stream))
     assert np.all((r_stream >= 0.0) & (r_stream <= 1.0))
@@ -1273,3 +1295,438 @@ def test_survival_boosting_default_method_is_cox_end_to_end(tmp_path: Path) -> N
                 p2.column(f"risk_{h}").to_numpy(),
                 atol=1e-12,
             )
+
+
+@pytest.mark.boosting
+def test_dct_empty_tail_bins_unit_consistent_beta0() -> None:
+    """DCT baseline beta0 shrinks empty tail bins to the global daily hazard, not 1.0/day."""
+    rng = np.random.default_rng(123)
+    n_tr, n_va = 300, 100
+    x_tr = rng.normal(size=(n_tr, 4)).astype(np.float32)
+    x_va = rng.normal(size=(n_va, 4)).astype(np.float32)
+    days_tr = rng.integers(30, 301, size=n_tr, dtype=np.int64)
+    days_tr[0] = 300
+    days_va = rng.integers(30, 366, size=n_va, dtype=np.int64)
+    days_va[:25] = 365
+    y_tr = np.zeros(n_tr, dtype=bool)
+    y_tr[rng.choice(n_tr, size=27, replace=False)] = True  # 9% train event rate
+    y_va = np.zeros(n_va, dtype=bool)
+    y_va[rng.choice(n_va, size=5, replace=False)] = True  # 5% val event rate
+
+    ref = pa.Table.from_pylist(
+        [
+            {
+                "covariate_id": 200 + j,
+                "name": f"feat_{j}",
+                "analysis": "MeasurementValues",
+                "concept_id": 200 + j,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -365,
+                "window_end": -1,
+                "is_binary": False,
+                "missing_means_zero": False,
+            }
+            for j in range(4)
+        ],
+        schema=reference_schema(),
+    )
+    f_tr = Features.from_csr(csr_array(x_tr), ref, row_ids=np.arange(n_tr, dtype=np.int64))
+    f_va = Features.from_csr(csr_array(x_va), ref, row_ids=np.arange(n_va, dtype=np.int64))
+    td_va = TrainingData(
+        features=f_va, outcome=y_va, days_at_risk=days_va, validation=None, seed=7, threads=1
+    )
+    td_tr = TrainingData(
+        features=f_tr, outcome=y_tr, days_at_risk=days_tr, validation=td_va, seed=7, threads=1
+    )
+    spec = pg.SurvivalXGBoost(
+        method="dct",
+        binning="uniform",
+        n_intervals=10,
+        n_trees=20,
+        max_depth=3,
+        learning_rate=0.05,
+        reg_lambda=5.0,
+    )
+    fitted = sb_mod.fit_survival_xgboost(spec, td_tr)
+    assert fitted._base_log_hazards is not None
+    # Empty tail bins (days > 300) must stay on the daily-hazard scale (<< 0.0), not ~0.0.
+    assert float(np.max(fitted._base_log_hazards)) < -3.0
+
+    risks = fitted.predict_risk(f_va, horizons=[180, 300, 365])
+    assert np.all(np.isfinite(risks))
+    assert np.all(np.diff(risks, axis=1) >= -1e-12)
+    mean_180, mean_300, mean_365 = (float(np.mean(risks[:, j])) for j in range(3))
+    # Risk at day 365 must stay reasonable (not explode to ~0.95), and earlier risks must not
+    # collapse toward 0 due to delta_b0 compensating for an exploding tail bin.
+    assert 0.015 < mean_180 < 0.25, f"mean_180={mean_180:.4f}"
+    assert 0.03 < mean_300 < 0.35, f"mean_300={mean_300:.4f}"
+    assert 0.04 < mean_365 < 0.40, f"mean_365={mean_365:.4f}"
+
+
+@pytest.mark.lightgbm
+def test_survival_lightgbm_streamed_poisson_subsampled_train_unsubsampled_val(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streamed Poisson dval receives unit weights when train subsamples and val does not."""
+    pdata = _synthetic_survival_data(n=520, seed=41, max_follow_up=365, with_labs=True)
+    pop = pdata.population
+    days = np.asarray(pop.column("days_at_risk").to_numpy(), dtype=np.int64)
+    out = np.asarray(pop.column("outcome").to_numpy(), dtype=bool)
+    rids = np.asarray(pop.column("row_id").to_numpy(), dtype=np.int64)
+    mat = pdata.covariate_data.to_csr()
+    ref = pdata.covariate_data.reference
+    f_tr = Features.from_csr(mat[:420], ref, row_ids=rids[:420])
+    f_va = Features.from_csr(mat[420:], ref, row_ids=rids[420:])
+    td_va = TrainingData(
+        features=f_va,
+        outcome=out[420:],
+        days_at_risk=days[420:],
+        validation=None,
+        seed=5,
+        threads=1,
+    )
+    td_tr = TrainingData(
+        features=f_tr,
+        outcome=out[:420],
+        days_at_risk=days[:420],
+        validation=td_va,
+        seed=5,
+        threads=1,
+    )
+    # Train expands to ~1800 rows (> 700 -> subsampled with weights); val expands to ~430 (<= 700
+    # -> unsubsampled with weight=None).
+    edges = sb_mod._compute_cutpoints(days[:420], out[:420], 6, "quantile", max_day=int(days.max()))
+    tr_plan = sb_mod._build_person_period_plan(
+        days[:420], out[:420], edges, method="poisson", max_person_periods=700, seed=5
+    )
+    va_plan = sb_mod._build_person_period_plan(
+        days[420:],
+        out[420:],
+        edges,
+        method="poisson",
+        max_person_periods=700,
+        seed=6,
+        base_offset_override=tr_plan.base_offset,
+    )
+    assert tr_plan.weight is not None
+    assert va_plan.weight is None
+
+    spec = pg.SurvivalLightGBM(
+        method="poisson",
+        n_intervals=6,
+        max_person_periods=700,
+        n_trees=25,
+        num_leaves=15,
+        learning_rate=0.08,
+        reg_lambda=1.0,
+        early_stopping_rounds=5,
+    )
+    fit_mono = sb_mod.fit_survival_lightgbm(spec, td_tr)
+    r_mono = fit_mono.predict_risk(f_va, horizons=[90, 180, 365])
+
+    orig_stream = sb_mod._build_streamed_lgb_dataset
+    stream_calls = 0
+
+    def _counting_stream(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal stream_calls
+        stream_calls += 1
+        return orig_stream(*args, **kwargs)
+
+    monkeypatch.setattr(sb_mod, "_PP_STREAM_ROWS", 100)
+    monkeypatch.setattr(sb_mod, "_build_streamed_lgb_dataset", _counting_stream)
+    fit_stream = sb_mod.fit_survival_lightgbm(spec, td_tr)
+    r_stream = fit_stream.predict_risk(f_va, horizons=[90, 180, 365])
+    monkeypatch.undo()
+
+    assert stream_calls > 0
+    assert fit_stream.best_rounds == fit_mono.best_rounds
+    assert np.max(np.abs(r_mono - r_stream)) < 1e-10
+
+
+@pytest.mark.boosting
+@pytest.mark.lightgbm
+def test_survival_cox_gbdt_report_item_22_uses_importance_not_linear_coefficients(
+    tmp_path: Path,
+) -> None:
+    """Default Cox SurvivalXGBoost/LightGBM reports show importance + H0(t), not linear coefs."""
+    import re
+    import warnings
+
+    pdata = _synthetic_survival_data(n=260, seed=19, max_follow_up=365, with_labs=True)
+    sp = pg.Split(test_fraction=0.25, folds=2)
+    for est in (
+        pg.SurvivalXGBoost(n_trees=15, max_depth=3, reg_lambda=1.0),
+        pg.SurvivalLightGBM(n_trees=15, num_leaves=15, min_child_samples=10, reg_lambda=1.0),
+    ):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = pg.develop(
+                SURV_PROBLEM, pdata, estimator=est, horizons=[180, 365], split=sp, seed=19
+            )
+        report_path = res.report(tmp_path / f"{type(est).__name__}_cox_report.html")
+        html = report_path.read_text(encoding="utf-8")
+        match = re.search(r'id="item-22">(.*?)</section>', html, re.S)
+        assert match is not None
+        item_22 = match.group(1)
+        assert "log-hazard coefficient" not in item_22
+        assert "coefficient</th>" not in item_22
+        assert "coefficient per unit as recorded" not in item_22
+        assert "1 - exp(-H0(t) &#215; exp(f(x)))" in item_22
+        assert "importance</th>" in item_22
+        assert "cumulative baseline hazard" in item_22
+
+
+def test_cox_val_calibration_shift_invariance_and_exact_1d_hessian() -> None:
+    """_fit_cox_val_calibration is shift-invariant and uses the exact 1D Cox Hessian."""
+    rng = np.random.default_rng(314)
+    n_tr, n_va = 220, 90
+    eta_tr = rng.normal(0.0, 0.9, size=n_tr)
+    eta_va = rng.normal(0.0, 0.9, size=n_va)
+    days_tr = rng.integers(1, 366, size=n_tr, dtype=np.int64)
+    days_va = rng.integers(1, 366, size=n_va, dtype=np.int64)
+    out_tr = rng.random(n_tr) < (1.0 / (1.0 + np.exp(-(eta_tr - 1.5))))
+    out_va = rng.random(n_va) < (1.0 / (1.0 + np.exp(-(1.3 * eta_va - 1.5))))
+    out_tr[0] = True
+    out_va[0] = True
+
+    # Verify exact 1D gradient and Hessian against central finite differences (bucketed & sorted).
+    eta_c = eta_va - float(np.mean(eta_va))
+    for day_offset in (0, 200_000):
+        d_test = days_va + day_offset
+        max_d = int(d_test.max())
+        gamma0 = 1.15
+        g1d, h1d = sb_mod._cox_breslow_1d_grad_hess(eta_c, gamma0, d_test, out_va, max_day=max_d)
+        eps = 1e-6
+        n_ev = float(np.count_nonzero(out_va))
+        nll_p = (
+            sb_mod._cox_breslow_nll((gamma0 + eps) * eta_c, d_test, out_va, max_day=max_d) * n_ev
+        )
+        nll_m = (
+            sb_mod._cox_breslow_nll((gamma0 - eps) * eta_c, d_test, out_va, max_day=max_d) * n_ev
+        )
+        fd_g = (nll_p - nll_m) / (2.0 * eps)
+        g_p, _ = sb_mod._cox_breslow_1d_grad_hess(
+            eta_c, gamma0 + eps, d_test, out_va, max_day=max_d
+        )
+        g_m, _ = sb_mod._cox_breslow_1d_grad_hess(
+            eta_c, gamma0 - eps, d_test, out_va, max_day=max_d
+        )
+        fd_h = (g_p - g_m) / (2.0 * eps)
+        assert abs(g1d - fd_g) < 1e-7
+        assert abs(h1d - fd_h) < 1e-7
+
+    # Exact shift-invariance of gamma, O/E scale, and predicted risks for +5.0 and +100.0 shifts.
+    g0, b0 = sb_mod._fit_cox_val_calibration(
+        days_tr, out_tr, eta_tr, days_va, out_va, eta_va, max_day=365
+    )
+    r0 = b0.risk(g0 * eta_va, [90, 180, 365])
+    for shift in (5.0, 100.0):
+        gs, bs = sb_mod._fit_cox_val_calibration(
+            days_tr,
+            out_tr,
+            eta_tr + shift,
+            days_va,
+            out_va,
+            eta_va + shift,
+            max_day=365,
+        )
+        assert gs == pytest.approx(g0, rel=1e-12, abs=1e-12)
+        # Baseline hazard scales by exp(-gamma * shift), so O/E scale is identical.
+        np.testing.assert_allclose(
+            bs.cumulative * math.exp(gs * shift),
+            b0.cumulative,
+            rtol=1e-10,
+            atol=1e-12,
+        )
+        rs = bs.risk(gs * (eta_va + shift), [90, 180, 365])
+        np.testing.assert_allclose(rs, r0, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.lightgbm
+def test_survival_lightgbm_cox_isolated_early_event_max_delta_step() -> None:
+    """SurvivalLightGBM(method='cox') with reg_lambda=0, mcs=1 survives an isolated early event."""
+    rng = np.random.default_rng(7)
+    n = 200
+    x = np.zeros((n, 3), dtype=np.float64)
+    x[0, 0] = 1.0  # isolates early event rows
+    x[1, 0] = 1.0
+    x[:, 1] = rng.normal(size=n)
+    x[:, 2] = (rng.random(n) < 0.3).astype(np.float64)
+    days = rng.integers(50, 366, size=n, dtype=np.int64)
+    days[0] = 1  # earliest possible isolated events
+    days[1] = 2
+    days[-1] = 365
+    outcome = np.zeros(n, dtype=bool)
+    outcome[0] = True
+    outcome[1] = True
+    outcome[2:20] = True
+
+    ref = pa.Table.from_pylist(
+        [
+            {
+                "covariate_id": 300 + j,
+                "name": f"c_{j}",
+                "analysis": "Concepts",
+                "concept_id": 300 + j,
+                "unit_concept_id": None,
+                "value_concept_id": None,
+                "window_start": -30,
+                "window_end": -1,
+                "is_binary": j != 1,
+                "missing_means_zero": True,
+            }
+            for j in range(3)
+        ],
+        schema=reference_schema(),
+    )
+    feats = Features.from_csr(csr_array(x), ref, row_ids=np.arange(n, dtype=np.int64))
+    td = TrainingData(
+        features=feats, outcome=outcome, days_at_risk=days, validation=None, seed=3, threads=1
+    )
+    spec = pg.SurvivalLightGBM(
+        method="cox",
+        n_trees=40,
+        num_leaves=15,
+        learning_rate=0.3,
+        reg_lambda=0.0,
+        min_child_weight=0.0,
+        min_child_samples=1,
+    )
+    fitted = sb_mod.fit_survival_lightgbm(spec, td)
+    margins = fitted.predict_margin(feats)
+    assert np.all(np.isfinite(margins))
+    # With max_delta_step=1.0, each tree contributes at most learning_rate; without it, margins
+    # explode to ~1e12 or crash LightGBM C++ on isolated early events.
+    assert float(np.max(np.abs(margins))) <= 40 * 0.3 + 1e-6
+    risks = fitted.predict_risk(feats, horizons=[1, 90, 365])
+    assert risks.shape == (n, 3)
+    assert np.all(np.isfinite(risks))
+    assert np.all((risks >= 0.0) & (risks <= 1.0))
+    assert np.all(np.diff(risks, axis=1) >= -1e-12)
+
+
+@pytest.mark.boosting
+@pytest.mark.lightgbm
+def test_survival_boosting_p2_hardening_guards(tmp_path: Path) -> None:
+    """Verify P2 fixes: residual-offset slope pinning, DCT JSON validation, horizons & n_trees=0."""
+    import json
+
+    # 1. _check_survival_horizons rejects bool and float with DataError
+    for bad_h in ([True], [np.bool_(True)], [30.5], [30.0]):
+        with pytest.raises(DataError):
+            sb_mod._check_survival_horizons(bad_h, 365, estimator_name="SurvivalXGBoost")  # type: ignore[arg-type]
+
+    # 2. SurvivalXGBoostFitted.importance() guards n_trees == 0 even if booster is present
+    dummy_fitted = sb_mod.SurvivalXGBoostFitted(
+        object(),
+        method="cox",
+        covariate_ids=[1, 2],
+        n_trees=0,
+        max_day=100,
+    )
+    assert dummy_fitted.importance() == {}
+
+    # 3. Residual-offset Cox hook pins gamma=1.0 consistently between cox_slope and baseline
+    pdata = _synthetic_survival_data(n=240, seed=61, max_follow_up=365, with_labs=False)
+    pop = pdata.population
+    days = np.asarray(pop.column("days_at_risk").to_numpy(), dtype=np.int64)
+    out = np.asarray(pop.column("outcome").to_numpy(), dtype=bool)
+    rids = np.asarray(pop.column("row_id").to_numpy(), dtype=np.int64)
+    mat = pdata.covariate_data.to_csr()
+    ref = pdata.covariate_data.reference
+    f_tr = Features.from_csr(mat[:180], ref, row_ids=rids[:180])
+    f_va = Features.from_csr(mat[180:], ref, row_ids=rids[180:])
+    td_va = TrainingData(
+        features=f_va,
+        outcome=out[180:],
+        days_at_risk=days[180:],
+        validation=None,
+        seed=2,
+        threads=1,
+    )
+    td_tr = TrainingData(
+        features=f_tr,
+        outcome=out[:180],
+        days_at_risk=days[:180],
+        validation=td_va,
+        seed=2,
+        threads=1,
+    )
+    rng = np.random.default_rng(61)
+    tr_off = rng.normal(0.0, 0.5, size=180)
+    va_off = rng.normal(0.0, 0.5, size=60)
+    fit_x = sb_mod.fit_survival_xgboost(
+        pg.SurvivalXGBoost(
+            method="cox", n_trees=10, max_depth=3, learning_rate=0.1, reg_lambda=1.0
+        ),
+        td_tr,
+        train_margin=tr_off,
+        val_margin=va_off,
+    )
+    assert fit_x._cox_slope == 1.0
+    assert fit_x.baseline is not None
+    _, exp_bx = sb_mod._fit_cox_val_calibration(
+        days[:180],
+        out[:180],
+        fit_x.predict_margin(f_tr) + tr_off,
+        days[180:],
+        out[180:],
+        fit_x.predict_margin(f_va) + va_off,
+        max_day=int(days.max()),
+        fit_slope=False,
+    )
+    np.testing.assert_allclose(fit_x.baseline.cumulative, exp_bx.cumulative, rtol=1e-12, atol=1e-12)
+
+    fit_l = sb_mod.fit_survival_lightgbm(
+        pg.SurvivalLightGBM(
+            method="cox",
+            n_trees=10,
+            num_leaves=15,
+            learning_rate=0.1,
+            min_child_samples=10,
+            reg_lambda=1.0,
+        ),
+        td_tr,
+        train_init_score=tr_off,
+        val_init_score=va_off,
+    )
+    assert fit_l._cox_slope == 1.0
+    assert fit_l.baseline is not None
+    _, exp_bl = sb_mod._fit_cox_val_calibration(
+        days[:180],
+        out[:180],
+        fit_l.predict_margin(f_tr) + tr_off,
+        days[180:],
+        out[180:],
+        fit_l.predict_margin(f_va) + va_off,
+        max_day=int(days.max()),
+        fit_slope=False,
+    )
+    np.testing.assert_allclose(fit_l.baseline.cumulative, exp_bl.cumulative, rtol=1e-12, atol=1e-12)
+
+    # 4. Corrupted DCT JSON metadata raises DataError (never raw ValueError/TypeError)
+    fit_dct = sb_mod.fit_survival_xgboost(
+        pg.SurvivalXGBoost(
+            method="dct", n_intervals=4, n_basis=2, n_trees=6, max_depth=2, reg_lambda=1.0
+        ),
+        td_tr,
+    )
+    dct_dir = tmp_path / "dct_corrupt"
+    dct_dir.mkdir()
+    fit_dct.save(dct_dir)
+    header_path = dct_dir / "estimator.json"
+    orig_header = json.loads(header_path.read_text(encoding="utf-8"))
+    k_bins = len(orig_header["edges"]) - 1
+    bad_mutations: list[dict[str, Any]] = [
+        {"dct_basis": [[1.0, 2.0]] + [[1.0]] * (k_bins - 1)},  # ragged 2D list
+        {"dct_basis": [["bad", 0.0]] * k_bins},  # non-numeric string
+        {"dct_basis": [[True, 0.0]] * k_bins},  # boolean in basis
+        {"base_log_hazards": [False] * k_bins},  # boolean in base_log_hazards
+        {"base_log_hazards": ["oops"] * k_bins},  # string in base_log_hazards
+    ]
+    for mut in bad_mutations:
+        corrupted = {**orig_header, **mut}
+        header_path.write_text(json.dumps(corrupted), encoding="utf-8")
+        with pytest.raises(DataError):
+            sb_mod.load_survival_xgboost(dct_dir)

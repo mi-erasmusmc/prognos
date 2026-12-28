@@ -1222,3 +1222,444 @@ def test_lightgbm_tier2_defaults_bagging_platt_and_auto_mcw(tmp_path: Path) -> N
     (missing_bag / "model_3.txt").unlink()
     with pytest.raises(DataError, match=r"model_3\.txt"):
         load_lightgbm(missing_bag)
+
+
+def test_lightgbm_non_finite_validation_and_negative_near_zero_sign() -> None:
+    """Non-finite values raise DataError on fit & predict (with/without labs); near-zero sign."""
+    pytest.importorskip("lightgbm")
+    from prognos._backends.lightgbm import _LGB_ZERO_SHIFT, _split_csr_cnt_lab, fit_lightgbm
+
+    # 1. Sign preservation on sub-threshold negative lab values (both all-lab & mixed, f64 & f32).
+    for dtype in (np.float64, np.float32):
+        raw_vals = np.array([-1e-34, -1e-35, -1e-36, -0.0, 0.0, 1e-36, 1e-35, 1e-34], dtype=dtype)
+        all_lab = csr_array(
+            (raw_vals, (np.arange(raw_vals.size), np.zeros(raw_vals.size, dtype=np.int32))),
+            shape=(raw_vals.size, 1),
+        )
+        cnt_a, lab_a = _split_csr_cnt_lab(all_lab, np.array([True]))
+        assert cnt_a is None and lab_a is not None
+        expected = np.array(
+            [
+                -1e-34,
+                -_LGB_ZERO_SHIFT,
+                -_LGB_ZERO_SHIFT,
+                _LGB_ZERO_SHIFT,
+                _LGB_ZERO_SHIFT,
+                _LGB_ZERO_SHIFT,
+                _LGB_ZERO_SHIFT,
+                1e-34,
+            ],
+            dtype=dtype,
+        )
+        assert np.array_equal(lab_a.data, expected)
+
+        # Mixed count + lab columns.
+        mixed = csr_array(
+            (
+                np.concatenate([np.ones(raw_vals.size, dtype=dtype), raw_vals]),
+                (
+                    np.concatenate([np.arange(raw_vals.size), np.arange(raw_vals.size)]),
+                    np.concatenate(
+                        [
+                            np.zeros(raw_vals.size, dtype=np.int32),
+                            np.ones(raw_vals.size, dtype=np.int32),
+                        ]
+                    ),
+                ),
+            ),
+            shape=(raw_vals.size, 2),
+        )
+        cnt_m, lab_m = _split_csr_cnt_lab(mixed, np.array([False, True]))
+        assert cnt_m is not None and lab_m is not None
+        assert np.array_equal(lab_m.data, expected)
+
+    # 2. NaN, +inf, -inf raise DataError on BOTH fit and predict with AND without measurement labs.
+    spec = pg.LightGBM(
+        n_trees=5,
+        num_leaves=7,
+        learning_rate=0.2,
+        min_child_samples=5,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    )
+    for with_measurement in (False, True):
+        data = _synthetic_prediction_data(n=120, seed=19, with_measurement=with_measurement)
+        row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+        outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.bool_)
+        days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+        ref = data.covariate_data.reference
+        base_csr = data.covariate_data.to_csr()
+        clean_feats = Features.from_csr(base_csr, ref, row_ids=row_ids)
+        fitted = fit_lightgbm(
+            spec,
+            TrainingData(
+                features=clean_feats,
+                outcome=outcome,
+                days_at_risk=days,
+                validation=None,
+                seed=0,
+                threads=1,
+            ),
+        )
+        assert fitted._zero_as_missing_labs is with_measurement
+        # Test corrupting both col 0 (count) and last col (lab when with_measurement=True).
+        target_cols = (0, ref.num_rows - 1) if with_measurement else (0,)
+        for col_idx in target_cols:
+            for bad_val in (np.nan, np.inf, -np.inf):
+                bad_mat = csr_array(
+                    (
+                        np.array([bad_val], dtype=np.float64),
+                        (np.array([0], dtype=np.int32), np.array([col_idx], dtype=np.int32)),
+                    ),
+                    shape=base_csr.shape,
+                )
+                bad_feats = Features.from_csr(bad_mat, ref, row_ids=row_ids)
+                with pytest.raises(DataError, match="infinite or NaN"):
+                    fit_lightgbm(
+                        spec,
+                        TrainingData(
+                            features=bad_feats,
+                            outcome=outcome,
+                            days_at_risk=days,
+                            validation=None,
+                            seed=0,
+                            threads=1,
+                        ),
+                    )
+                with pytest.raises(DataError, match="infinite or NaN"):
+                    fitted.predict_risk(bad_feats)
+                with pytest.raises(DataError, match="infinite or NaN"):
+                    fitted.predict_margin(bad_feats)
+
+
+def test_lightgbm_multiclass_booster_rejected_without_overflow(tmp_path: Path) -> None:
+    """Multiclass model.txt (num_class=3 / num_tree_per_iteration=3) raises DataError safely."""
+    lgb = pytest.importorskip("lightgbm")
+    from prognos._backends.lightgbm import (
+        LightGBMFitted,
+        _lgb_predict_csr,
+        fit_lightgbm,
+        load_lightgbm,
+    )
+
+    data = _synthetic_prediction_data(n=90, seed=3)
+    row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+    outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.bool_)
+    days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+    ref = data.covariate_data.reference
+    csr = data.covariate_data.to_csr()
+    feats = Features.from_csr(csr, ref, row_ids=row_ids)
+
+    spec = pg.LightGBM(
+        n_trees=4,
+        num_leaves=7,
+        learning_rate=0.2,
+        min_child_samples=5,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    )
+    fitted = fit_lightgbm(
+        spec,
+        TrainingData(
+            features=feats,
+            outcome=outcome,
+            days_at_risk=days,
+            validation=None,
+            seed=0,
+            threads=1,
+        ),
+    )
+
+    # Train a real 3-class LightGBM booster with matching feature count and >= n_trees trees.
+    y_multi = np.arange(90, dtype=np.int32) % 3
+    d_multi = lgb.Dataset(csr.toarray(), label=y_multi, free_raw_data=False)
+    mc_booster = lgb.train(
+        {
+            "objective": "multiclass",
+            "num_class": 3,
+            "num_leaves": 7,
+            "min_child_samples": 5,
+            "verbose": -1,
+            "num_threads": 1,
+        },
+        d_multi,
+        num_boost_round=4,
+    )
+    assert int(mc_booster.num_model_per_iteration()) == 3
+    assert int(mc_booster.num_feature()) == ref.num_rows
+
+    # 1. Loading a tampered directory containing multiclass model.txt raises DataError.
+    tampered = tmp_path / "tampered_multiclass"
+    fitted.save(tampered)
+    mc_booster.save_model(str(tampered / "model.txt"))
+    with pytest.raises(DataError, match="single-output"):
+        load_lightgbm(tampered)
+
+    # 2. Direct _lgb_predict_csr and LightGBMFitted.predict_risk reject multiclass safely.
+    with pytest.raises(DataError, match="single-output"):
+        _lgb_predict_csr(mc_booster, csr, num_iteration=4)
+    mc_fitted = LightGBMFitted(
+        mc_booster,
+        covariate_ids=ref.column("covariate_id").to_numpy(zero_copy_only=False),
+        n_trees=4,
+    )
+    with pytest.raises(DataError, match="single-output"):
+        mc_fitted.predict_risk(feats)
+
+
+def test_lightgbm_bagging_fold_cache_no_oof_leak_and_prepared_cap() -> None:
+    """Bagged LightGBM must not leak ephemeral oof_features into shared prepared cache."""
+    pytest.importorskip("lightgbm")
+    from prognos._backends.lightgbm import fit_lightgbm, lightgbm_fold_cache
+
+    for with_measurement in (False, True):
+        data = _synthetic_prediction_data(n=180, seed=5, with_measurement=with_measurement)
+        row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+        person_ids = np.asarray(data.population.column("person_id").to_numpy(), dtype=np.int64)
+        outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.bool_)
+        days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+        feats = Features.from_csr(
+            data.covariate_data.to_csr(), data.covariate_data.reference, row_ids=row_ids
+        )
+        td = TrainingData(
+            features=feats,
+            outcome=outcome,
+            days_at_risk=days,
+            person_ids=person_ids,
+            validation=None,
+            seed=5,
+            threads=1,
+        )
+        spec = pg.LightGBM(
+            n_trees=8,
+            num_leaves=7,
+            learning_rate=0.2,
+            min_child_samples=5,
+            reg_lambda=1.0,
+            bagging_folds=3,
+            calibrate="platt",
+        )
+        shared_entries: dict[Any, Any] = {}
+        shared_prepared: dict[Any, Any] = {}
+        with lightgbm_fold_cache(entries=shared_entries, prepared=shared_prepared, max_prepared=2):
+            fitted = fit_lightgbm(spec, td)
+            assert len(shared_prepared) == 0
+            assert len(shared_entries) == 0
+
+            # FIFO cap bounds prepared cache on distinct Features objects.
+            f1 = Features.from_csr(feats.to_csr(), feats.reference, row_ids=row_ids)
+            f2 = Features.from_csr(feats.to_csr(), feats.reference, row_ids=row_ids)
+            f3 = Features.from_csr(feats.to_csr(), feats.reference, row_ids=row_ids)
+            fitted.predict_risk(f1)
+            fitted.predict_risk(f2)
+            assert len(shared_prepared) == 2
+            fitted.predict_risk(f3)
+            assert len(shared_prepared) == 2
+
+
+def test_lightgbm_zero_feature_roundtrip_residuals_layout_and_header_guards(
+    tmp_path: Path,
+) -> None:
+    """Verify n_features=0 + allow_zero_trees, residual hooks, flipped missing_means_zero, JSON."""
+    pytest.importorskip("lightgbm")
+    from prognos._backends.lightgbm import fit_lightgbm, load_lightgbm
+
+    data = _synthetic_prediction_data(n=120, seed=13, with_measurement=True)
+    row_ids = np.asarray(data.population.column("row_id").to_numpy(), dtype=np.int64)
+    outcome = np.asarray(data.population.column("outcome").to_numpy(), dtype=np.bool_)
+    days = np.asarray(data.population.column("days_at_risk").to_numpy(), dtype=np.int64)
+    ref = data.covariate_data.reference
+    empty_ref = ref.slice(0, 0)
+    empty_feats = Features.from_csr(
+        csr_array((120, 0), dtype=np.float32), empty_ref, row_ids=row_ids
+    )
+    spec = pg.LightGBM(
+        n_trees=8,
+        num_leaves=7,
+        learning_rate=0.2,
+        min_child_samples=5,
+        reg_lambda=1.0,
+        bagging_folds=1,
+        calibrate="none",
+    )
+
+    # 1. n_features == 0 with allow_zero_trees=True save/load round-trip.
+    z_fit = fit_lightgbm(
+        spec,
+        TrainingData(
+            features=empty_feats,
+            outcome=outcome,
+            days_at_risk=days,
+            validation=None,
+            seed=0,
+            threads=1,
+        ),
+        allow_zero_trees=True,
+    )
+    assert z_fit.n_trees == 0
+    z_dir = tmp_path / "lgb_zero_feat_zero_trees"
+    z_fit.save(z_dir)
+    z_loaded = load_lightgbm(z_dir)
+    assert z_loaded.n_trees == 0
+    assert np.all(z_loaded.predict_margin(empty_feats) == 0.0)
+    assert np.all(z_loaded.predict_risk(empty_feats) == 0.5)
+    assert z_loaded.importance() == {}
+
+    # 2. Residual hook validation (train_init_score / val_init_score).
+    csr = data.covariate_data.to_csr()
+    feats = Features.from_csr(csr, ref, row_ids=row_ids)
+    f_tr = Features.from_csr(csr[:90], ref, row_ids=row_ids[:90])
+    f_va = Features.from_csr(csr[90:], ref, row_ids=row_ids[90:])
+    td_no_val = TrainingData(
+        features=feats, outcome=outcome, days_at_risk=days, validation=None, seed=0, threads=1
+    )
+    td_val = TrainingData(
+        features=f_va,
+        outcome=outcome[90:],
+        days_at_risk=days[90:],
+        validation=None,
+        seed=0,
+        threads=1,
+    )
+    td_with_val = TrainingData(
+        features=f_tr,
+        outcome=outcome[:90],
+        days_at_risk=days[:90],
+        validation=td_val,
+        seed=0,
+        threads=1,
+    )
+    with pytest.raises(DataError, match="val_init_score"):
+        fit_lightgbm(spec, td_with_val, val_init_score=np.zeros(30))
+    with pytest.raises(DataError, match="val_init_score"):
+        fit_lightgbm(spec, td_with_val, train_init_score=np.zeros(90))
+    with pytest.raises(DataError, match="val_init_score"):
+        fit_lightgbm(spec, td_no_val, train_init_score=np.zeros(120), val_init_score=np.zeros(30))
+    with pytest.raises(DataError, match="train_init_score"):
+        fit_lightgbm(spec, td_no_val, train_init_score=np.zeros((120, 1)))
+    with pytest.raises(DataError, match="train_init_score"):
+        fit_lightgbm(spec, td_no_val, train_init_score=np.zeros(10))
+    for bad in (np.nan, np.inf, -np.inf):
+        s_bad = np.zeros(120, dtype=np.float64)
+        s_bad[0] = bad
+        with pytest.raises(DataError, match="non-finite"):
+            fit_lightgbm(spec, td_no_val, train_init_score=s_bad)
+    with pytest.raises(DataError, match="val_init_score"):
+        fit_lightgbm(spec, td_with_val, train_init_score=np.zeros(90), val_init_score=np.zeros(5))
+    v_bad = np.zeros(30, dtype=np.float64)
+    v_bad[0] = -np.inf
+    with pytest.raises(DataError, match="non-finite"):
+        fit_lightgbm(spec, td_with_val, train_init_score=np.zeros(90), val_init_score=v_bad)
+
+    # 3. Flipped missing_means_zero flags at predict time raise DataError (never silent misroute).
+    fitted = fit_lightgbm(spec, td_no_val)
+    assert fitted._zero_as_missing_labs is True
+    mmz_idx = ref.schema.get_field_index("missing_means_zero")
+    # Case A: flip lab col 2 from False -> True (all True).
+    ref_all_true = ref.set_column(mmz_idx, "missing_means_zero", pa.array([True, True, True]))
+    # Case B: swap col 0 and col 2 flags (changes permutation order).
+    ref_swapped = ref.set_column(mmz_idx, "missing_means_zero", pa.array([False, True, True]))
+    # Case C: flip col 1 from True -> False (keeps permutation [0, 1, 2], changes split point!).
+    ref_shift_split = ref.set_column(mmz_idx, "missing_means_zero", pa.array([True, False, False]))
+
+    save_dir = tmp_path / "lgb_layout"
+    fitted.save(save_dir)
+    reloaded = load_lightgbm(save_dir)
+    for flipped_ref in (ref_all_true, ref_swapped, ref_shift_split):
+        flipped_feats = Features.from_csr(csr, flipped_ref, row_ids=row_ids)
+        with pytest.raises(DataError, match="missing_means_zero"):
+            fitted.predict_risk(flipped_feats)
+        with pytest.raises(DataError, match="missing_means_zero"):
+            fitted.predict_margin(flipped_feats)
+        with pytest.raises(DataError, match="missing_means_zero"):
+            reloaded.predict_risk(flipped_feats)
+
+    # Backward compatibility: pre-hardening tier2 artifact without n_count_features still loads
+    # and still rejects flipped flags that break the permutation or drop all labs.
+    legacy_t2 = tmp_path / "lgb_legacy_t2"
+    fitted.save(legacy_t2)
+    t2_hdr = json.loads((legacy_t2 / "estimator.json").read_text())
+    t2_hdr.pop("n_count_features", None)
+    (legacy_t2 / "estimator.json").write_text(json.dumps(t2_hdr))
+    reloaded_t2 = load_lightgbm(legacy_t2)
+    assert np.array_equal(fitted.predict_risk(feats), reloaded_t2.predict_risk(feats))
+    for flipped_ref in (ref_all_true, ref_swapped):
+        with pytest.raises(DataError, match="missing_means_zero"):
+            reloaded_t2.predict_risk(Features.from_csr(csr, flipped_ref, row_ids=row_ids))
+
+    # All-lab model also rejects flipped missing_means_zero=True at predict time.
+    lab_only_ref = ref.take([2])
+    lab_only_feats = Features.from_csr(csr[:, [2]], lab_only_ref, row_ids=row_ids)
+    fitted_all_lab = fit_lightgbm(
+        spec,
+        TrainingData(
+            features=lab_only_feats,
+            outcome=outcome,
+            days_at_risk=days,
+            validation=None,
+            seed=0,
+            threads=1,
+        ),
+    )
+    flipped_lab_ref = lab_only_ref.set_column(mmz_idx, "missing_means_zero", pa.array([True]))
+    with pytest.raises(DataError, match="missing_means_zero"):
+        fitted_all_lab.predict_risk(
+            Features.from_csr(csr[:, [2]], flipped_lab_ref, row_ids=row_ids)
+        )
+
+    # Mismatched validation missing_means_zero flags rejected at fit time.
+    bad_val_td = TrainingData(
+        features=Features.from_csr(csr[90:], ref_swapped, row_ids=row_ids[90:]),
+        outcome=outcome[90:],
+        days_at_risk=days[90:],
+        validation=None,
+        seed=0,
+        threads=1,
+    )
+    with pytest.raises(DataError, match="missing_means_zero"):
+        fit_lightgbm(
+            spec,
+            TrainingData(
+                features=f_tr,
+                outcome=outcome[:90],
+                days_at_risk=days[:90],
+                validation=bad_val_td,
+                seed=0,
+                threads=1,
+            ),
+        )
+
+    # 4. person_ids validation, non-bool zero_as_missing_labs, and non-positive Platt slope.
+    with pytest.raises(DataError, match="person_ids"):
+        fit_lightgbm(
+            spec,
+            TrainingData(
+                features=feats,
+                outcome=outcome,
+                days_at_risk=days,
+                person_ids=np.arange(5, dtype=np.int64),
+                validation=None,
+                seed=0,
+                threads=1,
+            ),
+        )
+
+    for bad_zaml in ("false", "true", 1, 0):
+        bad_zaml_dir = tmp_path / f"lgb_bad_zaml_{bad_zaml}"
+        fitted.save(bad_zaml_dir)
+        z_hdr = json.loads((bad_zaml_dir / "estimator.json").read_text())
+        z_hdr["zero_as_missing_labs"] = bad_zaml
+        (bad_zaml_dir / "estimator.json").write_text(json.dumps(z_hdr))
+        with pytest.raises(DataError, match="zero_as_missing_labs"):
+            load_lightgbm(bad_zaml_dir)
+
+    for bad_slope in (0.0, -1.0):
+        bad_platt_dir = tmp_path / f"lgb_bad_platt_{bad_slope}"
+        fitted.save(bad_platt_dir)
+        p_hdr = json.loads((bad_platt_dir / "estimator.json").read_text())
+        p_hdr["platt"] = [0.0, bad_slope]
+        (bad_platt_dir / "estimator.json").write_text(json.dumps(p_hdr))
+        with pytest.raises(DataError, match="Platt"):
+            load_lightgbm(bad_platt_dir)

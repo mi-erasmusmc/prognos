@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
+import numpy as np
 import pytest
 
+import prognos as pg
 from prognos import _codec
 from prognos._errors import MissingDependencyError, SpecError
+from prognos._persistence import _normalize_legacy_estimator_payload
 from prognos._problem import Cohort, Problem, TimeAtRisk
 from prognos._split import Split
 from prognos.covariates import Concepts, CovariateAnalysis, Covariates, Demographics, Window
 from prognos.extend import Estimator, register
-from prognos.models import LogisticRegression, XGBoost
+from prognos.models import (
+    LightGBM,
+    LogisticRegression,
+    SurvivalLightGBM,
+    SurvivalXGBoost,
+    XGBoost,
+)
 from prognos.preprocessing import Impute, PreprocessingStep, RemoveRareCovariates
 
 
@@ -201,3 +211,338 @@ def test_encoding_an_unregistered_extension_raises_spec_error() -> None:
 
 def test_unregistered_extension_still_has_a_hash() -> None:
     assert _codec.spec_hash(Unregistered()) != _codec.spec_hash(Unregistered(strength=2.0))
+
+
+def _synthetic_gbdt_data(seed: int = 17) -> pg.PredictionData:
+    from datetime import date
+
+    import pyarrow as pa
+
+    from prognos._data import Attrition, AttritionStep, CovariateData
+    from prognos._db.population import SEX_CATEGORIES, population_schema
+    from prognos._provenance import capture_provenance
+
+    rng = np.random.default_rng(seed)
+    n = 120
+    rows_arr: list[int] = []
+    cols_arr: list[int] = []
+    vals_arr: list[float] = []
+    z = np.zeros(n, dtype=np.float64)
+    for j, w in enumerate((0.9, -0.8, 0.5, -0.4)):
+        mask = rng.random(n) < 0.45
+        for i in np.flatnonzero(mask).tolist():
+            rows_arr.append(i)
+            cols_arr.append(j)
+            vals_arr.append(1.0)
+        z[mask] += w
+    probs = 1.0 / (1.0 + np.exp(-(z - float(np.mean(z)))))
+    outcome = rng.random(n) < probs
+    cov_ids = [1, 2, 3, 4]
+    ref = pa.table(
+        {
+            "covariate_id": pa.array(cov_ids, type=pa.int64()),
+            "name": ["c1", "c2", "c3", "c4"],
+            "analysis": ["bin"] * 4,
+            "concept_id": pa.array(cov_ids, type=pa.int64()),
+            "window_start": pa.array([-365] * 4, type=pa.int32()),
+            "window_end": pa.array([-1] * 4, type=pa.int32()),
+            "missing_means_zero": pa.array([True] * 4, type=pa.bool_()),
+            "is_binary": pa.array([True] * 4, type=pa.bool_()),
+        }
+    )
+    cov_table = pa.table(
+        {
+            "row_id": pa.array(rows_arr, type=pa.int32()),
+            "covariate_id": pa.array([cov_ids[c] for c in cols_arr], type=pa.int64()),
+            "value": pa.array(vals_arr, type=pa.float32()),
+            "day_offset": pa.nulls(len(rows_arr), type=pa.int32()),
+        }
+    )
+    cov_data = CovariateData._create(ref, n_rows=n, table=cov_table, all_cols_in_reference=True)
+    sex_dict = pa.DictionaryArray.from_arrays(
+        pa.array(np.arange(n, dtype=np.int8) % 2, type=pa.int8()),
+        pa.array(SEX_CATEGORIES, type=pa.string()),
+    )
+    pop = pa.table(
+        [
+            pa.array(np.arange(n, dtype=np.int32), type=pa.int32()),
+            pa.array(np.arange(100, 100 + n, dtype=np.int64), type=pa.int64()),
+            pa.array([date(2020, 1, 1)] * n, type=pa.date32()),
+            pa.array(outcome, type=pa.bool_()),
+            pa.array([int(rng.integers(10, 350)) if y else None for y in outcome], type=pa.int32()),
+            pa.array([365] * n, type=pa.int32()),
+            pa.array([True] * n, type=pa.bool_()),
+            pa.array([365] * n, type=pa.int32()),
+            pa.array(rng.integers(30, 80, size=n, dtype=np.int16), type=pa.int16()),
+            sex_dict,
+            pa.nulls(n, type=pa.string()),
+            pa.nulls(n, type=pa.string()),
+        ],
+        schema=population_schema(),
+    )
+    attrition = Attrition._create(
+        (
+            AttritionStep(
+                step="target_cohort",
+                description="Synthetic cohort",
+                entries=n,
+                persons=n,
+                outcomes=int(outcome.sum()),
+                removed_entries=0,
+                removed_persons=0,
+            ),
+        )
+    )
+    return pg.PredictionData._create(
+        problem=problem(),
+        covariates=Covariates([Demographics()]),
+        population=pop,
+        attrition=attrition,
+        covariate_data=cov_data,
+        source=None,
+        provenance=capture_provenance(spec_hash="synthetic_gbdt_hash", source=None, seed=seed),
+    )
+
+
+def test_normalize_legacy_estimator_payload_backfills_only_absent_keys() -> None:
+    xgb_legacy = {
+        "type": "XGBoost",
+        "n_trees": 20,
+        "max_depth": 4,
+        "learning_rate": 0.05,
+        "min_child_weight": 2.0,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "early_stopping_rounds": 10,
+    }
+    xgb_copy = dict(xgb_legacy)
+    normalized = _normalize_legacy_estimator_payload(xgb_legacy)
+    assert xgb_legacy == xgb_copy
+    decoded = _codec.decode(normalized, Estimator)
+    assert isinstance(decoded, XGBoost)
+    assert decoded.search_space() == {}
+    assert decoded.max_depth == 4
+    assert decoded.learning_rate == 0.05
+    assert decoded.min_child_weight == 2.0
+    assert decoded.reg_lambda == 1.0
+    assert decoded.colsample_bynode == 1.0
+    assert decoded.max_bin == 256
+    assert decoded.bagging_folds == 1
+    assert decoded.calibrate == "none"
+
+    # Minimal legacy payloads without optional search-default keys also decode concretely.
+    for raw, expected_cls in (
+        ({"type": "XGBoost", "n_trees": 10}, XGBoost),
+        ({"type": "LightGBM", "n_trees": 10}, LightGBM),
+        ({"type": "SurvivalXGBoost", "n_trees": 10}, SurvivalXGBoost),
+        ({"type": "SurvivalLightGBM", "n_trees": 10}, SurvivalLightGBM),
+    ):
+        dec = _codec.decode(_normalize_legacy_estimator_payload(raw), Estimator)
+        assert isinstance(dec, expected_cls)
+        assert dec.search_space() == {}
+
+    # Explicitly present Tier-2 keys are never modified.
+    tier2_xgb = _codec.encode(
+        XGBoost(
+            n_trees=20,
+            max_depth=4,
+            learning_rate=0.05,
+            min_child_weight="auto",
+            reg_lambda=5.0,
+            colsample_bynode=0.2,
+            max_bin=64,
+            bagging_folds=5,
+            calibrate="platt",
+        )
+    )
+    assert _normalize_legacy_estimator_payload(tier2_xgb) == tier2_xgb
+
+
+def test_model_load_backfills_legacy_pre_tier2_xgboost_models(tmp_path: Path) -> None:
+    pytest.importorskip("xgboost")
+    data = _synthetic_gbdt_data(seed=17)
+    part = pg.split(data, pg.Split(test_fraction=0.25, folds=2), seed=0)
+
+    # 1. Binary XGBoost legacy payload (strip Tier-2 keys).
+    bin_est = XGBoost(
+        n_trees=5,
+        max_depth=3,
+        learning_rate=0.1,
+        min_child_weight=1.0,
+        reg_lambda=1.0,
+        colsample_bynode=1.0,
+        max_bin=256,
+        bagging_folds=1,
+        calibrate="none",
+    )
+    bin_model = pg.fit(bin_est, data, part, seed=0)
+    bin_ref = pg.predict(bin_model, data, rows=part.test).risk
+    bin_dir = tmp_path / "legacy_xgb"
+    bin_model.save(bin_dir)
+    header = json.loads((bin_dir / "model.json").read_text(encoding="utf-8"))
+    for key in ("reg_lambda", "colsample_bynode", "max_bin", "bagging_folds", "calibrate"):
+        header["estimator"].pop(key, None)
+    (bin_dir / "model.json").write_text(json.dumps(header, indent=2), encoding="utf-8")
+
+    loaded_bin = pg.Model.load(bin_dir)
+    assert isinstance(loaded_bin.estimator, XGBoost)
+    assert loaded_bin.estimator.search_space() == {}
+    assert loaded_bin.estimator.reg_lambda == 1.0
+    assert loaded_bin.estimator.colsample_bynode == 1.0
+    assert loaded_bin.estimator.max_bin == 256
+    assert loaded_bin.estimator.bagging_folds == 1
+    assert loaded_bin.estimator.calibrate == "none"
+    np.testing.assert_allclose(
+        pg.predict(loaded_bin, data, rows=part.test).risk, bin_ref, atol=1e-12, rtol=1e-12
+    )
+
+    # 2. SurvivalXGBoost legacy payload (strip Tier-2 keys and method -> defaults to "discrete").
+    surv_est = SurvivalXGBoost(
+        method="discrete",
+        n_intervals=3,
+        n_trees=5,
+        max_depth=3,
+        learning_rate=0.1,
+        min_child_weight=1.0,
+        reg_lambda=1.0,
+        colsample_bynode=1.0,
+        max_bin=256,
+    )
+    surv_model = pg.fit(surv_est, data, part, horizons=[180, 365], seed=0)
+    surv_ref = pg.predict(surv_model, data, rows=part.test).risk
+    surv_dir = tmp_path / "legacy_surv_xgb"
+    surv_model.save(surv_dir)
+    s_header = json.loads((surv_dir / "model.json").read_text(encoding="utf-8"))
+    for key in ("method", "reg_lambda", "colsample_bynode", "max_bin"):
+        s_header["estimator"].pop(key, None)
+    (surv_dir / "model.json").write_text(json.dumps(s_header, indent=2), encoding="utf-8")
+
+    loaded_surv = pg.Model.load(surv_dir)
+    assert isinstance(loaded_surv.estimator, SurvivalXGBoost)
+    assert loaded_surv.estimator.search_space() == {}
+    assert loaded_surv.estimator.method == "discrete"
+    assert loaded_surv.estimator.reg_lambda == 1.0
+    assert loaded_surv.estimator.colsample_bynode == 1.0
+    assert loaded_surv.estimator.max_bin == 256
+    np.testing.assert_allclose(
+        pg.predict(loaded_surv, data, rows=part.test).risk, surv_ref, atol=1e-12, rtol=1e-12
+    )
+
+    # 3. Current Tier-2 XGBoost model retains its Tier-2 keys untouched on load.
+    t2_est = XGBoost(
+        n_trees=5,
+        max_depth=4,
+        learning_rate=0.05,
+        min_child_weight="auto",
+        reg_lambda=5.0,
+        colsample_bynode=0.2,
+        max_bin=64,
+        bagging_folds=2,
+        calibrate="platt",
+    )
+    t2_model = pg.fit(t2_est, data, part, seed=0)
+    t2_dir = tmp_path / "tier2_xgb"
+    t2_model.save(t2_dir)
+    loaded_t2 = pg.Model.load(t2_dir)
+    assert isinstance(loaded_t2.estimator, XGBoost)
+    assert loaded_t2.estimator.search_space() == {}
+    assert loaded_t2.estimator.reg_lambda == 5.0
+    assert loaded_t2.estimator.colsample_bynode == 0.2
+    assert loaded_t2.estimator.max_bin == 64
+    assert loaded_t2.estimator.bagging_folds == 2
+    assert loaded_t2.estimator.calibrate == "platt"
+    assert loaded_t2.estimator.min_child_weight == "auto"
+
+
+def test_model_load_backfills_legacy_pre_tier2_lightgbm_models(tmp_path: Path) -> None:
+    pytest.importorskip("lightgbm")
+    data = _synthetic_gbdt_data(seed=19)
+    part = pg.split(data, pg.Split(test_fraction=0.25, folds=2), seed=0)
+
+    # 1. Binary LightGBM legacy payload (strip Tier-2 keys).
+    bin_est = LightGBM(
+        n_trees=5,
+        num_leaves=7,
+        learning_rate=0.1,
+        min_child_samples=5,
+        min_child_weight=1.0,
+        reg_lambda=1.0,
+        max_bin=255,
+        bagging_folds=1,
+        calibrate="none",
+    )
+    bin_model = pg.fit(bin_est, data, part, seed=0)
+    bin_ref = pg.predict(bin_model, data, rows=part.test).risk
+    bin_dir = tmp_path / "legacy_lgb"
+    bin_model.save(bin_dir)
+    header = json.loads((bin_dir / "model.json").read_text(encoding="utf-8"))
+    for key in ("reg_lambda", "min_child_weight", "max_bin", "bagging_folds", "calibrate"):
+        header["estimator"].pop(key, None)
+    (bin_dir / "model.json").write_text(json.dumps(header, indent=2), encoding="utf-8")
+
+    loaded_bin = pg.Model.load(bin_dir)
+    assert isinstance(loaded_bin.estimator, LightGBM)
+    assert loaded_bin.estimator.search_space() == {}
+    assert loaded_bin.estimator.reg_lambda == 1.0
+    assert loaded_bin.estimator.min_child_weight == 1.0
+    assert loaded_bin.estimator.max_bin == 255
+    assert loaded_bin.estimator.bagging_folds == 1
+    assert loaded_bin.estimator.calibrate == "none"
+    np.testing.assert_allclose(
+        pg.predict(loaded_bin, data, rows=part.test).risk, bin_ref, atol=1e-12, rtol=1e-12
+    )
+
+    # 2. SurvivalLightGBM legacy payload (strip Tier-2 keys and method -> defaults to "discrete").
+    surv_est = SurvivalLightGBM(
+        method="discrete",
+        n_intervals=3,
+        n_trees=5,
+        num_leaves=7,
+        learning_rate=0.1,
+        min_child_samples=5,
+        min_child_weight=1.0,
+        reg_lambda=1.0,
+        max_bin=255,
+    )
+    surv_model = pg.fit(surv_est, data, part, horizons=[180, 365], seed=0)
+    surv_ref = pg.predict(surv_model, data, rows=part.test).risk
+    surv_dir = tmp_path / "legacy_surv_lgb"
+    surv_model.save(surv_dir)
+    s_header = json.loads((surv_dir / "model.json").read_text(encoding="utf-8"))
+    for key in ("method", "reg_lambda", "max_bin"):
+        s_header["estimator"].pop(key, None)
+    (surv_dir / "model.json").write_text(json.dumps(s_header, indent=2), encoding="utf-8")
+
+    loaded_surv = pg.Model.load(surv_dir)
+    assert isinstance(loaded_surv.estimator, SurvivalLightGBM)
+    assert loaded_surv.estimator.search_space() == {}
+    assert loaded_surv.estimator.method == "discrete"
+    assert loaded_surv.estimator.reg_lambda == 1.0
+    assert loaded_surv.estimator.max_bin == 255
+    np.testing.assert_allclose(
+        pg.predict(loaded_surv, data, rows=part.test).risk, surv_ref, atol=1e-12, rtol=1e-12
+    )
+
+    # 3. Current Tier-2 LightGBM model retains its Tier-2 keys untouched on load.
+    t2_est = LightGBM(
+        n_trees=5,
+        num_leaves=7,
+        learning_rate=0.05,
+        min_child_samples=5,
+        min_child_weight="auto",
+        reg_lambda=5.0,
+        max_bin=63,
+        bagging_folds=2,
+        calibrate="platt",
+    )
+    t2_model = pg.fit(t2_est, data, part, seed=0)
+    t2_dir = tmp_path / "tier2_lgb"
+    t2_model.save(t2_dir)
+    loaded_t2 = pg.Model.load(t2_dir)
+    assert isinstance(loaded_t2.estimator, LightGBM)
+    assert loaded_t2.estimator.search_space() == {}
+    assert loaded_t2.estimator.reg_lambda == 5.0
+    assert loaded_t2.estimator.max_bin == 63
+    assert loaded_t2.estimator.bagging_folds == 2
+    assert loaded_t2.estimator.calibrate == "platt"
+    assert loaded_t2.estimator.min_child_weight == "auto"

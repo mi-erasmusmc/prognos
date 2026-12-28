@@ -599,3 +599,238 @@ def test_prepared_test_set_survival_linear_weights_without_baseline_falls_back()
         pred_prep = pg.predict(model, prep)
     pred_ref = pg.predict(model, data, rows=part.test)
     np.testing.assert_allclose(pred_prep.risk, pred_ref.risk, atol=1e-12, rtol=1e-12)
+
+
+def _synthetic_sparse_binary_data(
+    seed: int = 41, *, repeated_persons: bool = False
+) -> pg.PredictionData:
+    """Build synthetic PredictionData with both dense and sparse (<10 nnz) binary covariates."""
+    from datetime import date
+
+    from prognos._data import Attrition, AttritionStep
+    from prognos._db.population import SEX_CATEGORIES, population_schema
+    from prognos._provenance import capture_provenance
+
+    rng = np.random.default_rng(seed)
+    n = 300
+    n_dense = 8
+    n_sparse = 12
+    n_cols = n_dense + n_sparse
+    rows_arr: list[int] = []
+    cols_arr: list[int] = []
+    vals_arr: list[float] = []
+    z = np.zeros(n, dtype=np.float64)
+    weights = rng.normal(0.0, 0.7, size=n_dense)
+    for j in range(n_dense):
+        present = np.flatnonzero(rng.random(n) < 0.35)
+        for i in present.tolist():
+            rows_arr.append(i)
+            cols_arr.append(j)
+            vals_arr.append(1.0)
+        z[present] += weights[j]
+    # Sparse features with 4..7 non-zeros each: survive RemoveRareCovariates(min_fraction=0.005)
+    # but have strictly fewer than min_child_samples=10 non-zeros so feature_pre_filter matters.
+    for s in range(n_sparse):
+        col = n_dense + s
+        count = 4 + (s % 4)
+        chosen = rng.choice(n, size=count, replace=False)
+        for i in sorted(chosen.tolist()):
+            rows_arr.append(i)
+            cols_arr.append(col)
+            vals_arr.append(1.0)
+
+    probs = 1.0 / (1.0 + np.exp(-(z - float(np.mean(z)))))
+    outcome = rng.random(n) < probs
+    cov_ids = [100 + j for j in range(n_cols)]
+    ref = pa.table(
+        {
+            "covariate_id": pa.array(cov_ids, type=pa.int64()),
+            "name": [f"f_{j}" for j in range(n_cols)],
+            "analysis": ["bin"] * n_cols,
+            "concept_id": pa.array(cov_ids, type=pa.int64()),
+            "window_start": pa.array([-365] * n_cols, type=pa.int32()),
+            "window_end": pa.array([-1] * n_cols, type=pa.int32()),
+            "missing_means_zero": pa.array([True] * n_cols, type=pa.bool_()),
+            "is_binary": pa.array([True] * n_cols, type=pa.bool_()),
+        }
+    )
+    cov_table = pa.table(
+        {
+            "row_id": pa.array(rows_arr, type=pa.int32()),
+            "covariate_id": pa.array([cov_ids[c] for c in cols_arr], type=pa.int64()),
+            "value": pa.array(vals_arr, type=pa.float32()),
+            "day_offset": pa.nulls(len(rows_arr), type=pa.int32()),
+        }
+    )
+    cov_data = CovariateData._create(ref, n_rows=n, table=cov_table, all_cols_in_reference=True)
+    person_ids = (
+        np.repeat(np.arange(1000, 1000 + n // 2, dtype=np.int64), 2)
+        if repeated_persons
+        else np.arange(1000, 1000 + n, dtype=np.int64)
+    )
+    sex_dict = pa.DictionaryArray.from_arrays(
+        pa.array(np.arange(n, dtype=np.int8) % 2, type=pa.int8()),
+        pa.array(SEX_CATEGORIES, type=pa.string()),
+    )
+    pop = pa.table(
+        [
+            pa.array(np.arange(n, dtype=np.int32), type=pa.int32()),
+            pa.array(person_ids, type=pa.int64()),
+            pa.array([date(2020, 1, 1)] * n, type=pa.date32()),
+            pa.array(outcome, type=pa.bool_()),
+            pa.array([int(rng.integers(10, 360)) if y else None for y in outcome], type=pa.int32()),
+            pa.array([365] * n, type=pa.int32()),
+            pa.array([True] * n, type=pa.bool_()),
+            pa.array([365] * n, type=pa.int32()),
+            pa.array(rng.integers(30, 80, size=n, dtype=np.int16), type=pa.int16()),
+            sex_dict,
+            pa.nulls(n, type=pa.string()),
+            pa.nulls(n, type=pa.string()),
+        ],
+        schema=population_schema(),
+    )
+    attrition = Attrition._create(
+        (
+            AttritionStep(
+                step="target_cohort",
+                description="Synthetic sparse binary cohort",
+                entries=n,
+                persons=int(np.unique(person_ids).size),
+                outcomes=int(outcome.sum()),
+                removed_entries=0,
+                removed_persons=0,
+            ),
+        )
+    )
+    problem = pg.Problem(
+        target=pg.Cohort(1),
+        outcome=pg.Cohort(3),
+        time_at_risk=pg.TimeAtRisk(1, 365),
+        name="synthetic_sparse_binary",
+    )
+    return pg.PredictionData._create(
+        problem=problem,
+        covariates=Covariates([Demographics()]),
+        population=pop,
+        attrition=attrition,
+        covariate_data=cov_data,
+        source=None,
+        provenance=capture_provenance(
+            spec_hash="synthetic_sparse_binary_hash", source=None, seed=seed
+        ),
+    )
+
+
+def test_prepared_split_lightgbm_feature_pre_filter_parity() -> None:
+    """PreparedSplit matches fit() for LightGBM when features have < min_child_samples nnz."""
+    pytest.importorskip("lightgbm")
+    data = _synthetic_sparse_binary_data(seed=41)
+    part = pg.split(data, pg.Split(test_fraction=0.25, folds=3), seed=42)
+
+    est = pg.LightGBM(
+        n_trees=15,
+        num_leaves=15,
+        learning_rate=0.1,
+        reg_lambda=1.0,
+        min_child_weight=1.0,
+        bagging_folds=1,
+        calibrate="none",
+        colsample_bytree=0.5,
+        min_child_samples=10,
+    )
+    direct = pg.fit(est, data, part, seed=42)
+    with pg.prepare(data, part, for_estimator=est, seed=42) as prep:
+        # Confirm sparse (< min_child_samples) features survived preprocessing into LightGBM.
+        full_csr = prep.training.full_train.features.to_csr()
+        col_nnz = np.diff(full_csr.tocsc().indptr)
+        assert int(np.count_nonzero((col_nnz > 0) & (col_nnz < 10))) >= 6
+        via_prep = pg.fit(est, prep)
+        pred_prep = pg.predict(via_prep, prep)
+
+    pred_direct = pg.predict(direct, data, rows=part.test)
+    assert direct.cv_predictions is not None and via_prep.cv_predictions is not None
+    np.testing.assert_allclose(
+        via_prep.cv_predictions.risk, direct.cv_predictions.risk, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(pred_prep.risk, pred_direct.risk, atol=1e-12, rtol=1e-12)
+
+    # Multi-candidate grid tuning min_child_samples also preserves exact parity.
+    est_grid = pg.LightGBM(
+        n_trees=15,
+        num_leaves=15,
+        learning_rate=0.1,
+        reg_lambda=1.0,
+        min_child_weight=1.0,
+        bagging_folds=1,
+        calibrate="none",
+        colsample_bytree=0.5,
+        min_child_samples=pg.Choice([10, 20]),
+    )
+    direct_grid = pg.fit(est_grid, data, part, seed=42)
+    with pg.prepare(data, part, for_estimator=est_grid, seed=42) as prep:
+        via_prep_grid = pg.fit(est_grid, prep)
+        pred_prep_grid = pg.predict(via_prep_grid, prep)
+
+    pred_direct_grid = pg.predict(direct_grid, data, rows=part.test)
+    assert direct_grid.cv_predictions is not None and via_prep_grid.cv_predictions is not None
+    np.testing.assert_allclose(
+        via_prep_grid.cv_predictions.risk, direct_grid.cv_predictions.risk, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(pred_prep_grid.risk, pred_direct_grid.risk, atol=1e-12, rtol=1e-12)
+
+    # SurvivalLightGBM also preserves exact parity on PreparedSplit.
+    surv_est = pg.SurvivalLightGBM(
+        method="cox",
+        n_trees=10,
+        num_leaves=15,
+        learning_rate=0.1,
+        reg_lambda=1.0,
+        colsample_bytree=0.5,
+        min_child_samples=10,
+    )
+    direct_surv = pg.fit(surv_est, data, part, horizons=[180, 365], seed=42)
+    with pg.prepare(data, part, for_estimator=surv_est, seed=42) as prep:
+        via_prep_surv = pg.fit(surv_est, prep, horizons=[180, 365])
+        pred_prep_surv = pg.predict(via_prep_surv, prep)
+
+    pred_direct_surv = pg.predict(direct_surv, data, rows=part.test)
+    assert direct_surv.cv_predictions is not None and via_prep_surv.cv_predictions is not None
+    np.testing.assert_allclose(
+        via_prep_surv.cv_predictions.risk, direct_surv.cv_predictions.risk, atol=1e-12, rtol=1e-12
+    )
+    np.testing.assert_allclose(pred_prep_surv.risk, pred_direct_surv.risk, atol=1e-12, rtol=1e-12)
+
+
+def test_prepared_split_propagates_person_ids_to_folds_and_validation_splits() -> None:
+    """PreparedSplit attaches aligned person_ids to fold TrainingData and validation splits."""
+    data = _synthetic_sparse_binary_data(seed=53, repeated_persons=True)
+    part = pg.split(data, pg.Split(test_fraction=0.25, folds=3), seed=7)
+    row_to_person = dict(
+        zip(
+            data.population.column("row_id").to_pylist(),
+            data.population.column("person_id").to_pylist(),
+            strict=True,
+        )
+    )
+    with pg.prepare(data, part, preprocessing=(), seed=7) as prep:
+        assert prep.training.full_train.person_ids is not None
+        for fold in prep.training.folds:
+            assert fold.train.person_ids is not None
+            np.testing.assert_array_equal(fold.train.person_ids, fold.train_person_ids)
+            split_td = fold.validation_split(0.2, 99)
+            assert split_td.person_ids is not None
+            expected_train_pids = np.array(
+                [row_to_person[int(r)] for r in split_td.features.row_ids.tolist()],
+                dtype=np.int64,
+            )
+            np.testing.assert_array_equal(split_td.person_ids, expected_train_pids)
+            assert split_td.validation is not None
+            assert split_td.validation.person_ids is not None
+            expected_val_pids = np.array(
+                [row_to_person[int(r)] for r in split_td.validation.features.row_ids.tolist()],
+                dtype=np.int64,
+            )
+            np.testing.assert_array_equal(split_td.validation.person_ids, expected_val_pids)
+            assert not (
+                set(split_td.person_ids.tolist()) & set(split_td.validation.person_ids.tolist())
+            )

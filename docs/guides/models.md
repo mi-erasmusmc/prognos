@@ -47,11 +47,16 @@ estimator shares the same cross-validation, preprocessing, evaluation, and repor
     Both tree backends hold out 10% of each fold's training people (strictly by `person_id`) for
     early stopping, keep binary covariates sparse, preserve missing measurement values natively,
     and save pure JSON/text models without pickle. By default, binary `XGBoost` and `LightGBM`
-    use prevalence-scaled `min_child_weight="auto"`, `max_bin=64/63`, `reg_lambda` tuning, and a
-    5-fold person-grouped bagged ensemble with out-of-fold Platt recalibration (`bagging_folds=5`,
-    `calibrate="platt"`). For time-to-event survival outcomes, use `pg.SurvivalXGBoost`
-    (`method="cox"` default, or `"dct"` for unexpanded non-proportional hazards, `"discrete"`,
-    `"poisson"`) or `pg.SurvivalLightGBM` (`method="cox"` default, `"discrete"`, `"poisson"`):
+    use prevalence-scaled `min_child_weight="auto"`, `max_bin=64/63`, and `reg_lambda` tuning:
+    CV tuning folds fit a single early-stopped booster for speed, while the final model refit
+    (`validation=None`) runs a `bagging_folds`-fold person-grouped bagged ensemble with
+    out-of-fold Platt calibration (`bagging_folds=5`, `calibrate="platt"`). For time-to-event
+    survival outcomes, use `pg.SurvivalXGBoost` (`method="cox"` default, or `"dct"` for
+    unexpanded non-proportional hazards, `"discrete"`, `"poisson"`) or `pg.SurvivalLightGBM`
+    (`method="cox"` default, `"discrete"`, `"poisson"`). With `method="cox"`, validation slope
+    and O/E baseline recalibration apply when a validation set is supplied (e.g., CV folds),
+    while the final full-data refit uses the training Breslow baseline (and can be recalibrated
+    with `pg.recalibrate(...)`):
 
     ```python
     import prognos as pg

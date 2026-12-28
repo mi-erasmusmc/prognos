@@ -653,7 +653,7 @@ def test_meds_tab_end_to_end_eunomia_gbdt() -> None:
 def test_large_scale_gbdt_streaming_and_hybrid_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """XGBoost DataIter streaming & LightGBM hybrid Sequence match monolithic predictions."""
+    """XGBoost DataIter streaming & LightGBM zero-NaN dense/sparse modes match predictions."""
     rng = np.random.default_rng(7)
     n = 240
     x_bin = (rng.random(n) < 0.4).astype(np.float64)
@@ -811,28 +811,29 @@ def test_large_scale_gbdt_streaming_and_hybrid_parity(
     monkeypatch.undo()
     assert np.max(np.abs(p_xgb_mono - p_xgb_stream)) < 1e-6
 
-    # 2. LightGBM monolithic vs forced streamed CSR + sparse=True + save/load + importance:
+    # 2. LightGBM zero-NaN path: dense vs sparse=True parity + save/load + importance:
     lgb_spec = pg.LightGBM(n_trees=20, num_leaves=15, learning_rate=0.1)
-    monkeypatch.setattr(lightgbm_mod, "_SPARSE_CELL_THRESHOLD", 0)
-    res_lgb_mono = pg.develop(problem, data, estimator=lgb_spec, split=sp, seed=42)
-    p_lgb_mono = (
-        pg.predict(res_lgb_mono.model, data, label="train").to_arrow().column("risk").to_numpy()
+    res_lgb_dense = pg.develop(problem, data, estimator=lgb_spec, split=sp, seed=42)
+    p_lgb_dense = (
+        pg.predict(res_lgb_dense.model, data, label="train").to_arrow().column("risk").to_numpy()
     )
 
-    monkeypatch.setattr(lightgbm_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
-    res_lgb_hybrid = pg.develop(problem, data, estimator=lgb_spec, split=sp, seed=42)
-    p_lgb_hybrid = (
-        pg.predict(res_lgb_hybrid.model, data, label="train").to_arrow().column("risk").to_numpy()
+    monkeypatch.setattr(lightgbm_mod, "_SPARSE_CELL_THRESHOLD", 0)
+    res_lgb_sparse = pg.develop(problem, data, estimator=lgb_spec, split=sp, seed=42)
+    p_lgb_sparse = (
+        pg.predict(res_lgb_sparse.model, data, label="train").to_arrow().column("risk").to_numpy()
     )
-    lgb_dir = tmp_path / "lgb_hybrid"
-    res_lgb_hybrid.model.save(lgb_dir)
+    lgb_dir = tmp_path / "lgb_zero_nan"
+    res_lgb_sparse.model.save(lgb_dir)
     loaded_lgb = pg.Model.load(lgb_dir)
     p_lgb_loaded = pg.predict(loaded_lgb, data, label="train").to_arrow().column("risk").to_numpy()
     monkeypatch.undo()
 
-    assert np.max(np.abs(p_lgb_mono - p_lgb_hybrid)) < 1e-12
-    assert np.max(np.abs(p_lgb_hybrid - p_lgb_loaded)) == 0.0
-    assert res_lgb_mono.model.fitted_estimator.importance() == pytest.approx(
+    assert isinstance(res_lgb_sparse.model.fitted_estimator, lightgbm_mod.LightGBMFitted)
+    assert res_lgb_sparse.model.fitted_estimator._zero_as_missing_labs is True
+    assert np.max(np.abs(p_lgb_dense - p_lgb_sparse)) < 1e-12
+    assert np.max(np.abs(p_lgb_sparse - p_lgb_loaded)) == 0.0
+    assert res_lgb_dense.model.fitted_estimator.importance() == pytest.approx(
         loaded_lgb.fitted_estimator.importance(), rel=1e-12
     )
 
@@ -897,13 +898,12 @@ def test_lightgbm_streamed_validation_with_constant_and_empty_cols(
         n_trees=20, num_leaves=15, learning_rate=0.1, reg_lambda=1.0, early_stopping_rounds=5
     )
 
+    p_dense = spec.fit(td_tr).predict_risk(f_va)
     monkeypatch.setattr(lightgbm_mod, "_SPARSE_CELL_THRESHOLD", 0)
-    p_mono = spec.fit(td_tr).predict_risk(f_va)
-    monkeypatch.setattr(lightgbm_mod, "_MAX_DENSE_ZERO_ELEMENTS", 100)
-    p_stream = spec.fit(td_tr).predict_risk(f_va)
+    p_sparse = spec.fit(td_tr).predict_risk(f_va)
     monkeypatch.undo()
 
-    assert np.max(np.abs(p_mono - p_stream)) < 1e-12
+    assert np.max(np.abs(p_dense - p_sparse)) < 1e-12
 
     # Also exercise the subsampled column-binning branch (sample_cnt < n_rows).
     lgb = lightgbm_mod._lightgbm()

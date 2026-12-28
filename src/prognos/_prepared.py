@@ -677,6 +677,18 @@ def _with_fit_context(
     )
 
 
+def _lgb_min_child_samples(estimators: Sequence[Estimator]) -> int | None:
+    """Return the minimum concrete ``min_child_samples`` across LightGBM estimators."""
+    vals = [
+        int(mcs)
+        for est in estimators
+        if type(est).__name__ in ("LightGBM", "SurvivalLightGBM")
+        and isinstance(mcs := getattr(est, "min_child_samples", None), int)
+        and not isinstance(mcs, bool)
+    ]
+    return min(vals) if vals else None
+
+
 class PreparedSplit:
     """Pre-sliced, preprocessed folds and full training set reused across multiple estimators.
 
@@ -1123,10 +1135,16 @@ class PreparedSplit:
         """Fit final estimator on ``full_train``, sharing read-only backend data safely."""
         if not self._cache_backends:
             return estimator.fit(training)
+        lgb_mcs = _lgb_min_child_samples((estimator,))
         with (
             cyclops_fold_cache(self._cyclops_full_cache, reset_warm_starts=True),
             boosting_fold_cache(self._boosting_entries, self._boosting_prepared, max_entries=4),
-            lightgbm_fold_cache(self._lightgbm_entries, self._lightgbm_prepared, max_entries=4),
+            lightgbm_fold_cache(
+                self._lightgbm_entries,
+                self._lightgbm_prepared,
+                max_entries=4,
+                min_child_samples=lgb_mcs,
+            ),
         ):
             return estimator.fit(training)
 
@@ -1234,6 +1252,7 @@ class PreparedSplit:
         group = np.full(n_rows, -1, dtype=np.int64)
         for fold in training.folds:
             group[fold.held_out_indices] = fold.fold_index
+        lgb_min_mcs = _lgb_min_child_samples([cand.estimator for cand in options])
 
         def _score_survival(
             risk_arr: NDArray[np.float64], lp_arr: NDArray[np.float64] | None
@@ -1290,7 +1309,10 @@ class PreparedSplit:
                     )
                     cm_lgb = (
                         lightgbm_fold_cache(
-                            self._lightgbm_entries, self._lightgbm_prepared, max_entries=8
+                            self._lightgbm_entries,
+                            self._lightgbm_prepared,
+                            max_entries=8,
+                            min_child_samples=lgb_min_mcs,
                         )
                         if self._cache_backends
                         else contextlib.nullcontext()
@@ -1376,7 +1398,12 @@ class PreparedSplit:
                 else contextlib.nullcontext()
             )
             cm_lgb = (
-                lightgbm_fold_cache(self._lightgbm_entries, self._lightgbm_prepared, max_entries=8)
+                lightgbm_fold_cache(
+                    self._lightgbm_entries,
+                    self._lightgbm_prepared,
+                    max_entries=8,
+                    min_child_samples=lgb_min_mcs,
+                )
                 if self._cache_backends
                 else contextlib.nullcontext()
             )
@@ -1767,6 +1794,7 @@ def prepare(
                 seed=derive_seed(seed, f"fit.fold_{k}.preprocessing"),
                 threads=threads,
                 outcome_type=prep_outcome_type,
+                person_ids=fit_persons,
             )
             f_steps, f_train_feat = fit_steps(steps, prep_td)
             f_held_feat = apply_steps(f_steps, held_raw)
@@ -1778,6 +1806,7 @@ def prepare(
                 seed=derive_seed(seed, f"fit.fold_{k}"),
                 threads=threads,
                 outcome_type=prep_outcome_type,
+                person_ids=fit_persons,
             )
 
             def _make_splitter(
@@ -1816,6 +1845,7 @@ def prepare(
         seed=derive_seed(seed, "fit.final.preprocessing"),
         threads=threads,
         outcome_type=prep_outcome_type,
+        person_ids=persons,
     )
     full_steps, full_feat = fit_steps(steps, full_prep_td)
     full_train_td = TrainingData(

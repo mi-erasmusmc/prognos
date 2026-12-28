@@ -413,10 +413,13 @@ class XGBoost(Estimator):
     ``RemoveRedundantCovariates(one_hot=False, duplicates=True)``. Missing values are
     handled natively by the trees.
 
-    By default, the final model fits a 5-fold person-grouped bagged ensemble
-    (``bagging_folds=5``) with nested early stopping per fold and 2-parameter out-of-fold
-    Platt recalibration (``calibrate="platt"``), plus prevalence-scaled
-    ``min_child_weight="auto"`` (``max(1.0, min(25.0, 0.1 * n) * p * (1 - p))``). Pass
+    During cross-validation tuning (when a validation split is supplied), each fold fits
+    a single early-stopped booster for speed. For the final model refit
+    (``validation=None``), the default runs a ``bagging_folds``-fold person-grouped
+    bagged ensemble (``bagging_folds=5``) with nested early stopping per fold and
+    2-parameter out-of-fold Platt calibration (``calibrate="platt"``), plus
+    prevalence-scaled ``min_child_weight="auto"``
+    (``max(1.0, min(25.0, 0.1 * n) * p * (1 - p))``). Pass
     ``bagging_folds=1, calibrate="none"`` for a single uncalibrated booster refit.
 
     Args:
@@ -565,11 +568,13 @@ class LightGBM(Estimator):
     covariates use zero-``NaN`` ``LGBM_DatasetAddFeaturesFrom`` with
     ``zero_as_missing=True`` (shifting stored readings within ``1e-35`` to ``1e-30``).
 
-    By default, the final model fits a 5-fold person-grouped bagged ensemble
-    (``bagging_folds=5``) with nested early stopping per fold and 2-parameter out-of-fold
-    Platt recalibration (``calibrate="platt"``), plus prevalence-scaled
-    ``min_child_weight="auto"``. Pass ``bagging_folds=1, calibrate="none"`` for a single
-    uncalibrated booster refit.
+    During cross-validation tuning (when a validation split is supplied), each fold fits
+    a single early-stopped booster for speed. For the final model refit
+    (``validation=None``), the default runs a ``bagging_folds``-fold person-grouped
+    bagged ensemble (``bagging_folds=5``) with nested early stopping per fold and
+    2-parameter out-of-fold Platt calibration (``calibrate="platt"``), plus
+    prevalence-scaled ``min_child_weight="auto"``. Pass
+    ``bagging_folds=1, calibrate="none"`` for a single uncalibrated booster refit.
 
     Args:
         n_trees: Upper limit on the number of trees; early stopping may use fewer.
@@ -694,8 +699,10 @@ class SurvivalXGBoost(Estimator):
     Supports four survival formulations via ``method``:
 
     - ``"cox"`` (default): exact ``O(N + T_max)`` day-bucketed Breslow Cox partial
-      likelihood on unexpanded patient rows, paired with held-out validation baseline
-      recalibration and a Breslow baseline hazard.
+      likelihood on unexpanded patient rows with a Breslow baseline hazard. Validation
+      slope and O/E baseline recalibration apply when a validation set is supplied
+      (e.g., CV folds), while the final full-data refit uses the training Breslow
+      baseline (and can be recalibrated with ``pg.recalibrate(...)``).
     - ``"dct"`` (non-proportional hazards): unexpanded ``N``-row vector-leaf
       (``multi_output_tree``) smooth DCT-II piecewise-exponential Poisson survival across
       ``n_intervals`` intervals with ``n_basis`` cosine basis functions.
@@ -818,9 +825,13 @@ class SurvivalLightGBM(Estimator):
     ``RemoveRedundantCovariates(one_hot=False, duplicates=True)``.
 
     Supports ``method="cox"`` (default, exact ``O(N + T_max)`` day-bucketed Breslow Cox
-    partial likelihood on unexpanded patient rows), ``method="discrete"`` (MEDS-Tab
-    SurvPE discrete-time conditional hazard), and ``method="poisson"`` (piecewise-
-    exponential hazard with exact continuous-time exposure offset). Non-event
+    partial likelihood on unexpanded patient rows with a Breslow baseline hazard),
+    ``method="discrete"`` (MEDS-Tab SurvPE discrete-time conditional hazard), and
+    ``method="poisson"`` (piecewise-exponential hazard with exact continuous-time
+    exposure offset). For ``method="cox"``, validation slope and O/E baseline
+    recalibration apply when a validation set is supplied (e.g., CV folds), while the
+    final full-data refit uses the training Breslow baseline (and can be recalibrated
+    with ``pg.recalibrate(...)``). For ``"discrete"`` and ``"poisson"``, non-event
     person-period rows are subsampled with exact likelihood correction when total
     expanded rows exceed ``max_person_periods``.
 

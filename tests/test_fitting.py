@@ -291,3 +291,282 @@ def test_prior_scale_start_and_uni_modal_step() -> None:
         local_fit=False,
     )
     assert isinstance(more_convex, bool) and nxt_convex > 0.0
+
+
+def _repeated_encounter_single_pos_person_cv_fixture() -> tuple[
+    Features,
+    NDArray[np.bool_],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    list[NDArray[np.int64]],
+]:
+    """Build a 2-fold repeated-encounter cohort where each fold has 1 positive person (3 rows)."""
+    from scipy.sparse import csr_array
+
+    rng = np.random.default_rng(123)
+    # Fold 0 (rows 0..19): person 0 (3 positive rows) + persons 10..17 (17 negative rows)
+    # Fold 1 (rows 20..39): person 1 (3 positive rows) + persons 20..27 (17 negative rows)
+    fold0_persons = np.array(
+        [0, 0, 0, 10, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17],
+        dtype=np.int64,
+    )
+    fold1_persons = np.array(
+        [1, 1, 1, 20, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27],
+        dtype=np.int64,
+    )
+    persons = np.concatenate([fold0_persons, fold1_persons])
+    n = int(persons.size)
+    outcome = np.zeros(n, dtype=np.bool_)
+    outcome[[0, 1, 2, 20, 21, 22]] = True
+    days = np.full(n, 365, dtype=np.int64)
+    X = rng.binomial(1, 0.4, size=(n, 4)).astype(np.float64)
+    X[outcome, 0] = 1.0
+    reference = pa.table(
+        {
+            "covariate_id": pa.array([1, 2, 3, 4], pa.int64()),
+            "name": ["x1", "x2", "x3", "x4"],
+            "analysis": ["bin"] * 4,
+            "concept_id": pa.array([1, 2, 3, 4], pa.int64()),
+            "is_binary": pa.array([True] * 4, pa.bool_()),
+            "missing_means_zero": pa.array([True] * 4, pa.bool_()),
+        }
+    )
+    features = Features.from_csr(
+        csr_array(X),
+        reference,
+        row_ids=np.arange(n, dtype=np.int64),
+    )
+    folds = [np.arange(0, 20, dtype=np.int64), np.arange(20, 40, dtype=np.int64)]
+    return features, outcome, days, persons, folds
+
+
+def test_cross_validate_propagates_person_ids_with_and_without_validation_split() -> None:
+    from scipy.sparse import csr_array
+
+    recorded: list[
+        tuple[NDArray[np.int64], NDArray[np.int64] | None, NDArray[np.int64] | None]
+    ] = []
+
+    @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+    class _PersonRecordingEstimator(Estimator):
+        validation_fraction: ClassVar[float] = 0.25
+
+        def fit(self, training: TrainingData) -> FittedEstimator:
+            val_pids = None if training.validation is None else training.validation.person_ids
+            recorded.append(
+                (
+                    training.features.row_ids.copy(),
+                    None if training.person_ids is None else training.person_ids.copy(),
+                    None if val_pids is None else val_pids.copy(),
+                )
+            )
+            if training.validation is not None:
+                assert training.person_ids is not None
+                assert training.validation.person_ids is not None
+                assert training.person_ids.shape == (training.features.n_rows,)
+                assert training.validation.person_ids.shape == (
+                    training.validation.features.n_rows,
+                )
+                assert not (
+                    set(training.person_ids.tolist()) & set(training.validation.person_ids.tolist())
+                )
+            return _Constant()
+
+    # Case 1: Enough positive & negative people per fold -> validation split is non-empty.
+    n = 40
+    reference = pa.table(
+        {
+            "covariate_id": pa.array([1], pa.int64()),
+            "name": ["x"],
+            "analysis": ["Demographics"],
+            "concept_id": pa.array([0], pa.int64()),
+            "is_binary": [True],
+            "missing_means_zero": [True],
+        }
+    )
+    features = Features.from_csr(
+        csr_array(np.ones((n, 1))), reference, row_ids=np.arange(n, dtype=np.int64)
+    )
+    persons = np.repeat(np.arange(n // 2, dtype=np.int64), 2)
+    outcome = persons % 4 == 0
+    folds = [np.arange(0, n // 2, dtype=np.int64), np.arange(n // 2, n, dtype=np.int64)]
+    recorded.clear()
+    cross_validate(
+        candidates(_PersonRecordingEstimator(), pg.Tuning(), seed=0),
+        [],
+        features,
+        outcome,
+        np.ones(n, dtype=np.int64),
+        persons,
+        folds,
+        scorer=log_likelihood,
+        seed=5,
+        threads=1,
+    )
+    assert len(recorded) == 2
+    for row_ids, train_pids, val_pids in recorded:
+        assert train_pids is not None and val_pids is not None
+        np.testing.assert_array_equal(train_pids, persons[row_ids])
+
+    # Case 2: Only 1 positive person (with repeated entries) per fold -> _set_aside returns empty.
+    f2, y2, d2, p2, folds2 = _repeated_encounter_single_pos_person_cv_fixture()
+    recorded.clear()
+    cross_validate(
+        candidates(_PersonRecordingEstimator(), pg.Tuning(), seed=0),
+        [],
+        f2,
+        y2,
+        d2,
+        p2,
+        folds2,
+        scorer=log_likelihood,
+        seed=5,
+        threads=1,
+    )
+    assert len(recorded) == 2
+    for row_ids, train_pids, val_pids in recorded:
+        assert val_pids is None
+        assert train_pids is not None
+        np.testing.assert_array_equal(train_pids, p2[row_ids])
+
+
+def test_cross_validate_xgboost_empty_set_aside_never_splits_patient_across_bags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("xgboost")
+    import prognos._backends.boosting as boosting_mod
+
+    features, outcome, days, persons, folds = _repeated_encounter_single_pos_person_cv_fixture()
+    for k, held in enumerate(folds):
+        fitting = np.setdiff1d(np.arange(features.n_rows, dtype=np.int64), held)
+        _, aside = _set_aside(
+            persons[fitting],
+            0.1,
+            derive_seed(11, f"fit.fold_{k}.validation_rows"),
+            outcome=outcome[fitting],
+        )
+        assert aside.size == 0
+
+    seen_person_ids: list[NDArray[np.int64] | None] = []
+    bag_counts: list[int] = []
+    platt_params: list[tuple[float, float] | None] = []
+    bag_splits_returned: list[int] = []
+
+    orig_bag_folds = boosting_mod._person_stratified_bag_folds
+    orig_fit = boosting_mod.fit_boosting
+
+    def _spy_bag_folds(
+        y: NDArray[np.bool_],
+        pids: NDArray[np.int64] | None,
+        n_folds: int,
+        seed: int,
+    ) -> list[tuple[NDArray[np.int64], NDArray[np.int64]]]:
+        splits = orig_bag_folds(y, pids, n_folds, seed)
+        bag_splits_returned.append(len(splits))
+        return splits
+
+    def _spy_fit(
+        spec: pg.XGBoost,
+        training: TrainingData,
+        **kwargs: object,
+    ) -> boosting_mod.BoostingFitted:
+        seen_person_ids.append(training.person_ids)
+        fitted = orig_fit(spec, training, **kwargs)  # type: ignore[arg-type]
+        bag_counts.append(fitted.n_bags)
+        platt_params.append(fitted.platt_calibration)
+        return fitted
+
+    monkeypatch.setattr(boosting_mod, "_person_stratified_bag_folds", _spy_bag_folds)
+    monkeypatch.setattr(boosting_mod, "fit_boosting", _spy_fit)
+
+    est = pg.XGBoost(n_trees=5, max_depth=3, learning_rate=0.1, reg_lambda=1.0)
+    assert est.bagging_folds == 5 and est.calibrate == "platt"
+    found = cross_validate(
+        candidates(est, pg.Tuning(), seed=0),
+        [],
+        features,
+        outcome,
+        days,
+        persons,
+        folds,
+        scorer=log_likelihood,
+        seed=11,
+        threads=1,
+    )
+    assert len(seen_person_ids) == 2
+    for k, pids in enumerate(seen_person_ids):
+        fitting = np.setdiff1d(np.arange(features.n_rows, dtype=np.int64), folds[k])
+        assert pids is not None
+        np.testing.assert_array_equal(pids, persons[fitting])
+    assert bag_splits_returned == [0, 0]
+    assert bag_counts == [1, 1]
+    assert platt_params == [None, None]
+    assert bool(np.all(np.isfinite(found.risk)))
+    assert bool(np.all((found.risk >= 0.0) & (found.risk <= 1.0)))
+
+
+def test_cross_validate_lightgbm_empty_set_aside_never_splits_patient_across_bags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("lightgbm")
+    import prognos._backends.lightgbm as lgb_mod
+
+    features, outcome, days, persons, folds = _repeated_encounter_single_pos_person_cv_fixture()
+    seen_person_ids: list[NDArray[np.int64] | None] = []
+    bag_counts: list[int] = []
+    platt_params: list[tuple[float, float] | None] = []
+    bag_splits_returned: list[int] = []
+
+    orig_bag_folds = lgb_mod._person_stratified_bag_folds
+    orig_fit = lgb_mod.fit_lightgbm
+
+    def _spy_bag_folds(
+        y: NDArray[np.bool_],
+        pids: NDArray[np.int64] | None,
+        n_folds: int,
+        seed: int,
+    ) -> list[tuple[NDArray[np.int64], NDArray[np.int64]]]:
+        splits = orig_bag_folds(y, pids, n_folds, seed)
+        bag_splits_returned.append(len(splits))
+        return splits
+
+    def _spy_fit(
+        spec: pg.LightGBM,
+        training: TrainingData,
+        **kwargs: object,
+    ) -> lgb_mod.LightGBMFitted:
+        seen_person_ids.append(training.person_ids)
+        fitted = orig_fit(spec, training, **kwargs)  # type: ignore[arg-type]
+        bag_counts.append(fitted.n_bags)
+        platt_params.append(fitted.platt_calibration)
+        return fitted
+
+    monkeypatch.setattr(lgb_mod, "_person_stratified_bag_folds", _spy_bag_folds)
+    monkeypatch.setattr(lgb_mod, "fit_lightgbm", _spy_fit)
+
+    est = pg.LightGBM(
+        n_trees=5, num_leaves=7, learning_rate=0.1, min_child_samples=2, reg_lambda=1.0
+    )
+    assert est.bagging_folds == 5 and est.calibrate == "platt"
+    found = cross_validate(
+        candidates(est, pg.Tuning(), seed=0),
+        [],
+        features,
+        outcome,
+        days,
+        persons,
+        folds,
+        scorer=log_likelihood,
+        seed=11,
+        threads=1,
+    )
+    assert len(seen_person_ids) == 2
+    for k, pids in enumerate(seen_person_ids):
+        fitting = np.setdiff1d(np.arange(features.n_rows, dtype=np.int64), folds[k])
+        assert pids is not None
+        np.testing.assert_array_equal(pids, persons[fitting])
+    assert bag_splits_returned == [0, 0]
+    assert bag_counts == [1, 1]
+    assert platt_params == [None, None]
+    assert bool(np.all(np.isfinite(found.risk)))
+    assert bool(np.all((found.risk >= 0.0) & (found.risk <= 1.0)))

@@ -29,6 +29,7 @@ from prognos._backends.boosting import (
     _save_tree_covariates,
     _sigmoid_margin,
     _take_feature_rows,
+    _validate_residual_margins,
     _validate_tree_predict,
     _validate_tree_training,
     _warn_if_omp_throttled,
@@ -71,6 +72,7 @@ def lightgbm_fold_cache(
     prepared: dict[Any, Any] | None = None,
     *,
     max_entries: int = 8,
+    max_prepared: int | None = None,
     min_child_samples: int | None = None,
 ) -> Generator[None, None, None]:
     """Cache prepared CSRs and binned ``lgb.Dataset`` objects in a CV fold.
@@ -82,14 +84,20 @@ def lightgbm_fold_cache(
     previous = getattr(_LIGHTGBM_CACHE, "entries", None)
     previous_prepared = getattr(_LIGHTGBM_CACHE, "prepared", None)
     previous_max = getattr(_LIGHTGBM_CACHE, "max_entries", 8)
+    previous_max_prepared = getattr(_LIGHTGBM_CACHE, "max_prepared", 16)
     previous_min_mcs = getattr(_LIGHTGBM_CACHE, "min_child_samples", None)
     owned_entries = entries is None
     owned_prepared = prepared is None
     cache: dict[Any, Any] = {} if entries is None else entries
     prep: dict[Any, Any] = {} if prepared is None else prepared
+    eff_max_entries = max(1, int(max_entries))
+    eff_max_prepared = (
+        max(16, 2 * eff_max_entries) if max_prepared is None else max(1, int(max_prepared))
+    )
     _LIGHTGBM_CACHE.entries = cache
     _LIGHTGBM_CACHE.prepared = prep
-    _LIGHTGBM_CACHE.max_entries = max(1, int(max_entries))
+    _LIGHTGBM_CACHE.max_entries = eff_max_entries
+    _LIGHTGBM_CACHE.max_prepared = eff_max_prepared
     _LIGHTGBM_CACHE.min_child_samples = (
         None if min_child_samples is None else max(1, int(min_child_samples))
     )
@@ -103,6 +111,7 @@ def lightgbm_fold_cache(
         _LIGHTGBM_CACHE.entries = previous
         _LIGHTGBM_CACHE.prepared = previous_prepared
         _LIGHTGBM_CACHE.max_entries = previous_max
+        _LIGHTGBM_CACHE.max_prepared = previous_max_prepared
         _LIGHTGBM_CACHE.min_child_samples = previous_min_mcs
 
 
@@ -123,6 +132,16 @@ def _lgb_csr_data_buffer(data: NDArray[Any]) -> tuple[NDArray[Any], int]:
     return np.ascontiguousarray(data, dtype=np.float64), _C_API_DTYPE_FLOAT64
 
 
+def _shift_near_zero_labs(values: NDArray[Any], out_dtype: type[np.floating[Any]]) -> NDArray[Any]:
+    """Shift explicitly observed ``|v| <= 1e-35`` readings to ``±1e-30`` preserving sign."""
+    near_zero = np.abs(values) <= _LGB_ZERO_THRESHOLD
+    if bool(np.any(near_zero)):
+        shift = out_dtype(_LGB_ZERO_SHIFT)
+        nz_vals = values[near_zero]
+        values[near_zero] = np.where(nz_vals < 0.0, -shift, shift)
+    return values
+
+
 def _split_csr_cnt_lab(
     csr: csr_array,
     unknown: NDArray[np.bool_],
@@ -131,14 +150,25 @@ def _split_csr_cnt_lab(
 ) -> tuple[csr_array | None, csr_array | None]:
     """Partition a CSR matrix in O(nnz) into ``(cnt_csr, lab_csr)`` with zero NaNs.
 
+    - Rejects non-finite (``NaN``, ``+inf``, ``-inf``) stored values with ``DataError``.
     - ``cnt_csr`` (``missing_means_zero=True``): strips explicit 0.0 entries.
-    - ``lab_csr`` (``missing_means_zero=False``): keeps absent entries implicit (0 bytes),
-      strips explicit ``NaN`` entries, and shifts explicitly stored ``|v| <= 1e-35``
-      readings to ``1e-30`` so LightGBM ``zero_as_missing=True`` distinguishes true-zero
-      readings from absent measurements.
+    - ``lab_csr`` (``missing_means_zero=False``): keeps absent entries implicit (0 bytes)
+      and shifts explicitly stored ``|v| <= 1e-35`` readings to ``±1e-30`` (preserving
+      sign on negative values) so LightGBM ``zero_as_missing=True`` distinguishes
+      near-zero readings from absent measurements.
     """
+    if csr.data.size and not np.all(np.isfinite(csr.data)):
+        raise DataError(
+            message(
+                "The covariates contain an infinite or NaN value.",
+                "LightGBM requires finite stored covariate values; missing values are "
+                "represented by absence on missing_means_zero=False columns.",
+                "Clean, clip, or remove non-finite covariate values before fitting or predicting.",
+                "non-finite",
+            )
+        )
     n_rows, n_cols = csr.shape
-    out_dtype = (
+    out_dtype: type[np.floating[Any]] = (
         (np.float32 if csr.data.dtype == np.float32 else np.float64)
         if dtype is None
         else (np.float32 if dtype == "float32" else np.float64)
@@ -190,30 +220,12 @@ def _split_csr_cnt_lab(
         )
 
     if n_cnt == 0:
-        keep = ~np.isnan(data)
-        lab_data = np.array(data[keep], dtype=out_dtype, copy=True)
-        near_zero = np.abs(lab_data) <= _LGB_ZERO_THRESHOLD
-        if bool(np.any(near_zero)):
-            lab_data[near_zero] = out_dtype(_LGB_ZERO_SHIFT)
-        if bool(np.all(keep)):
-            return (
-                None,
-                canonical_csr(
-                    indptr.copy(),
-                    indices.astype(idx_dtype, copy=False),
-                    lab_data,
-                    (n_rows, n_lab),
-                ),
-            )
-        counts = np.bincount(row_ids[keep], minlength=n_rows)
-        new_ptr = np.empty(n_rows + 1, dtype=np.int64)
-        new_ptr[0] = 0
-        np.cumsum(counts, out=new_ptr[1:])
+        lab_data = _shift_near_zero_labs(np.array(data, dtype=out_dtype, copy=True), out_dtype)
         return (
             None,
             canonical_csr(
-                new_ptr,
-                indices[keep].astype(idx_dtype, copy=False),
+                indptr.copy(),
+                indices.astype(idx_dtype, copy=False),
                 lab_data,
                 (n_rows, n_lab),
             ),
@@ -236,15 +248,14 @@ def _split_csr_cnt_lab(
         (n_rows, n_cnt),
     )
 
-    lab_keep = is_lab_entry & ~np.isnan(data)
+    lab_keep = is_lab_entry
     lab_counts = np.bincount(row_ids[lab_keep], minlength=n_rows)
     lab_ptr = np.empty(n_rows + 1, dtype=np.int64)
     lab_ptr[0] = 0
     np.cumsum(lab_counts, out=lab_ptr[1:])
-    lab_data = np.array(data[lab_keep], dtype=out_dtype, copy=True)
-    near_zero = np.abs(lab_data) <= _LGB_ZERO_THRESHOLD
-    if bool(np.any(near_zero)):
-        lab_data[near_zero] = out_dtype(_LGB_ZERO_SHIFT)
+    lab_data = _shift_near_zero_labs(
+        np.array(data[lab_keep], dtype=out_dtype, copy=True), out_dtype
+    )
     lab_csr = canonical_csr(
         lab_ptr,
         col_map[indices[lab_keep]],
@@ -279,8 +290,10 @@ def _prepare_csr_lightgbm_zero_missing(features: Features) -> csr_array:
     return _prepare_csr_lightgbm_zero_missing_slice(features.to_csr(), unknown)
 
 
-def _prepare_csr_cached_zero_missing(features: Features) -> csr_array:
+def _prepare_csr_cached_zero_missing(features: Features, *, use_cache: bool = True) -> csr_array:
     """Return ``_prepare_csr_lightgbm_zero_missing(features)``, cached per thread in a CV fold."""
+    if not use_cache:
+        return _prepare_csr_lightgbm_zero_missing(features)
     prepared_cache: dict[tuple[int, int, int, str], tuple[csr_array, Features]] | None = getattr(
         _LIGHTGBM_CACHE, "prepared", None
     )
@@ -291,6 +304,10 @@ def _prepare_csr_cached_zero_missing(features: Features) -> csr_array:
     if cached is not None and cached[1] is features:
         return cached[0]
     matrix = _prepare_csr_lightgbm_zero_missing(features)
+    max_prepared = max(1, int(getattr(_LIGHTGBM_CACHE, "max_prepared", 16)))
+    if key not in prepared_cache:
+        while len(prepared_cache) >= max_prepared:
+            prepared_cache.pop(next(iter(prepared_cache)))
     prepared_cache[key] = (matrix, features)
     return matrix
 
@@ -315,8 +332,10 @@ def _prepare_csr_lightgbm(features: Features) -> csr_array:
     )
 
 
-def _prepare_csr_cached(features: Features) -> csr_array:
+def _prepare_csr_cached(features: Features, *, use_cache: bool = True) -> csr_array:
     """Return ``_prepare_csr_lightgbm(features)``, cached per thread in a CV fold."""
+    if not use_cache:
+        return _prepare_csr_lightgbm(features)
     prepared_cache: dict[tuple[int, int, int], tuple[csr_array, Features]] | None = getattr(
         _LIGHTGBM_CACHE, "prepared", None
     )
@@ -327,6 +346,10 @@ def _prepare_csr_cached(features: Features) -> csr_array:
     if cached is not None and cached[1] is features:
         return cached[0]
     matrix = _prepare_csr_lightgbm(features)
+    max_prepared = max(1, int(getattr(_LIGHTGBM_CACHE, "max_prepared", 16)))
+    if key not in prepared_cache:
+        while len(prepared_cache) >= max_prepared:
+            prepared_cache.pop(next(iter(prepared_cache)))
     prepared_cache[key] = (matrix, features)
     return matrix
 
@@ -421,8 +444,13 @@ def _lgb_dataset_from_csr(
     ds._handle = handle
     if label is not None:
         ds.set_label(label)
-    if weight is not None:
+    if weight is not None and not bool(np.all(weight == 1.0)):
         ds.set_weight(weight)
+    elif reference is not None and reference.get_weight() is not None:
+        # LGBM_DatasetCreateByReference pre-allocates an all-zero C++ weight buffer when
+        # ``reference`` is weighted, and LightGBM's ``set_weight(ones)`` silently no-ops.
+        ds.set_field("weight", None)
+        ds.weight = None
     if init_score is not None:
         ds.set_init_score(init_score)
     ds.set_feature_name("auto")
@@ -440,13 +468,49 @@ def _lgb_predict_csr(
     n_rows = int(csr.shape[0])
     if n_rows == 0:
         return np.empty(0, dtype=np.float64)
+    models_per_iter = int(booster.num_model_per_iteration())
+    if models_per_iter != 1:
+        raise DataError(
+            message(
+                "LightGBM booster is not a single-output model.",
+                f"Booster has {models_per_iter} models per iteration; expected 1.",
+                "Load an unmodified binary or survival LightGBM model written by Model.save.",
+                {"num_model_per_iteration": models_per_iter},
+            )
+        )
     lgb = _lightgbm()
     lib = lgb.basic._LIB
     lgb_error = getattr(lgb.basic, "LightGBMError", RuntimeError)
+    predict_type = _C_API_PREDICT_RAW_SCORE if raw_score else _C_API_PREDICT_NORMAL
+    expected_preds = ctypes.c_int64(0)
+    probe_rows = n_rows if n_rows <= np.iinfo(np.int32).max else 1
+    _lgb_check_call(
+        lib,
+        lgb_error,
+        int(
+            lib.LGBM_BoosterCalcNumPredict(
+                booster._handle,
+                ctypes.c_int(probe_rows),
+                ctypes.c_int(predict_type),
+                ctypes.c_int(0),
+                ctypes.c_int(num_iteration),
+                ctypes.byref(expected_preds),
+            )
+        ),
+    )
+    if int(expected_preds.value) != probe_rows:
+        raise DataError(
+            message(
+                "LightGBM booster output size does not match single-output prediction.",
+                f"Expected {probe_rows} predictions for {probe_rows} row(s), but booster "
+                f"requires {int(expected_preds.value)}.",
+                "Load an unmodified binary or survival LightGBM model written by Model.save.",
+                {"expected": probe_rows, "actual": int(expected_preds.value)},
+            )
+        )
     indptr_arr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
     indices_arr = np.ascontiguousarray(csr.indices, dtype=np.int32)
     data_arr, data_dtype = _lgb_csr_data_buffer(csr.data)
-    predict_type = _C_API_PREDICT_RAW_SCORE if raw_score else _C_API_PREDICT_NORMAL
     out_num_preds = ctypes.c_int64(0)
     preds = np.empty(n_rows, dtype=np.float64)
     _lgb_check_call(
@@ -473,8 +537,13 @@ def _lgb_predict_csr(
         ),
     )
     if int(out_num_preds.value) != n_rows:
-        raise ValueError(
-            f"LightGBM returned {int(out_num_preds.value)} predictions for {n_rows} rows."
+        raise DataError(
+            message(
+                "LightGBM returned an unexpected number of predictions.",
+                f"Expected {n_rows} predictions for {n_rows} rows, got {int(out_num_preds.value)}.",
+                "Load an unmodified LightGBM model written by Model.save.",
+                {"expected": n_rows, "actual": int(out_num_preds.value)},
+            )
         )
     return preds
 
@@ -639,8 +708,13 @@ def _build_streamed_lgb_dataset(
         )
     if label is not None:
         ds.set_label(label)
-    if weight is not None:
+    if weight is not None and not bool(np.all(weight == 1.0)):
         ds.set_weight(weight)
+    elif reference is not None and reference.get_weight() is not None:
+        # LGBM_DatasetCreateByReference pre-allocates an all-zero C++ weight buffer when
+        # ``reference`` is weighted, and LightGBM's ``set_weight(ones)`` silently no-ops.
+        ds.set_field("weight", None)
+        ds.weight = None
     if init_score is not None:
         ds.set_init_score(init_score)
     ds.set_feature_name("auto")
@@ -670,6 +744,16 @@ def _build_lightgbm_datasets(
     post-merge EFB feature groups and per-feature missing types align identically.
     """
     unknown = _absence_is_unknown(train_features)
+    if val_features is not None and not np.array_equal(_absence_is_unknown(val_features), unknown):
+        raise DataError(
+            message(
+                "The validation missing_means_zero flags do not match training.",
+                "LightGBM requires identical missing_means_zero semantics on training and "
+                "validation features.",
+                "Apply the same covariate reference and preprocessing to training and validation.",
+                int(np.count_nonzero(_absence_is_unknown(val_features) != unknown)),
+            )
+        )
     cnt_cols = np.flatnonzero(~unknown)
     lab_cols = np.flatnonzero(unknown)
     train_cnt, train_lab = _split_csr_cnt_lab(train_features.to_csr(), unknown)
@@ -773,6 +857,69 @@ def _build_lightgbm_datasets(
     return dtrain, dval, feature_perm
 
 
+def _validate_zero_missing_layout(
+    features: Features,
+    *,
+    feature_perm: NDArray[np.int64] | None,
+    n_count_features: int | None,
+) -> None:
+    """Ensure incoming ``missing_means_zero`` flags match the fitted zero-as-missing layout."""
+    got_unknown = _absence_is_unknown(features)
+    n_cols = features.shape[1]
+    if feature_perm is None:
+        if not bool(np.all(got_unknown)):
+            raise DataError(
+                message(
+                    "LightGBM prediction features have mismatched missing_means_zero flags.",
+                    "This model was fitted with all covariates treated as missing_means_zero=False "
+                    "(zero_as_missing_labs=True), but incoming features mark some columns as "
+                    "missing_means_zero=True.",
+                    "Pass features built with the same covariate reference as training, or call "
+                    "predict(model, data).",
+                    int(np.count_nonzero(~got_unknown)),
+                )
+            )
+        return
+    if feature_perm.shape != (n_cols,):
+        raise DataError(
+            message(
+                "LightGBM feature permutation length disagrees with the input covariates.",
+                f"Expected {feature_perm.size} covariates, got {n_cols}.",
+                "Load an unmodified LightGBM model written by Model.save.",
+                (int(feature_perm.size), n_cols),
+            )
+        )
+    if n_count_features is not None:
+        expected_unknown = np.zeros(n_cols, dtype=np.bool_)
+        expected_unknown[feature_perm[n_count_features:]] = True
+        if not np.array_equal(got_unknown, expected_unknown):
+            raise DataError(
+                message(
+                    "LightGBM prediction features have mismatched missing_means_zero flags.",
+                    "Each column's missing_means_zero flag must match training so count and "
+                    "measurement columns route to the exact fitted tree splits.",
+                    "Pass features built with the same covariate reference as training, or call "
+                    "predict(model, data).",
+                    int(np.count_nonzero(got_unknown != expected_unknown)),
+                )
+            )
+        return
+    got_cnt = np.flatnonzero(~got_unknown)
+    got_lab = np.flatnonzero(got_unknown)
+    got_perm = np.concatenate([got_cnt, got_lab]).astype(np.int64, copy=False)
+    if got_lab.size == 0 or not np.array_equal(got_perm, feature_perm):
+        raise DataError(
+            message(
+                "LightGBM prediction features have mismatched missing_means_zero flags.",
+                "The incoming missing_means_zero layout disagrees with the fitted zero-as-missing "
+                "column permutation.",
+                "Pass features built with the same covariate reference as training, or call "
+                "predict(model, data).",
+                int(np.count_nonzero(got_perm != feature_perm)),
+            )
+        )
+
+
 def _lightgbm_predict_rows(
     booster: Any,
     features: Features,
@@ -781,6 +928,8 @@ def _lightgbm_predict_rows(
     feature_perm: NDArray[np.int64] | None = None,
     raw_score: bool = False,
     zero_as_missing_labs: bool = False,
+    n_count_features: int | None = None,
+    use_cache: bool = True,
 ) -> NDArray[np.float64]:
     """Run LightGBM prediction in O(nnz) under zero-as-missing labs (or legacy NaN fallback)."""
     if n_trees == 0:
@@ -788,7 +937,12 @@ def _lightgbm_predict_rows(
             return np.zeros(features.n_rows, dtype=np.float64)
         return np.full(features.n_rows, 0.5, dtype=np.float64)
     if zero_as_missing_labs:
-        prepared = _prepare_csr_cached_zero_missing(features)
+        _validate_zero_missing_layout(
+            features,
+            feature_perm=feature_perm,
+            n_count_features=n_count_features,
+        )
+        prepared = _prepare_csr_cached_zero_missing(features, use_cache=use_cache)
         return _lgb_predict_csr(
             booster,
             prepared,
@@ -811,7 +965,7 @@ def _lightgbm_predict_rows(
         feature_perm is None
         and int(features.n_rows) * int(fill_cols.size) <= _MAX_DENSE_ZERO_ELEMENTS
     ):
-        prepared = _prepare_csr_cached(features)
+        prepared = _prepare_csr_cached(features, use_cache=use_cache)
         return _lgb_predict_csr(
             booster,
             prepared,
@@ -871,6 +1025,7 @@ class LightGBMFitted(FittedEstimator):
         "_covariate_ids",
         "_feature_perm",
         "_fold_n_trees",
+        "_n_cnt_features",
         "_n_trees",
         "_platt",
         "_zero_as_missing_labs",
@@ -886,6 +1041,7 @@ class LightGBMFitted(FittedEstimator):
         constant_risk: float | None = None,
         feature_perm: NDArray[np.int64] | None = None,
         zero_as_missing_labs: bool = False,
+        n_count_features: int | None = None,
         boosters: Sequence[Any] | None = None,
         fold_n_trees: Sequence[int] | None = None,
         platt: tuple[float, float] | None = None,
@@ -914,6 +1070,12 @@ class LightGBMFitted(FittedEstimator):
         else:
             self._feature_perm = None
         self._zero_as_missing_labs = bool(zero_as_missing_labs)
+        if n_count_features is not None:
+            self._n_cnt_features: int | None = int(n_count_features)
+        elif self._zero_as_missing_labs and self._feature_perm is None:
+            self._n_cnt_features = 0
+        else:
+            self._n_cnt_features = None
         self._platt = None if platt is None else (float(platt[0]), float(platt[1]))
 
     @property
@@ -936,7 +1098,7 @@ class LightGBMFitted(FittedEstimator):
         """Fitted Platt ``(intercept, slope)`` on averaged margins, or ``None``."""
         return self._platt
 
-    def predict_margin(self, features: Features) -> NDArray[np.float64]:
+    def predict_margin(self, features: Features, *, use_cache: bool = True) -> NDArray[np.float64]:
         """Return log-odds margin predictions (Platt-calibrated when enabled)."""
         _validate_tree_predict(features, self._covariate_ids, estimator_name="LightGBM")
         if features.n_rows == 0:
@@ -954,6 +1116,8 @@ class LightGBMFitted(FittedEstimator):
                 feature_perm=self._feature_perm,
                 raw_score=True,
                 zero_as_missing_labs=self._zero_as_missing_labs,
+                n_count_features=self._n_cnt_features,
+                use_cache=use_cache,
             )
         else:
             margin = np.zeros(features.n_rows, dtype=np.float64)
@@ -968,6 +1132,8 @@ class LightGBMFitted(FittedEstimator):
                             feature_perm=self._feature_perm,
                             raw_score=True,
                             zero_as_missing_labs=self._zero_as_missing_labs,
+                            n_count_features=self._n_cnt_features,
+                            use_cache=use_cache,
                         )
                         * scale
                     )
@@ -994,6 +1160,7 @@ class LightGBMFitted(FittedEstimator):
                 n_trees=self._fold_n_trees[0],
                 feature_perm=self._feature_perm,
                 zero_as_missing_labs=self._zero_as_missing_labs,
+                n_count_features=self._n_cnt_features,
             )
         else:
             predicted = _sigmoid_margin(self.predict_margin(features))
@@ -1059,6 +1226,8 @@ class LightGBMFitted(FittedEstimator):
             payload["feature_permutation"] = [int(i) for i in self._feature_perm.tolist()]
         if self._zero_as_missing_labs:
             payload["zero_as_missing_labs"] = True
+            if self._feature_perm is not None and self._n_cnt_features is not None:
+                payload["n_count_features"] = int(self._n_cnt_features)
         (target / "estimator.json").write_text(
             json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
@@ -1147,7 +1316,7 @@ def _fit_single_lightgbm(
             val.outcome.astype(np.float32) if val is not None else None,
             dataset_params=dataset_params,
             train_init_score=train_init_score,
-            val_init_score=val_init_score,
+            val_init_score=None if val is None else val_init_score,
         )
         if cache is not None:
             while len(cache) >= max_entries:
@@ -1160,7 +1329,9 @@ def _fit_single_lightgbm(
                 feature_perm,
             )
 
-    zero_as_missing_labs = bool(np.any(_absence_is_unknown(training.features)))
+    unknown = _absence_is_unknown(training.features)
+    zero_as_missing_labs = bool(np.any(unknown))
+    n_count_features: int | None = int(np.count_nonzero(~unknown)) if zero_as_missing_labs else None
     train_zero_as_missing = bool(dtrain.params.get("zero_as_missing", False))
     subsample = float(spec.subsample)
     train_dataset_params = {k: v for k, v in dataset_params.items() if k != "min_data_in_leaf"}
@@ -1192,6 +1363,7 @@ def _fit_single_lightgbm(
             best_rounds=0 if dval is not None else None,
             feature_perm=feature_perm,
             zero_as_missing_labs=zero_as_missing_labs,
+            n_count_features=n_count_features,
         )
     if dval is not None:
         evals_result: dict[str, dict[str, list[float]]] = {}
@@ -1229,6 +1401,7 @@ def _fit_single_lightgbm(
                     best_rounds=0,
                     feature_perm=feature_perm,
                     zero_as_missing_labs=zero_as_missing_labs,
+                    n_count_features=n_count_features,
                 )
         return LightGBMFitted(
             booster,
@@ -1237,6 +1410,7 @@ def _fit_single_lightgbm(
             best_rounds=best_rounds,
             feature_perm=feature_perm,
             zero_as_missing_labs=zero_as_missing_labs,
+            n_count_features=n_count_features,
         )
 
     booster = lgb.train(params, dtrain, num_boost_round=num_rounds)
@@ -1247,6 +1421,7 @@ def _fit_single_lightgbm(
         best_rounds=None,
         feature_perm=feature_perm,
         zero_as_missing_labs=zero_as_missing_labs,
+        n_count_features=n_count_features,
     )
 
 
@@ -1282,6 +1457,14 @@ def fit_lightgbm(
             "colsample_bytree",
         ),
     )
+    train_init_arr, val_init_arr = _validate_residual_margins(
+        training,
+        train_init_score,
+        val_init_score,
+        train_name="train_init_score",
+        val_name="val_init_score",
+        estimator_name="LightGBM",
+    )
     assert not isinstance(spec.min_child_weight, Search)
     if covariate_ids.size == 0:
         has_val = training.validation is not None and training.validation.features.n_rows > 0
@@ -1294,15 +1477,15 @@ def fit_lightgbm(
         )
 
     has_val = training.validation is not None and training.validation.features.n_rows > 0
-    if has_val or train_init_score is not None or spec.bagging_folds < 2:
+    if has_val or train_init_arr is not None or spec.bagging_folds < 2:
         mcw = _resolve_min_child_weight(spec.min_child_weight, training.outcome)
         return _fit_single_lightgbm(
             spec,
             training,
             covariate_ids=covariate_ids,
             min_child_weight=mcw,
-            train_init_score=train_init_score,
-            val_init_score=val_init_score,
+            train_init_score=train_init_arr,
+            val_init_score=val_init_arr,
             allow_zero_trees=allow_zero_trees,
             use_cache=True,
         )
@@ -1328,6 +1511,7 @@ def fit_lightgbm(
     fold_trees: list[int] = []
     feature_perm: NDArray[np.int64] | None = None
     zero_as_missing_labs = False
+    n_count_features: int | None = None
     for k, (tr_idx, val_idx) in enumerate(folds):
         y_bag = training.outcome[tr_idx]
         d_bag = training.days_at_risk[tr_idx]
@@ -1380,11 +1564,12 @@ def fit_lightgbm(
         )
         del bag_td
         oof_features = _take_feature_rows(training.features, val_idx)
-        oof_margin[val_idx] = fitted_bag.predict_margin(oof_features)
+        oof_margin[val_idx] = fitted_bag.predict_margin(oof_features, use_cache=False)
         del oof_features
         if k == 0:
             feature_perm = fitted_bag._feature_perm
             zero_as_missing_labs = fitted_bag._zero_as_missing_labs
+            n_count_features = fitted_bag._n_cnt_features
         assert fitted_bag._booster is not None
         boosters.append(fitted_bag._booster)
         fold_trees.append(fitted_bag.n_trees)
@@ -1400,6 +1585,7 @@ def fit_lightgbm(
         best_rounds=None,
         feature_perm=feature_perm,
         zero_as_missing_labs=zero_as_missing_labs,
+        n_count_features=n_count_features,
         platt=platt,
     )
 
@@ -1432,6 +1618,16 @@ def _load_one_lgb_booster(
                 str(model_file),
             )
         ) from error
+    models_per_iter = int(booster.num_model_per_iteration())
+    if models_per_iter != 1:
+        raise DataError(
+            message(
+                "The saved LightGBM model is not a single-output binary booster.",
+                f"{model_file.name} has {models_per_iter} models per iteration; expected 1.",
+                "Load an unmodified binary LightGBM model written by Model.save.",
+                {"num_model_per_iteration": models_per_iter},
+            )
+        )
     if int(booster.num_feature()) != n_feat:
         raise DataError(
             message(
@@ -1465,7 +1661,17 @@ def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
     n_bags, fold_trees, platt = _parse_tree_ensemble_metadata(
         header, n_tr=n_tr, estimator_name="LightGBM"
     )
-    zero_as_missing_labs = bool(header.get("zero_as_missing_labs", False))
+    raw_zaml = header.get("zero_as_missing_labs", False)
+    if not isinstance(raw_zaml, bool):
+        raise DataError(
+            message(
+                "The saved LightGBM zero_as_missing_labs flag is invalid.",
+                "zero_as_missing_labs must be a JSON boolean.",
+                "Load an unmodified model directory written by Model.save.",
+                raw_zaml,
+            )
+        )
+    zero_as_missing_labs = raw_zaml
     raw_perm = header.get("feature_permutation")
     feature_perm: NDArray[np.int64] | None = None
     if raw_perm is not None:
@@ -1484,6 +1690,65 @@ def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
                 )
             )
         feature_perm = np.asarray(raw_perm, dtype=np.int64)
+    raw_n_cnt = header.get("n_count_features")
+    n_count_features: int | None = None
+    if raw_n_cnt is not None:
+        if (
+            not isinstance(raw_n_cnt, int)
+            or isinstance(raw_n_cnt, bool)
+            or raw_n_cnt < 0
+            or raw_n_cnt > n_feat
+        ):
+            raise DataError(
+                message(
+                    "The saved LightGBM n_count_features value is invalid.",
+                    f"n_count_features must be an integer in 0..{n_feat}.",
+                    "Load an unmodified model directory written by Model.save.",
+                    raw_n_cnt,
+                )
+            )
+        n_count_features = raw_n_cnt
+    if zero_as_missing_labs:
+        if feature_perm is None:
+            if n_count_features is not None and n_count_features != 0:
+                raise DataError(
+                    message(
+                        "The saved LightGBM n_count_features disagrees with feature_permutation.",
+                        "An all-lab zero_as_missing_labs model must have n_count_features == 0.",
+                        "Load an unmodified model directory written by Model.save.",
+                        n_count_features,
+                    )
+                )
+            n_count_features = 0
+        elif n_count_features is not None:
+            if (
+                not (0 < n_count_features < n_feat)
+                or not bool(np.all(np.diff(feature_perm[:n_count_features]) > 0))
+                or not bool(np.all(np.diff(feature_perm[n_count_features:]) > 0))
+            ):
+                raise DataError(
+                    message(
+                        "The saved LightGBM n_count_features disagrees with feature_permutation.",
+                        "Count and measurement index blocks in feature_permutation must each be "
+                        "non-empty and strictly increasing.",
+                        "Load an unmodified model directory written by Model.save.",
+                        {"n_count_features": n_count_features, "n_features": n_feat},
+                    )
+                )
+        else:
+            drops = np.flatnonzero(np.diff(feature_perm) < 0)
+            if drops.size > 1:
+                raise DataError(
+                    message(
+                        "The saved LightGBM feature_permutation is invalid.",
+                        "A zero_as_missing_labs feature_permutation must consist of sorted count "
+                        "indices followed by sorted measurement indices.",
+                        "Load an unmodified model directory written by Model.save.",
+                        raw_perm,
+                    )
+                )
+            if drops.size == 1:
+                n_count_features = int(drops[0]) + 1
     if n_feat == 0 or n_tr == 0:
         return LightGBMFitted(
             None,
@@ -1493,6 +1758,7 @@ def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
             constant_risk=constant_risk,
             feature_perm=feature_perm,
             zero_as_missing_labs=zero_as_missing_labs,
+            n_count_features=n_count_features,
             platt=platt,
         )
     lgb = _lightgbm()
@@ -1512,6 +1778,7 @@ def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
             best_rounds=None,
             feature_perm=feature_perm,
             zero_as_missing_labs=zero_as_missing_labs,
+            n_count_features=n_count_features,
             platt=platt,
         )
     boosters = tuple(
@@ -1533,5 +1800,6 @@ def load_lightgbm(directory: str | os.PathLike[str]) -> LightGBMFitted:
         best_rounds=None,
         feature_perm=feature_perm,
         zero_as_missing_labs=zero_as_missing_labs,
+        n_count_features=n_count_features,
         platt=platt,
     )
