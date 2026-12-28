@@ -893,7 +893,9 @@ def test_lightgbm_streamed_validation_with_constant_and_empty_cols(
         seed=1,
         threads=2,
     )
-    spec = pg.LightGBM(n_trees=20, num_leaves=15, learning_rate=0.1, early_stopping_rounds=5)
+    spec = pg.LightGBM(
+        n_trees=20, num_leaves=15, learning_rate=0.1, reg_lambda=1.0, early_stopping_rounds=5
+    )
 
     monkeypatch.setattr(lightgbm_mod, "_SPARSE_CELL_THRESHOLD", 0)
     p_mono = spec.fit(td_tr).predict_risk(f_va)

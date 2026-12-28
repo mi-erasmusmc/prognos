@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
-from prognos._backends.boosting import boosting_fold_cache
+from prognos._backends.boosting import _xgboost_requests_gpu, boosting_fold_cache
 from prognos._backends.cyclops import (
     ParquetPreloadResult,
     can_stream_steps_to_cyclops,
@@ -806,10 +806,24 @@ def cross_validate(
         in ("XGBoost", "LightGBM", "SurvivalXGBoost", "SurvivalLightGBM")
         for option in options
     )
+    uses_gpu = any(
+        type(option.estimator).__name__ in ("XGBoost", "SurvivalXGBoost")
+        and _xgboost_requests_gpu(option.estimator)
+        for option in options
+    )
+    lgb_mcs_vals = [
+        int(mcs)
+        for option in options
+        if type(option.estimator).__name__ in ("LightGBM", "SurvivalLightGBM")
+        and isinstance(mcs := getattr(option.estimator, "min_child_samples", None), int)
+        and not isinstance(mcs, bool)
+    ]
+    lgb_min_mcs = min(lgb_mcs_vals) if lgb_mcs_vals else None
     run_parallel = (
         threads > 1
         and len(folds) > 1
         and len(options) > 0
+        and not uses_gpu
         and all(
             type(option.estimator).parallel_folds or type(option.estimator)._parallel_folds
             for option in options
@@ -1021,7 +1035,7 @@ def cross_validate(
             fold_cache, split_td = preload_cyclops_training(options[0].estimator, split_td)
             with (
                 boosting_fold_cache(),
-                lightgbm_fold_cache(),
+                lightgbm_fold_cache(min_child_samples=lgb_min_mcs),
                 cyclops_fold_cache(fold_cache, single_fold=bool(fold_cache)),
             ):
                 try:
@@ -1063,7 +1077,11 @@ def cross_validate(
         held_raw = row_loader(held) if row_loader is not None else take_rows(features, held)
         held_features = apply_steps(fitted_steps, held_raw)
         del held_raw
-        with boosting_fold_cache(), lightgbm_fold_cache(), cyclops_fold_cache():
+        with (
+            boosting_fold_cache(),
+            lightgbm_fold_cache(min_child_samples=lgb_min_mcs),
+            cyclops_fold_cache(),
+        ):
             for c, option in enumerate(options):
                 if c in skip_failed:
                     on_fit_done()

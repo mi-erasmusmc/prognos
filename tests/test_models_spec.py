@@ -21,6 +21,8 @@ from prognos.models import (
     LogisticRegression,
     ResNet,
     SklearnClassifier,
+    SurvivalLightGBM,
+    SurvivalXGBoost,
     Transformer,
     XGBoost,
 )
@@ -68,7 +70,20 @@ BAD: dict[str, Callable[[], object]] = {
     "boosting_learning_rate_above_one": lambda: XGBoost(learning_rate=1.5),
     "boosting_min_child_weight_negative": lambda: XGBoost(min_child_weight=-1.0),
     "boosting_subsample_zero": lambda: XGBoost(subsample=0.0),
+    "boosting_colsample_bynode_zero": lambda: XGBoost(colsample_bynode=0.0),
+    "boosting_colsample_bynode_above_one": lambda: XGBoost(colsample_bynode=1.2),
+    "boosting_max_bin_one": lambda: XGBoost(max_bin=1),
+    "boosting_max_bin_searched": lambda: XGBoost(max_bin=Choice([64, 256])),  # type: ignore[arg-type]
+    "boosting_device_empty": lambda: XGBoost(device=""),
+    "boosting_device_unknown": lambda: XGBoost(device="mps"),
+    "boosting_device_negative_cuda": lambda: XGBoost(device="cuda:-1"),
     "boosting_early_stopping_zero": lambda: XGBoost(early_stopping_rounds=0),
+    "lightgbm_max_bin_one": lambda: LightGBM(max_bin=1),
+    "lightgbm_max_bin_searched": lambda: LightGBM(max_bin=Choice([63, 255])),  # type: ignore[arg-type]
+    "survival_boosting_colsample_bynode_zero": lambda: SurvivalXGBoost(colsample_bynode=0.0),
+    "survival_boosting_max_bin_one": lambda: SurvivalXGBoost(max_bin=1),
+    "survival_boosting_device_unknown": lambda: SurvivalXGBoost(device="gpu"),
+    "survival_lightgbm_max_bin_one": lambda: SurvivalLightGBM(max_bin=1),
     "mlp_epochs_zero": lambda: MLP(epochs=0),
     "mlp_batch_size_zero": lambda: MLP(batch_size=0),
     "mlp_learning_rate_text": lambda: MLP(learning_rate="fast"),  # type: ignore[arg-type]
@@ -104,9 +119,18 @@ GOOD: dict[str, Callable[[], object]] = {
     "cox_defaults": lambda: CoxRegression(),
     "cox_penalty_search": lambda: CoxRegression(penalty=Choice(["lasso", "ridge"])),
     "boosting_defaults": lambda: XGBoost(),
+    "boosting_tier1_options": lambda: XGBoost(
+        colsample_bynode=Choice([0.2, 0.5]), max_bin=64, device="cuda:0"
+    ),
+    "boosting_device_auto": lambda: XGBoost(device="auto"),
     "boosting_learning_rate_one": lambda: XGBoost(learning_rate=1.0),
     "boosting_min_child_weight_zero": lambda: XGBoost(min_child_weight=0.0),
     "boosting_n_trees_choice": lambda: XGBoost(n_trees=Choice([100, 300])),
+    "lightgbm_tier1_options": lambda: LightGBM(max_bin=63),
+    "survival_boosting_tier1_options": lambda: SurvivalXGBoost(
+        colsample_bynode=0.2, max_bin=64, device="cuda:1"
+    ),
+    "survival_lightgbm_tier1_options": lambda: SurvivalLightGBM(max_bin=63),
     "mlp_defaults": lambda: MLP(),
     "mlp_learning_rate_value": lambda: MLP(learning_rate=1e-3, device="cpu"),
     "mlp_learning_rate_search": lambda: MLP(learning_rate=LogUniform(1e-4, 1e-2)),
@@ -171,8 +195,15 @@ def test_logistic_regression_interactions_appends_screened_interactions() -> Non
         LogisticRegression(interactions="yes")  # type: ignore[arg-type]
 
 
-def test_gradient_boosting_default_preprocessing_only_removes_rare_covariates() -> None:
-    assert tuple(XGBoost().default_preprocessing()) == (RemoveRareCovariates(),)
+def test_tree_default_preprocessing_removes_rare_and_exact_duplicates() -> None:
+    from prognos.preprocessing import RemoveRedundantCovariates
+
+    expected = (
+        RemoveRareCovariates(),
+        RemoveRedundantCovariates(one_hot=False, duplicates=True),
+    )
+    for est in (XGBoost(), LightGBM(), SurvivalXGBoost(), SurvivalLightGBM()):
+        assert tuple(est.default_preprocessing()) == expected
 
 
 def test_sklearn_classifier_has_no_default_preprocessing() -> None:
@@ -213,9 +244,15 @@ boosting = st.builds(
     n_trees=int_or_choice(counts),
     max_depth=int_or_choice(st.integers(1, 12)),
     learning_rate=float_or_search(share),
-    min_child_weight=float_or_search(st.floats(0.0, 100.0)),
+    min_child_weight=st.just("auto") | float_or_search(st.floats(0.0, 100.0)),
+    reg_lambda=float_or_search(st.floats(0.0, 100.0)),
     subsample=float_or_search(share),
+    colsample_bynode=float_or_search(share),
+    max_bin=st.integers(2, 512),
+    device=st.sampled_from(["cpu", "auto", "cuda", "cuda:0", "cuda:1"]),
     early_stopping_rounds=counts,
+    bagging_folds=st.integers(2, 5),
+    calibrate=st.sampled_from(["platt", "none"]),
 )
 mlps = st.builds(
     MLP,
@@ -273,3 +310,80 @@ def test_an_extension_without_fit_says_what_to_write() -> None:
 
     with pytest.raises(NotImplementedError, match=r"Mine does not implement fit\(\)"):
         Mine().fit(None)  # type: ignore[arg-type]
+
+
+def test_tree_tier2_defaults_validation_and_codec() -> None:
+    assert LightGBM.parallel_folds is False
+    assert SurvivalLightGBM.parallel_folds is False
+
+    xgb_def = XGBoost()
+    assert xgb_def.max_depth == Choice((4, 6))
+    assert xgb_def.learning_rate == 0.05
+    assert xgb_def.min_child_weight == "auto"
+    assert xgb_def.reg_lambda == Choice((1.0, 5.0, 20.0))
+    assert xgb_def.colsample_bynode == 0.2
+    assert xgb_def.max_bin == 64
+    assert xgb_def.bagging_folds == 5
+    assert xgb_def.calibrate == "platt"
+    assert xgb_def.with_rounds(10) == xgb_def
+    assert XGBoost(n_trees=100, bagging_folds=1, calibrate="none").with_rounds(10).n_trees == 10
+
+    lgb_def = LightGBM()
+    assert lgb_def.num_leaves == Choice((15, 31))
+    assert lgb_def.learning_rate == 0.05
+    assert lgb_def.min_child_weight == "auto"
+    assert lgb_def.reg_lambda == Choice((1.0, 5.0, 20.0))
+    assert lgb_def.max_bin == 63
+    assert lgb_def.bagging_folds == 5
+    assert lgb_def.calibrate == "platt"
+    assert lgb_def.with_rounds(10) == lgb_def
+    assert LightGBM(n_trees=100, bagging_folds=1, calibrate="none").with_rounds(10).n_trees == 10
+
+    sxgb_def = SurvivalXGBoost()
+    assert sxgb_def.method == "cox"
+    assert sxgb_def.max_depth == Choice((4, 6))
+    assert sxgb_def.learning_rate == 0.05
+    assert sxgb_def.reg_lambda == Choice((1.0, 5.0))
+    assert sxgb_def.colsample_bynode == 0.2
+    assert sxgb_def.max_bin == 64
+
+    slgb_def = SurvivalLightGBM()
+    assert slgb_def.method == "cox"
+    assert slgb_def.num_leaves == Choice((15, 31, 63))
+    assert slgb_def.learning_rate == 0.05
+    assert slgb_def.reg_lambda == Choice((1.0, 5.0))
+    assert slgb_def.max_bin == 63
+
+    # Validation of bagging_folds / calibrate / min_child_weight
+    with pytest.raises(SpecError, match="bagging_folds >= 2"):
+        XGBoost(bagging_folds=1, calibrate="platt")
+    with pytest.raises(SpecError, match="bagging_folds >= 2"):
+        LightGBM(bagging_folds=1, calibrate="platt")
+    with pytest.raises(SpecError, match="calibrate"):
+        XGBoost(calibrate="isotonic")  # type: ignore[arg-type]
+    with pytest.raises(SpecError, match="bagging_folds"):
+        XGBoost(bagging_folds=0, calibrate="none")
+    with pytest.raises(SpecError, match="min_child_weight"):
+        XGBoost(min_child_weight="invalid")  # type: ignore[arg-type]
+
+    # Codec round-trip & omit_if_default on device / n_basis
+    assert "device" not in _codec.encode(xgb_def)
+    assert "n_basis" not in _codec.encode(sxgb_def)
+    for spec in (
+        xgb_def,
+        XGBoost(
+            colsample_bynode=0.25,
+            max_bin=128,
+            device="cuda:0",
+            reg_lambda=10.0,
+            bagging_folds=1,
+            calibrate="none",
+        ),
+        lgb_def,
+        LightGBM(max_bin=255, reg_lambda=2.0, min_child_weight=3.0, bagging_folds=3),
+        sxgb_def,
+        SurvivalXGBoost(method="dct", n_basis=2, reg_lambda=5.0, max_bin=64, device="auto"),
+        slgb_def,
+        SurvivalLightGBM(method="discrete", max_bin=255, reg_lambda=1.0),
+    ):
+        assert _codec.decode(_codec.encode(spec), Estimator) == spec

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import logging
 import math
 import os
 import re
+import sys
 import threading
+import warnings
 from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -26,6 +29,7 @@ from prognos._errors import (
     is_int,
     message,
 )
+from prognos._seeds import derive_seed
 from prognos._tuning import Search
 from prognos.extend import Features, FittedEstimator, TrainingData
 
@@ -38,9 +42,16 @@ if TYPE_CHECKING:
 __all__ = [
     "BoostingFitted",
     "_covariate_ids",
+    "_fit_platt_2param",
     "_load_tree_header",
+    "_parse_tree_ensemble_metadata",
+    "_person_stratified_bag_folds",
+    "_person_stratified_es_split",
     "_prepare_csr_filled",
+    "_resolve_min_child_weight",
     "_save_tree_covariates",
+    "_sigmoid_margin",
+    "_take_feature_rows",
     "_validate_tree_predict",
     "_validate_tree_training",
     "boosting_fold_cache",
@@ -51,14 +62,234 @@ __all__ = [
 _FORMAT_VERSION = (1, 0)
 _FORMAT = "prognos.xgboost/{}.{}".format(*_FORMAT_VERSION)
 _FEATURE_NAME = re.compile(r"^f(\d+)$")
-_MAX_DENSE_ZERO_COLUMNS = 10_000
+_MAX_DENSE_ZERO_COLUMNS = 50_000
 _MAX_DENSE_ZERO_ELEMENTS = 50_000_000
+_XGB_WIDE_COL_THRESHOLD = 5_000
+_XGB_DEFAULT_MAX_WIDE_THREADS = 12
+_ELLPACK_AUTO_VRAM_RATIO = 0.65
+_ELLPACK_CUDA_VRAM_RATIO = 0.85
 _BOOSTING_CACHE = threading.local()
 _OMP_THROTTLE_LOCK = threading.Lock()
 _OMP_THROTTLE_WARNED = False
 _LGB_OMP_THROTTLE_WARNED = False
 _OTHER_OMP_THROTTLE_WARNED: set[str] = set()
 logger = logging.getLogger("prognos")
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+def _effective_xgb_threads(requested: int, n_cols: int, *, device: str = "cpu") -> int:
+    """Cap CPU threads on wide sparse matrices to avoid thread-local histogram L3 thrashing.
+
+    Override via ``PROGNOS_XGB_MAX_WIDE_THREADS`` (set ``0`` to disable capping for
+    benchmarking, or a positive integer to customize the cap).
+    """
+    n_req = max(1, int(requested))
+    if device != "cpu" or n_cols < _XGB_WIDE_COL_THRESHOLD:
+        return n_req
+    raw = os.environ.get("PROGNOS_XGB_MAX_WIDE_THREADS")
+    cap = _XGB_DEFAULT_MAX_WIDE_THREADS
+    if raw is not None and raw.strip():
+        try:
+            cap = int(raw.strip())
+        except ValueError:
+            cap = _XGB_DEFAULT_MAX_WIDE_THREADS
+    if cap <= 0:
+        return n_req
+    return min(n_req, cap)
+
+
+def _xgb_has_cuda_support(xgb: Any) -> bool:
+    """Return whether the installed XGBoost library was compiled with CUDA support."""
+    build_info = getattr(xgb, "build_info", None)
+    if not callable(build_info):
+        return False
+    try:
+        info = build_info()
+    except Exception:
+        return False
+    return bool(isinstance(info, Mapping) and info.get("USE_CUDA"))
+
+
+def _cuda_free_vram_bytes(gpu_index: int) -> int | None:
+    """Return free CUDA VRAM in bytes for logical ``gpu_index``, or ``None`` if unavailable."""
+    if gpu_index < 0:
+        return None
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    vis_tokens: list[str] | None = None
+    if vis is not None:
+        stripped = vis.strip()
+        if not stripped or stripped in ("-1", "NoDevFiles"):
+            return None
+        vis_tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+        if gpu_index >= len(vis_tokens):
+            return None
+
+    # 1. NVML queries free VRAM without creating a CUDA context on the GPU.
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        if int(nvml.nvmlInit_v2()) == 0:
+            try:
+                handle = ctypes.c_void_p()
+                ret = -1
+                if vis_tokens is None:
+                    ret = int(
+                        nvml.nvmlDeviceGetHandleByIndex_v2(
+                            ctypes.c_uint(gpu_index), ctypes.byref(handle)
+                        )
+                    )
+                else:
+                    token = vis_tokens[gpu_index]
+                    if token.isascii() and token.isdigit():
+                        ret = int(
+                            nvml.nvmlDeviceGetHandleByIndex_v2(
+                                ctypes.c_uint(int(token)), ctypes.byref(handle)
+                            )
+                        )
+                    elif token.startswith("GPU-"):
+                        ret = int(
+                            nvml.nvmlDeviceGetHandleByUUID(
+                                ctypes.c_char_p(token.encode("utf-8")),
+                                ctypes.byref(handle),
+                            )
+                        )
+                if ret == 0:
+                    mem = _NvmlMemory()
+                    if int(nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))) == 0:
+                        return int(mem.free)
+            finally:
+                nvml.nvmlShutdown()
+    except (OSError, AttributeError, ValueError):
+        pass
+
+    # 2. Fallback to already-imported PyTorch (avoids a cold torch import).
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)):
+            try:
+                if cuda_mod.is_available() and gpu_index < int(cuda_mod.device_count()):
+                    free_b, _ = cuda_mod.mem_get_info(gpu_index)
+                    return int(free_b)
+            except Exception:
+                pass
+
+    # 3. Fallback to libcudart runtime API.
+    for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+        try:
+            cudart = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            if int(cudart.cudaSetDevice(ctypes.c_int(gpu_index))) != 0:
+                return None
+            free_c = ctypes.c_size_t(0)
+            total_c = ctypes.c_size_t(0)
+            if int(cudart.cudaMemGetInfo(ctypes.byref(free_c), ctypes.byref(total_c))) == 0:
+                return int(free_c.value)
+        except (AttributeError, ValueError):
+            continue
+    return None
+
+
+def _estimate_ellpack_bytes(
+    *,
+    n_rows: int,
+    max_row_nnz: int,
+    n_cols: int,
+    n_cont_cols: int,
+    max_bin: int,
+) -> int:
+    """Estimate XGBoost GPU ``EllpackPage`` bit-packed buffer size in bytes."""
+    if n_rows <= 0 or max_row_nnz <= 0 or n_cols <= 0:
+        return 0
+    n_cont = min(max(0, int(n_cont_cols)), int(n_cols))
+    n_bin = int(n_cols) - n_cont
+    est_total_bins = max(2, n_bin + int(max_bin) * n_cont)
+    bits_per_entry = max(1, math.ceil(math.log2(est_total_bins + 1)))
+    return (int(n_rows) * int(max_row_nnz) * bits_per_entry + 7) // 8
+
+
+def _feature_ellpack_stats(features: Features) -> tuple[int, int]:
+    """Return ``(max_row_nnz_upper, n_cont_cols)`` for ELLPACK VRAM estimation."""
+    mat = features.to_csr()
+    fill_mask, _ = _xgboost_fill_masks(features)
+    n_fill = int(np.count_nonzero(fill_mask))
+    max_raw_nnz = int(np.max(np.diff(mat.indptr))) if mat.shape[0] > 0 else 0
+    n_cont_cols = int(np.count_nonzero(~_is_binary_columns(features)))
+    return max_raw_nnz + n_fill, n_cont_cols
+
+
+def _resolve_xgb_device(
+    xgb: Any,
+    requested: str,
+    *,
+    n_rows: int,
+    max_row_nnz: int,
+    n_cols: int,
+    n_cont_cols: int,
+    max_bin: int,
+) -> str:
+    """Resolve ``device`` to ``'cpu'`` or ``'cuda:<idx>'`` with an ELLPACK VRAM safety guard."""
+    if requested == "cpu":
+        return "cpu"
+    gpu_index = 0 if requested in ("auto", "cuda") else int(requested.split(":", 1)[1])
+    target = f"cuda:{gpu_index}"
+
+    def _fallback(reason: str) -> str:
+        if requested == "auto":
+            logger.info("XGBoost device='auto' falling back to CPU: %s", reason)
+        else:
+            warnings.warn(
+                f"XGBoost device={requested!r} falling back to CPU: {reason}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return "cpu"
+
+    if not _xgb_has_cuda_support(xgb):
+        return _fallback("installed xgboost build does not include CUDA support")
+    free_vram = _cuda_free_vram_bytes(gpu_index)
+    if free_vram is None:
+        return _fallback(f"CUDA device {target} is not available")
+    est_bytes = _estimate_ellpack_bytes(
+        n_rows=n_rows,
+        max_row_nnz=max_row_nnz,
+        n_cols=n_cols,
+        n_cont_cols=n_cont_cols,
+        max_bin=max_bin,
+    )
+    ratio = _ELLPACK_AUTO_VRAM_RATIO if requested == "auto" else _ELLPACK_CUDA_VRAM_RATIO
+    budget_bytes = int(free_vram * ratio)
+    if est_bytes > budget_bytes:
+        est_gib = est_bytes / (1024.0**3)
+        free_gib = free_vram / (1024.0**3)
+        return _fallback(
+            f"estimated EllpackPage size ({est_gib:.2f} GiB for {n_rows:,} rows x "
+            f"max_row_nnz={max_row_nnz:,}) exceeds {int(ratio * 100)}% of free VRAM "
+            f"({free_gib:.2f} GiB on {target})"
+        )
+    return target
+
+
+def _xgboost_requests_gpu(estimator: object) -> bool:
+    """Return whether an XGBoost estimator is expected to train on CUDA (disables fold threads)."""
+    device = getattr(estimator, "device", "cpu")
+    if not isinstance(device, str) or device == "cpu":
+        return False
+    if device != "auto":
+        return True
+    try:
+        xgb = _xgboost()
+    except MissingDependencyError:
+        return False
+    return _xgb_has_cuda_support(xgb) and _cuda_free_vram_bytes(0) is not None
 
 
 def _parse_omp_limit(var_name: str) -> tuple[str, int] | None:
@@ -515,12 +746,13 @@ def _build_xgboost_matrices(
     val_label: NDArray[np.float32] | None,
     *,
     nthread: int,
+    max_bin: int = 256,
     train_weight: NDArray[np.float32] | None = None,
     train_margin: NDArray[np.float32] | None = None,
     val_weight: NDArray[np.float32] | None = None,
     val_margin: NDArray[np.float32] | None = None,
 ) -> tuple[Any, Any | None]:
-    """Build XGBoost train/val matrices, streaming via ``DataIter`` if dense fills exceed 50M."""
+    """Build XGBoost train/val ``QuantileDMatrix`` objects, streaming if dense fills > 50M."""
     fill_mask, drop_zero = _xgboost_fill_masks(train_features)
     fill_cols = np.flatnonzero(fill_mask)
     if fill_cols.size > _MAX_DENSE_ZERO_COLUMNS:
@@ -543,15 +775,18 @@ def _build_xgboost_matrices(
             base_margin=train_margin,
             missing=np.nan,
             nthread=nthread,
+            max_bin=max_bin,
         )
         dval = (
-            xgb.DMatrix(
+            xgb.QuantileDMatrix(
                 _prepare_csr(val_features),
                 label=val_label,
                 weight=val_weight,
                 base_margin=val_margin,
+                ref=dtrain,
                 missing=np.nan,
                 nthread=nthread,
+                max_bin=max_bin,
             )
             if val_features is not None
             else None
@@ -603,6 +838,7 @@ def _build_xgboost_matrices(
         _ChunkedCsrIter(train_features.to_csr(), train_label, train_weight, train_margin),
         missing=np.nan,
         nthread=nthread,
+        max_bin=max_bin,
     )
     dval = None
     if val_features is not None and val_label is not None:
@@ -611,6 +847,7 @@ def _build_xgboost_matrices(
             ref=dtrain,
             missing=np.nan,
             nthread=nthread,
+            max_bin=max_bin,
         )
     return dtrain, dval
 
@@ -649,7 +886,7 @@ def _xgboost_predict_rows(
         )
     chunk_rows = max(1, min(65_536, _MAX_DENSE_ZERO_ELEMENTS // max(1, int(fill_cols.size))))
     mat = features.to_csr()
-    out = np.empty(features.n_rows, dtype=np.float64)
+    out: NDArray[np.float64] | None = None
     for start in range(0, features.n_rows, chunk_rows):
         end = min(start + chunk_rows, features.n_rows)
         chunk = _prepare_csr_slice(
@@ -660,12 +897,19 @@ def _xgboost_predict_rows(
             estimator_label="XGBoost",
             dtype="float32",
         )
-        out[start:end] = booster.inplace_predict(
-            chunk,
-            iteration_range=(0, n_trees),
-            predict_type=predict_type,
-            missing=np.nan,
+        chunk_pred = np.asarray(
+            booster.inplace_predict(
+                chunk,
+                iteration_range=(0, n_trees),
+                predict_type=predict_type,
+                missing=np.nan,
+            ),
+            dtype=np.float64,
         )
+        if out is None:
+            out = np.empty((features.n_rows, *chunk_pred.shape[1:]), dtype=np.float64)
+        out[start:end] = chunk_pred
+    assert out is not None
     return out
 
 
@@ -830,11 +1074,11 @@ def _load_tree_header(
     n_features = header.get("n_features")
     n_trees = header.get("n_trees")
     constant_risk = header.get("constant_risk")
-    if not is_int(n_features) or int(n_features) < 0 or not is_int(n_trees) or int(n_trees) < 1:
+    if not is_int(n_features) or int(n_features) < 0 or not is_int(n_trees) or int(n_trees) < 0:
         raise DataError(
             message(
                 "The saved boosting header has invalid counts.",
-                "n_features must be >= 0 and n_trees must be >= 1.",
+                "n_features must be >= 0 and n_trees must be >= 0.",
                 "Load an unmodified model directory written by Model.save.",
                 {"n_features": n_features, "n_trees": n_trees},
             )
@@ -892,10 +1136,303 @@ def _load_tree_header(
     return source, n_feat, n_tr, None, ids
 
 
-class BoostingFitted(FittedEstimator):
-    """Fitted state of a `XGBoost` model."""
+def _resolve_min_child_weight(
+    value: float | Literal["auto"],
+    outcome: NDArray[np.bool_],
+) -> float:
+    """Resolve ``min_child_weight`` (prevalence-scaled when ``'auto'``).
 
-    __slots__ = ("_best_rounds", "_booster", "_constant_risk", "_covariate_ids", "_n_trees")
+    On realistic cohorts (``n >= 250``) this equals ``max(1.0, 25.0 * p * (1 - p))``;
+    on small datasets it caps the effective leaf sample target at ``0.1 * n`` so splits
+    remain feasible.
+    """
+    if value != "auto":
+        return float(value)
+    n = int(outcome.size)
+    if n == 0:
+        return 1.0
+    prev = float(np.clip(np.mean(outcome), 1e-5, 1.0 - 1e-5))
+    return max(1.0, min(25.0, 0.1 * n) * prev * (1.0 - prev))
+
+
+def _sigmoid_margin(margin: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Numerically stable logistic sigmoid on log-odds margins."""
+    clipped = np.clip(margin, -50.0, 50.0)
+    out: NDArray[np.float64] = 1.0 / (1.0 + np.exp(-clipped))
+    return out
+
+
+def _fit_platt_intercept_only(
+    margin: NDArray[np.float64],
+    y: NDArray[np.float64],
+    slope: float,
+    *,
+    lam: float = 1e-6,
+) -> float:
+    """Fit 1-parameter Platt intercept ``a`` holding slope ``b`` fixed."""
+    a = 0.0
+    for _ in range(40):
+        z = np.clip(a + slope * margin, -50.0, 50.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        g = float(np.mean(p - y)) + lam * a
+        h = float(np.mean(np.maximum(p * (1.0 - p), 1e-12))) + lam
+        step = g / h
+        a -= step
+        if abs(step) < 1e-10:
+            break
+    return float(a)
+
+
+def _fit_platt_2param(
+    margin: NDArray[np.float64],
+    outcome: NDArray[np.bool_],
+) -> tuple[float, float]:
+    """Fit safeguarded 2-parameter Platt recalibration ``sigmoid(a + b * margin)``.
+
+    Minimises mean binary log-loss plus a tiny L2 penalty (``1e-6``) toward the identity
+    map ``(0, 1)`` via damped Newton-Raphson. Enforces ``b > 0`` so rank ordering
+    (AUROC / AUPRC) is never inverted even on noisy small datasets.
+    """
+    m = np.asarray(margin, dtype=np.float64)
+    y_bool = np.asarray(outcome, dtype=np.bool_)
+    if m.size == 0 or not bool(np.all(np.isfinite(m))):
+        return 0.0, 1.0
+    if not bool(y_bool.any()) or bool(y_bool.all()):
+        return 0.0, 1.0
+    y = y_bool.astype(np.float64)
+    if float(np.std(m)) < 1e-12:
+        prev = float(np.clip(np.mean(y), 1e-6, 1.0 - 1e-6))
+        return float(math.log(prev / (1.0 - prev)) - float(np.mean(m))), 1.0
+
+    lam = 1e-6
+
+    def _raw_loss(aa: float, bb: float) -> float:
+        z = np.clip(aa + bb * m, -50.0, 50.0)
+        return float(np.mean(np.logaddexp(0.0, z) - y * z))
+
+    def _pen_loss(aa: float, bb: float) -> float:
+        return _raw_loss(aa, bb) + 0.5 * lam * (aa * aa + (bb - 1.0) * (bb - 1.0))
+
+    a, b = 0.0, 1.0
+    base_raw = _raw_loss(0.0, 1.0)
+    cur_obj = _pen_loss(a, b)
+    for _ in range(50):
+        z = np.clip(a + b * m, -50.0, 50.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        r = p - y
+        w = np.maximum(p * (1.0 - p), 1e-12)
+        g_a = float(np.mean(r)) + lam * a
+        g_b = float(np.mean(r * m)) + lam * (b - 1.0)
+        h_aa = float(np.mean(w)) + lam
+        h_ab = float(np.mean(w * m))
+        h_bb = float(np.mean(w * m * m)) + lam
+        det = h_aa * h_bb - h_ab * h_ab
+        if not math.isfinite(det) or det <= 1e-24:
+            break
+        da = (h_bb * g_a - h_ab * g_b) / det
+        db = (-h_ab * g_a + h_aa * g_b) / det
+        if not (math.isfinite(da) and math.isfinite(db)):
+            break
+        step = 1.0
+        accepted = False
+        for _ in range(25):
+            cand_a = a - step * da
+            cand_b = b - step * db
+            cand_obj = _pen_loss(cand_a, cand_b)
+            if math.isfinite(cand_obj) and cand_obj <= cur_obj:
+                a, b, cur_obj = cand_a, cand_b, cand_obj
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted or max(abs(step * da), abs(step * db)) < 1e-10:
+            break
+
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return 0.0, 1.0
+    if b < 0.05:
+        b = 1.0
+        a = _fit_platt_intercept_only(m, y, b, lam=lam)
+    elif b > 20.0:
+        b = 20.0
+        a = _fit_platt_intercept_only(m, y, b, lam=lam)
+    if not (math.isfinite(a) and math.isfinite(b)) or _raw_loss(a, b) > base_raw + 1e-12:
+        return 0.0, 1.0
+    return float(a), float(b)
+
+
+def _take_feature_rows(features: Features, positions: NDArray[np.int64]) -> Features:
+    """Slice ``features`` to positional row indices preserving CSR canonicality."""
+    sliced = features.to_csr()[positions]
+    return Features._from_canonical_csr(
+        canonical_csr(sliced.indptr, sliced.indices, sliced.data, sliced.shape),
+        features.reference,
+        row_ids=features.row_ids[positions],
+    )
+
+
+def _group_pos_neg_people(
+    outcome: NDArray[np.bool_],
+    person_ids: NDArray[np.int64] | None,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
+    """Return ``(row_groups, unique_people, pos_people, neg_people)``."""
+    n = int(outcome.size)
+    groups = (
+        np.arange(n, dtype=np.int64)
+        if person_ids is None
+        else np.asarray(person_ids, dtype=np.int64)
+    )
+    unique_people, inv = np.unique(groups, return_inverse=True)
+    person_pos = np.zeros(unique_people.size, dtype=np.bool_)
+    np.logical_or.at(person_pos, inv, outcome)
+    pos_people = unique_people[person_pos]
+    neg_people = unique_people[~person_pos]
+    return groups, unique_people, pos_people, neg_people
+
+
+def _person_stratified_bag_folds(
+    outcome: NDArray[np.bool_],
+    person_ids: NDArray[np.int64] | None,
+    n_folds: int,
+    seed: int,
+) -> list[tuple[NDArray[np.int64], NDArray[np.int64]]]:
+    """Split rows into person-grouped stratified ``(train_idx, val_idx)`` bagging folds."""
+    groups, unique_people, pos_people, neg_people = _group_pos_neg_people(outcome, person_ids)
+    eff_folds = min(int(n_folds), int(pos_people.size), int(neg_people.size))
+    if eff_folds < 2:
+        return []
+    rng = np.random.default_rng(seed)
+    pos_perm = rng.permutation(pos_people)
+    neg_perm = rng.permutation(neg_people)
+    person_fold = np.empty(unique_people.size, dtype=np.int64)
+    for k, chunk in enumerate(np.array_split(pos_perm, eff_folds)):
+        person_fold[np.searchsorted(unique_people, chunk)] = k
+    for k, chunk in enumerate(np.array_split(neg_perm, eff_folds)):
+        person_fold[np.searchsorted(unique_people, chunk)] = k
+    row_fold = person_fold[np.searchsorted(unique_people, groups)]
+    splits: list[tuple[NDArray[np.int64], NDArray[np.int64]]] = []
+    for k in range(eff_folds):
+        val_idx = np.flatnonzero(row_fold == k).astype(np.int64, copy=False)
+        tr_idx = np.flatnonzero(row_fold != k).astype(np.int64, copy=False)
+        if (
+            val_idx.size == 0
+            or tr_idx.size == 0
+            or not bool(outcome[tr_idx].any())
+            or bool(outcome[tr_idx].all())
+        ):
+            return []
+        splits.append((tr_idx, val_idx))
+    return splits
+
+
+def _person_stratified_es_split(
+    outcome: NDArray[np.bool_],
+    person_ids: NDArray[np.int64] | None,
+    fraction: float,
+    seed: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Split rows into person-grouped stratified ``(train_idx, es_val_idx)``."""
+    n = int(outcome.size)
+    everyone = np.arange(n, dtype=np.int64)
+    empty = np.empty(0, dtype=np.int64)
+    if fraction <= 0.0 or n < 4:
+        return everyone, empty
+    groups, _unique, pos_people, neg_people = _group_pos_neg_people(outcome, person_ids)
+    if pos_people.size < 2 or neg_people.size < 2:
+        return everyone, empty
+    rng = np.random.default_rng(seed)
+    n_pos = min(int(pos_people.size) - 1, max(1, round(int(pos_people.size) * fraction)))
+    n_neg = min(int(neg_people.size) - 1, max(1, round(int(neg_people.size) * fraction)))
+    held_people = np.concatenate(
+        [rng.permutation(pos_people)[:n_pos], rng.permutation(neg_people)[:n_neg]]
+    )
+    is_val = np.isin(groups, held_people)
+    tr_idx = np.flatnonzero(~is_val).astype(np.int64, copy=False)
+    va_idx = np.flatnonzero(is_val).astype(np.int64, copy=False)
+    if (
+        tr_idx.size == 0
+        or va_idx.size == 0
+        or not bool(outcome[tr_idx].any())
+        or bool(outcome[tr_idx].all())
+        or not bool(outcome[va_idx].any())
+        or bool(outcome[va_idx].all())
+    ):
+        return everyone, empty
+    return tr_idx, va_idx
+
+
+def _parse_tree_ensemble_metadata(
+    header: Mapping[str, Any],
+    *,
+    n_tr: int,
+    estimator_name: str,
+) -> tuple[int, tuple[int, ...], tuple[float, float] | None]:
+    """Validate optional ``n_bags``, ``fold_n_trees``, and ``platt`` fields in estimator.json."""
+    raw_bags = header.get("n_bags", 1)
+    if not is_int(raw_bags) or int(raw_bags) < 1:
+        raise DataError(
+            message(
+                f"The saved {estimator_name} header has an invalid n_bags value.",
+                "n_bags must be a positive whole number.",
+                "Load an unmodified model directory written by Model.save.",
+                raw_bags,
+            )
+        )
+    n_bags = int(raw_bags)
+    raw_fold_trees = header.get("fold_n_trees")
+    if raw_fold_trees is None:
+        fold_trees = (n_tr,) * n_bags
+    else:
+        if (
+            not isinstance(raw_fold_trees, list)
+            or len(raw_fold_trees) != n_bags
+            or not all(is_int(v) and int(v) >= 0 for v in raw_fold_trees)
+        ):
+            raise DataError(
+                message(
+                    f"The saved {estimator_name} fold_n_trees list is invalid.",
+                    f"fold_n_trees must be a list of {n_bags} non-negative integers.",
+                    "Load an unmodified model directory written by Model.save.",
+                    raw_fold_trees,
+                )
+            )
+        fold_trees = tuple(int(v) for v in raw_fold_trees)
+
+    raw_platt = header.get("platt")
+    platt: tuple[float, float] | None = None
+    if raw_platt is not None:
+        if (
+            not isinstance(raw_platt, list)
+            or len(raw_platt) != 2
+            or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in raw_platt
+            )
+        ):
+            raise DataError(
+                message(
+                    f"The saved {estimator_name} Platt calibration parameters are invalid.",
+                    "platt must be a pair [intercept, slope] of finite numbers.",
+                    "Load an unmodified model directory written by Model.save.",
+                    raw_platt,
+                )
+            )
+        platt = (float(raw_platt[0]), float(raw_platt[1]))
+    return n_bags, fold_trees, platt
+
+
+class BoostingFitted(FittedEstimator):
+    """Fitted state of a `XGBoost` model (single booster or bagged + Platt ensemble)."""
+
+    __slots__ = (
+        "_best_rounds",
+        "_booster",
+        "_boosters",
+        "_constant_risk",
+        "_covariate_ids",
+        "_fold_n_trees",
+        "_n_trees",
+        "_platt",
+    )
 
     def __init__(
         self,
@@ -905,13 +1442,28 @@ class BoostingFitted(FittedEstimator):
         n_trees: int,
         best_rounds: int | None = None,
         constant_risk: float | None = None,
+        boosters: Sequence[Any] | None = None,
+        fold_n_trees: Sequence[int] | None = None,
+        platt: tuple[float, float] | None = None,
     ) -> None:
-        self._booster = booster
+        if boosters is not None:
+            self._boosters: tuple[Any, ...] = tuple(boosters)
+            self._booster = self._boosters[0] if self._boosters else None
+        else:
+            self._booster = booster
+            self._boosters = (booster,) if booster is not None else ()
+        if fold_n_trees is not None:
+            self._fold_n_trees: tuple[int, ...] = tuple(int(t) for t in fold_n_trees)
+        elif self._boosters:
+            self._fold_n_trees = (int(n_trees),) * len(self._boosters)
+        else:
+            self._fold_n_trees = ()
         self._covariate_ids = np.asarray(covariate_ids, dtype=np.int64)
         self._covariate_ids.flags.writeable = False
         self._n_trees = int(n_trees)
         self._best_rounds = best_rounds
         self._constant_risk = constant_risk
+        self._platt = None if platt is None else (float(platt[0]), float(platt[1]))
 
     @property
     def best_rounds(self) -> int | None:
@@ -920,8 +1472,49 @@ class BoostingFitted(FittedEstimator):
 
     @property
     def n_trees(self) -> int:
-        """Number of trees used when predicting."""
+        """Number of trees used when predicting (median across folds when bagged)."""
         return self._n_trees
+
+    @property
+    def n_bags(self) -> int:
+        """Number of bagged boosters in this fitted ensemble."""
+        return len(self._boosters)
+
+    @property
+    def platt_calibration(self) -> tuple[float, float] | None:
+        """Fitted Platt ``(intercept, slope)`` on averaged margins, or ``None``."""
+        return self._platt
+
+    def predict_margin(self, features: Features) -> NDArray[np.float64]:
+        """Return log-odds margin predictions (Platt-calibrated when enabled)."""
+        _validate_tree_predict(features, self._covariate_ids, estimator_name="XGBoost")
+        if features.n_rows == 0:
+            return np.empty(0, dtype=np.float64)
+        if self._constant_risk is not None:
+            p = min(max(self._constant_risk, 1e-12), 1.0 - 1e-12)
+            return np.full(features.n_rows, math.log(p / (1.0 - p)), dtype=np.float64)
+        if not self._boosters or self._n_trees == 0:
+            return np.zeros(features.n_rows, dtype=np.float64)
+        if len(self._boosters) == 1:
+            margin = _xgboost_predict_rows(
+                self._boosters[0],
+                features,
+                n_trees=self._fold_n_trees[0],
+                output_margin=True,
+            )
+        else:
+            margin = np.zeros(features.n_rows, dtype=np.float64)
+            scale = 1.0 / len(self._boosters)
+            for booster, nt in zip(self._boosters, self._fold_n_trees, strict=True):
+                if nt > 0:
+                    margin += (
+                        _xgboost_predict_rows(booster, features, n_trees=nt, output_margin=True)
+                        * scale
+                    )
+        if self._platt is not None:
+            a, b = self._platt
+            margin = a + b * margin
+        return margin
 
     def predict_risk(
         self, features: Features, *, horizons: Sequence[int] | None = None
@@ -932,8 +1525,14 @@ class BoostingFitted(FittedEstimator):
             return np.empty(0, dtype=np.float64)
         if self._constant_risk is not None:
             return np.full(features.n_rows, self._constant_risk, dtype=np.float64)
-        assert self._booster is not None
-        predicted = _xgboost_predict_rows(self._booster, features, n_trees=self._n_trees)
+        if not self._boosters or self._n_trees == 0:
+            return np.full(features.n_rows, 0.5, dtype=np.float64)
+        if len(self._boosters) == 1 and self._platt is None:
+            predicted = _xgboost_predict_rows(
+                self._boosters[0], features, n_trees=self._fold_n_trees[0]
+            )
+        else:
+            predicted = _sigmoid_margin(self.predict_margin(features))
         return _check_predicted_risks(
             predicted,
             features.n_rows,
@@ -942,88 +1541,112 @@ class BoostingFitted(FittedEstimator):
         )
 
     def importance(self) -> Mapping[int, float]:
-        """Return ``covariate_id -> total_gain`` for covariates used in any split."""
-        if self._booster is None:
+        """Return ``covariate_id -> total_gain`` (averaged across bags when bagged)."""
+        if not self._boosters or self._n_trees == 0:
             return {}
-        raw = self._booster.get_score(importance_type="total_gain")
         out: dict[int, float] = {}
         n_features = self._covariate_ids.size
-        for name, score in raw.items():
-            match = _FEATURE_NAME.match(str(name))
-            if match is None:
-                continue
-            index = int(match.group(1))
-            value = float(score)
-            if 0 <= index < n_features and value != 0.0 and math.isfinite(value):
-                out[int(self._covariate_ids[index])] = value
+        inv_bags = 1.0 / len(self._boosters)
+        for booster in self._boosters:
+            raw = booster.get_score(importance_type="total_gain")
+            for name, score in raw.items():
+                match = _FEATURE_NAME.match(str(name))
+                if match is None:
+                    continue
+                index = int(match.group(1))
+                value = float(score)
+                if 0 <= index < n_features and value != 0.0 and math.isfinite(value):
+                    cid = int(self._covariate_ids[index])
+                    out[cid] = out.get(cid, 0.0) + value * inv_bags
         return out
 
     def save(self, directory: str | os.PathLike[str]) -> None:
-        """Write the fitted XGBoost model and covariate ids without pickle."""
+        """Write the fitted XGBoost model(s) and covariate ids without pickle."""
         target = Path(directory)
         _save_tree_covariates(target, self._covariate_ids)
         version: str | None = None
-        if self._booster is not None:
+        if self._boosters and self._n_trees > 0:
             xgb = _xgboost()
             version = str(xgb.__version__)
-            self._booster.save_model(str(target / "model.json"))
-        payload = {
+            if len(self._boosters) == 1:
+                self._boosters[0].save_model(str(target / "model.json"))
+            else:
+                for idx, booster in enumerate(self._boosters):
+                    booster.save_model(str(target / f"model_{idx}.json"))
+        payload: dict[str, Any] = {
             "format": _FORMAT,
             "n_features": int(self._covariate_ids.size),
             "n_trees": self._n_trees,
             "constant_risk": self._constant_risk,
             "xgboost_version": version,
         }
+        if len(self._boosters) > 1:
+            payload["n_bags"] = len(self._boosters)
+            payload["fold_n_trees"] = list(self._fold_n_trees)
+        if self._platt is not None:
+            payload["platt"] = [float(self._platt[0]), float(self._platt[1])]
         (target / "estimator.json").write_text(
             json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
         )
 
 
-def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
-    """Fit a binary XGBoost model on sparse covariates.
+def _binary_logloss_from_margin(margin: NDArray[np.float64], y: NDArray[np.float64]) -> float:
+    clipped = np.clip(margin, -50.0, 50.0)
+    return float(np.mean(np.logaddexp(0.0, clipped) - y * clipped))
 
-    When ``training.validation`` is provided (during hyperparameter search / CV),
-    early stopping runs on the validation rows and ``best_rounds`` is recorded.
-    """
-    covariate_ids = _validate_tree_training(
-        spec,
-        training,
-        estimator_name="XGBoost",
-        param_names=(
-            "n_trees",
-            "max_depth",
-            "learning_rate",
-            "min_child_weight",
-            "subsample",
-            "colsample_bytree",
-        ),
-    )
+
+def _fit_single_boosting(
+    spec: XGBoost,
+    training: TrainingData,
+    *,
+    covariate_ids: NDArray[np.int64],
+    min_child_weight: float,
+    train_margin: NDArray[np.float64] | None = None,
+    val_margin: NDArray[np.float64] | None = None,
+    allow_zero_trees: bool = False,
+    use_cache: bool = True,
+) -> BoostingFitted:
+    """Fit a single binary XGBoost booster (used inside CV folds, bags, and unbagged fits)."""
     assert not isinstance(spec.n_trees, Search)
     assert not isinstance(spec.max_depth, Search)
     assert not isinstance(spec.learning_rate, Search)
-    assert not isinstance(spec.min_child_weight, Search)
+    assert not isinstance(spec.reg_lambda, Search)
     assert not isinstance(spec.subsample, Search)
     assert not isinstance(spec.colsample_bytree, Search)
+    assert not isinstance(spec.colsample_bynode, Search)
     n_features = covariate_ids.size
-    if n_features == 0:
-        has_val = training.validation is not None and training.validation.features.n_rows > 0
-        return BoostingFitted(
-            None,
-            covariate_ids=covariate_ids,
-            n_trees=1,
-            best_rounds=1 if has_val else None,
-            constant_risk=float(np.mean(training.outcome)),
-        )
-
     xgb = _xgboost()
-    nthread = int(training.threads)
+    max_bin = int(spec.max_bin)
+    if spec.device == "cpu":
+        resolved_device = "cpu"
+    else:
+        max_row_nnz, n_cont_cols = _feature_ellpack_stats(training.features)
+        resolved_device = _resolve_xgb_device(
+            xgb,
+            spec.device,
+            n_rows=training.features.n_rows,
+            max_row_nnz=max_row_nnz,
+            n_cols=n_features,
+            n_cont_cols=n_cont_cols,
+            max_bin=max_bin,
+        )
+    nthread = _effective_xgb_threads(int(training.threads), n_features, device=resolved_device)
     _warn_if_omp_throttled(nthread)
     has_val = training.validation is not None and training.validation.features.n_rows > 0
     val = training.validation if has_val else None
-    cache: dict[Any, Any] | None = getattr(_BOOSTING_CACHE, "entries", None)
+    allow_cache = use_cache and train_margin is None and val_margin is None
+    cache: dict[Any, Any] | None = (
+        getattr(_BOOSTING_CACHE, "entries", None) if allow_cache else None
+    )
     max_entries = int(getattr(_BOOSTING_CACHE, "max_entries", 8))
-    cache_key = (id(training.features), id(val.features) if val is not None else None, nthread)
+    cache_key = (
+        id(training.features),
+        id(val.features) if val is not None else None,
+        nthread,
+        max_bin,
+        resolved_device,
+    )
     cached = None if cache is None else cache.get(cache_key)
     if (
         cached is not None
@@ -1039,6 +1662,11 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
             val.features if val is not None else None,
             val.outcome.astype(np.float32) if val is not None else None,
             nthread=nthread,
+            max_bin=max_bin,
+            train_margin=(
+                None if train_margin is None else np.asarray(train_margin, dtype=np.float32)
+            ),
+            val_margin=None if val_margin is None else np.asarray(val_margin, dtype=np.float32),
         )
         if cache is not None:
             while len(cache) >= max_entries:
@@ -1049,31 +1677,67 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
                 training.features,
                 val.features if val is not None else None,
             )
-    params = {
+    params: dict[str, Any] = {
         "objective": "binary:logistic",
         "eval_metric": "logloss",
         "tree_method": "hist",
+        "device": resolved_device,
+        "max_bin": max_bin,
         "max_depth": int(spec.max_depth),
         "eta": float(spec.learning_rate),
-        "min_child_weight": float(spec.min_child_weight),
+        "min_child_weight": float(min_child_weight),
+        "reg_lambda": float(spec.reg_lambda),
         "subsample": float(spec.subsample),
         "colsample_bytree": float(spec.colsample_bytree),
+        "colsample_bynode": float(spec.colsample_bynode),
         "seed": int(training.seed % (2**31 - 1)),
         "nthread": nthread,
         "verbosity": 0,
     }
+    if train_margin is not None:
+        # logit(0.5) == 0.0 prevents double-counting intercept in inplace_predict(margin).
+        params["base_score"] = 0.5
     num_rounds = int(spec.n_trees)
+    if num_rounds == 0 and allow_zero_trees:
+        return BoostingFitted(
+            None,
+            covariate_ids=covariate_ids,
+            n_trees=0,
+            best_rounds=0 if dval is not None else None,
+        )
     if dval is not None:
+        evals_result: dict[str, dict[str, list[float]]] = {}
         booster = xgb.train(
             params,
             dtrain,
             num_boost_round=num_rounds,
             evals=[(dval, "val")],
+            evals_result=evals_result,
             early_stopping_rounds=int(spec.early_stopping_rounds),
             verbose_eval=False,
         )
         best_rounds = max(1, int(booster.best_iteration) + 1)
+        if allow_zero_trees and val is not None and val_margin is not None:
+            zero_loss = _binary_logloss_from_margin(
+                np.asarray(val_margin, dtype=np.float64),
+                val.outcome.astype(np.float64),
+            )
+            val_losses = evals_result.get("val", {}).get("logloss", [])
+            best_tree_loss = (
+                float(val_losses[best_rounds - 1])
+                if best_rounds - 1 < len(val_losses)
+                else float("inf")
+            )
+            if zero_loss <= best_tree_loss:
+                return BoostingFitted(
+                    None,
+                    covariate_ids=covariate_ids,
+                    n_trees=0,
+                    best_rounds=0,
+                )
         booster = booster[:best_rounds]
+        if resolved_device != "cpu":
+            booster.set_param({"device": "cpu"})
         return BoostingFitted(
             booster,
             covariate_ids=covariate_ids,
@@ -1087,6 +1751,8 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
         num_boost_round=num_rounds,
         verbose_eval=False,
     )
+    if resolved_device != "cpu":
+        booster.set_param({"device": "cpu"})
     return BoostingFitted(
         booster,
         covariate_ids=covariate_ids,
@@ -1095,38 +1761,177 @@ def fit_boosting(spec: XGBoost, training: TrainingData) -> BoostingFitted:
     )
 
 
-def load_boosting(directory: str | os.PathLike[str]) -> BoostingFitted:
-    """Rebuild a `BoostingFitted` saved by `BoostingFitted.save`."""
-    source, n_feat, n_tr, constant_risk, ids = _load_tree_header(
-        directory, kind="xgboost", version=_FORMAT_VERSION
+def fit_boosting(
+    spec: XGBoost,
+    training: TrainingData,
+    *,
+    train_margin: NDArray[np.float64] | None = None,
+    val_margin: NDArray[np.float64] | None = None,
+    allow_zero_trees: bool = False,
+) -> BoostingFitted:
+    """Fit a binary XGBoost model on sparse covariates.
+
+    When ``training.validation`` is provided (during hyperparameter search / CV) or when
+    ``train_margin`` is supplied (residual boosting) or ``spec.bagging_folds == 1``, fits
+    a single booster. Otherwise fits a person-grouped stratified ``spec.bagging_folds``
+    bagged ensemble with nested early stopping per bag and optional 2-parameter out-of-fold
+    Platt recalibration (``spec.calibrate == "platt"``).
+    """
+    covariate_ids = _validate_tree_training(
+        spec,
+        training,
+        estimator_name="XGBoost",
+        param_names=(
+            "n_trees",
+            "max_depth",
+            "learning_rate",
+            "min_child_weight",
+            "reg_lambda",
+            "subsample",
+            "colsample_bytree",
+            "colsample_bynode",
+        ),
     )
-    if n_feat == 0:
+    assert not isinstance(spec.min_child_weight, Search)
+    n_features = covariate_ids.size
+    if n_features == 0:
+        has_val = training.validation is not None and training.validation.features.n_rows > 0
         return BoostingFitted(
             None,
-            covariate_ids=ids,
-            n_trees=n_tr,
-            best_rounds=None,
-            constant_risk=constant_risk,
+            covariate_ids=covariate_ids,
+            n_trees=0 if allow_zero_trees else 1,
+            best_rounds=(0 if allow_zero_trees else 1) if has_val else None,
+            constant_risk=None if allow_zero_trees else float(np.mean(training.outcome)),
         )
-    model_file = source / "model.json"
+
+    has_val = training.validation is not None and training.validation.features.n_rows > 0
+    if has_val or train_margin is not None or spec.bagging_folds < 2:
+        mcw = _resolve_min_child_weight(spec.min_child_weight, training.outcome)
+        return _fit_single_boosting(
+            spec,
+            training,
+            covariate_ids=covariate_ids,
+            min_child_weight=mcw,
+            train_margin=train_margin,
+            val_margin=val_margin,
+            allow_zero_trees=allow_zero_trees,
+            use_cache=True,
+        )
+
+    folds = _person_stratified_bag_folds(
+        training.outcome,
+        training.person_ids,
+        spec.bagging_folds,
+        derive_seed(training.seed, "xgboost.bag.folds"),
+    )
+    if not folds:
+        mcw = _resolve_min_child_weight(spec.min_child_weight, training.outcome)
+        return _fit_single_boosting(
+            spec,
+            training,
+            covariate_ids=covariate_ids,
+            min_child_weight=mcw,
+            use_cache=False,
+        )
+
+    oof_margin = np.empty(training.features.n_rows, dtype=np.float64)
+    boosters: list[Any] = []
+    fold_trees: list[int] = []
+    for k, (tr_idx, val_idx) in enumerate(folds):
+        y_bag = training.outcome[tr_idx]
+        d_bag = training.days_at_risk[tr_idx]
+        p_bag = None if training.person_ids is None else training.person_ids[tr_idx]
+        es_tr, es_va = _person_stratified_es_split(
+            y_bag,
+            p_bag,
+            0.1,
+            derive_seed(training.seed, f"xgboost.bag.{k}.es"),
+        )
+        bag_seed = derive_seed(training.seed, f"xgboost.bag.{k}.fit")
+        if es_va.size > 0:
+            tr_rows = tr_idx[es_tr]
+            va_rows = tr_idx[es_va]
+            val_td = TrainingData(
+                features=_take_feature_rows(training.features, va_rows),
+                outcome=training.outcome[va_rows],
+                days_at_risk=training.days_at_risk[va_rows],
+                validation=None,
+                seed=bag_seed,
+                threads=training.threads,
+                outcome_type=training.outcome_type,
+            )
+            bag_td = TrainingData(
+                features=_take_feature_rows(training.features, tr_rows),
+                outcome=training.outcome[tr_rows],
+                days_at_risk=training.days_at_risk[tr_rows],
+                validation=val_td,
+                seed=bag_seed,
+                threads=training.threads,
+                outcome_type=training.outcome_type,
+            )
+        else:
+            bag_td = TrainingData(
+                features=_take_feature_rows(training.features, tr_idx),
+                outcome=y_bag,
+                days_at_risk=d_bag,
+                validation=None,
+                seed=bag_seed,
+                threads=training.threads,
+                outcome_type=training.outcome_type,
+            )
+        mcw_k = _resolve_min_child_weight(spec.min_child_weight, bag_td.outcome)
+        fitted_bag = _fit_single_boosting(
+            spec,
+            bag_td,
+            covariate_ids=covariate_ids,
+            min_child_weight=mcw_k,
+            use_cache=False,
+        )
+        del bag_td
+        oof_features = _take_feature_rows(training.features, val_idx)
+        oof_margin[val_idx] = fitted_bag.predict_margin(oof_features)
+        del oof_features
+        assert fitted_bag._booster is not None
+        boosters.append(fitted_bag._booster)
+        fold_trees.append(fitted_bag.n_trees)
+
+    platt = _fit_platt_2param(oof_margin, training.outcome) if spec.calibrate == "platt" else None
+    median_trees = max(1, round(float(np.median(fold_trees))))
+    return BoostingFitted(
+        boosters[0],
+        boosters=tuple(boosters),
+        fold_n_trees=tuple(fold_trees),
+        covariate_ids=covariate_ids,
+        n_trees=median_trees,
+        best_rounds=None,
+        platt=platt,
+    )
+
+
+def _load_one_xgb_booster(
+    xgb: Any,
+    xgb_error: type[BaseException],
+    model_file: Path,
+    *,
+    n_feat: int,
+    declared_trees: int,
+) -> Any:
     if not model_file.is_file():
         raise DataError(
             message(
-                "The saved boosting directory has no model.json.",
-                "The fitted XGBoost trees are stored in model.json.",
+                f"The saved boosting directory has no {model_file.name}.",
+                f"The fitted XGBoost trees are stored in {model_file.name}.",
                 "Copy the whole saved model directory together.",
                 str(model_file),
             )
         )
-    xgb = _xgboost()
-    xgb_error = getattr(getattr(xgb, "core", None), "XGBoostError", RuntimeError)
     booster = xgb.Booster()
     try:
         booster.load_model(str(model_file))
     except (OSError, ValueError, TypeError, RuntimeError, xgb_error) as error:
         raise DataError(
             message(
-                "The saved XGBoost model.json could not be loaded.",
+                f"The saved XGBoost {model_file.name} could not be loaded.",
                 f"XGBoost raised {type(error).__name__}: {error}",
                 "Save the model again with Model.save and copy the whole directory.",
                 str(model_file),
@@ -1136,25 +1941,77 @@ def load_boosting(directory: str | os.PathLike[str]) -> BoostingFitted:
         raise DataError(
             message(
                 "The saved XGBoost model feature count disagrees with covariates.parquet.",
-                f"model.json expects {booster.num_features()} features "
+                f"{model_file.name} expects {booster.num_features()} features "
                 f"and covariates.parquet lists {n_feat}.",
                 "Copy the whole saved model directory together.",
                 (int(booster.num_features()), n_feat),
             )
         )
     boosted_rounds = int(booster.num_boosted_rounds())
-    if boosted_rounds < n_tr:
+    if boosted_rounds < declared_trees:
         raise DataError(
             message(
                 "The saved XGBoost model has fewer trees than estimator.json declares.",
-                f"model.json holds {boosted_rounds} trees and estimator.json asks for {n_tr}.",
+                f"{model_file.name} holds {boosted_rounds} trees and estimator.json asks "
+                f"for {declared_trees}.",
                 "Load an unmodified model directory written by Model.save.",
-                {"model_trees": boosted_rounds, "declared_trees": n_tr},
+                {"model_trees": boosted_rounds, "declared_trees": declared_trees},
             )
         )
+    return booster
+
+
+def load_boosting(directory: str | os.PathLike[str]) -> BoostingFitted:
+    """Rebuild a `BoostingFitted` saved by `BoostingFitted.save`."""
+    source, n_feat, n_tr, constant_risk, ids = _load_tree_header(
+        directory, kind="xgboost", version=_FORMAT_VERSION
+    )
+    header = json.loads((source / "estimator.json").read_text(encoding="utf-8"))
+    n_bags, fold_trees, platt = _parse_tree_ensemble_metadata(
+        header, n_tr=n_tr, estimator_name="XGBoost"
+    )
+    if n_feat == 0 or n_tr == 0:
+        return BoostingFitted(
+            None,
+            covariate_ids=ids,
+            n_trees=n_tr,
+            best_rounds=None,
+            constant_risk=constant_risk,
+            platt=platt,
+        )
+    xgb = _xgboost()
+    xgb_error = getattr(getattr(xgb, "core", None), "XGBoostError", RuntimeError)
+    if n_bags == 1:
+        booster = _load_one_xgb_booster(
+            xgb,
+            xgb_error,
+            source / "model.json",
+            n_feat=n_feat,
+            declared_trees=fold_trees[0],
+        )
+        return BoostingFitted(
+            booster,
+            covariate_ids=ids,
+            n_trees=n_tr,
+            best_rounds=None,
+            platt=platt,
+        )
+    boosters = tuple(
+        _load_one_xgb_booster(
+            xgb,
+            xgb_error,
+            source / f"model_{idx}.json",
+            n_feat=n_feat,
+            declared_trees=fold_trees[idx],
+        )
+        for idx in range(n_bags)
+    )
     return BoostingFitted(
-        booster,
+        boosters[0],
+        boosters=boosters,
+        fold_n_trees=fold_trees,
         covariate_ids=ids,
         n_trees=n_tr,
         best_rounds=None,
+        platt=platt,
     )
