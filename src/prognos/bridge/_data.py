@@ -267,7 +267,7 @@ def import_plp_data(
         outcomes_table = pa.Table.from_arrays(
             [
                 pa.array(o_row_ids[keep_o], type=pa.int64()),
-                o_days.filter(pa.array(keep_o)),
+                o_days.filter(pa.array(keep_o, type=pa.bool_())),
             ],
             names=["row_id", "days_to_outcome"],
         )
